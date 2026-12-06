@@ -33,18 +33,70 @@ wxIMPLEMENT_APP(ElfeedApp);
 
 // ---- Logging -----------------------------------------------------
 
+// Length of the valid UTF-8 sequence at s[0..n), or 0 if it isn't
+// one. As strict as wxString::FromUTF8: no overlongs, surrogates or
+// code points past U+10FFFF.
+static size_t utf8_seq_len(const unsigned char *s, size_t n)
+{
+    unsigned c = s[0];
+    if (c < 0x80) return 1;
+    size_t len;
+    unsigned lo = 0x80, hi = 0xbf;  // bounds on the second byte
+    if      (c >= 0xc2 && c <= 0xdf) len = 2;
+    else if (c == 0xe0)              { len = 3; lo = 0xa0; }
+    else if (c == 0xed)              { len = 3; hi = 0x9f; }
+    else if (c >= 0xe1 && c <= 0xef) len = 3;
+    else if (c == 0xf0)              { len = 4; lo = 0x90; }
+    else if (c == 0xf4)              { len = 4; hi = 0x8f; }
+    else if (c >= 0xf1 && c <= 0xf3) len = 4;
+    else return 0;
+    if (n < len || s[1] < lo || s[1] > hi) return 0;
+    for (size_t i = 2; i < len; i++)
+        if ((s[i] & 0xc0) != 0x80) return 0;
+    return len;
+}
+
 void elfeed_log(Elfeed *app, LogKind kind, const char *fmt, ...)
 {
     char buf[2048];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    int r = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (r < 0) return;
+    size_t n = (size_t)r < sizeof(buf) ? (size_t)r : sizeof(buf) - 1;
+
+    // The Log panel decodes each message with the strict FromUTF8,
+    // which turns the whole row blank on one bad byte. Truncation can
+    // cut a character in half, and feed text (titles, a Latin-1 body
+    // quoted in a parse error) need not be UTF-8 at all. Drop a cut
+    // character and replace any other bad byte with U+FFFD.
+    const auto *u = (const unsigned char *)buf;
+    if ((size_t)r >= sizeof(buf)) {
+        size_t start = n;
+        while (start > 0 && n - start < 4 && (u[start - 1] & 0xc0) == 0x80)
+            start--;
+        if (start > 0 && u[start - 1] >= 0xc0 &&
+            !utf8_seq_len(u + start - 1, n - start + 1))
+            n = start - 1;
+    }
+    std::string message;
+    message.reserve(n);
+    for (size_t i = 0; i < n;) {
+        size_t len = utf8_seq_len(u + i, n - i);
+        if (len) {
+            message.append(buf + i, len);
+            i += len;
+        } else {
+            message += "\xEF\xBF\xBD";
+            i++;
+        }
+    }
 
     LogEntry entry;
     entry.kind = kind;
     entry.time = (double)time(nullptr);
-    entry.message = buf;
+    entry.message = std::move(message);
 
     {
         std::lock_guard lock(app->log_mutex);
