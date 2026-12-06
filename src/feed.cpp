@@ -23,7 +23,10 @@ static std::string url_protocol(const std::string &url)
     return {};
 }
 
-// Extract host from URL
+// Host of a URL, for the entry namespace. The authority ends at the
+// first '/' only, as it always has: ending it at '?' too would be
+// more correct, but would change the namespace, and so the identity
+// of every entry, of a feed like "https://example.com?format=atom".
 static std::string url_host(const std::string &url)
 {
     auto start = url.find("://");
@@ -31,6 +34,18 @@ static std::string url_host(const std::string &url)
     start += 3;
     auto end = url.find('/', start);
     if (end == std::string::npos) end = url.size();
+    // Userinfo ("user:token@host") is not the host. An '@' after a
+    // '?' or '#' is data, not a userinfo delimiter.
+    auto stop = std::min(end, url.find_first_of("?#", start));
+    auto at = std::string_view(url).substr(start, stop - start).rfind('@');
+    if (at != std::string_view::npos) start += at + 1;
+    // An IPv6 literal is full of colons; keep it whole, brackets
+    // included, or every such host shares the namespace "[".
+    if (start < end && url[start] == '[') {
+        auto close = url.find(']', start);
+        if (close != std::string::npos && close < end)
+            return url.substr(start, close - start + 1);
+    }
     // Strip port
     auto colon = url.find(':', start);
     if (colon != std::string::npos && colon < end) end = colon;
@@ -97,6 +112,36 @@ static bool has_uri_scheme(const std::string &s)
     return false;
 }
 
+// Path, query and fragment of a URI reference. "x?" has an empty
+// query, which RFC 3986 distinguishes from none.
+struct UriTail {
+    std::string_view path, query, fragment;
+    bool has_query = false, has_fragment = false;
+};
+
+static UriTail split_uri_tail(std::string_view s)
+{
+    UriTail t;
+    auto hash = s.find('#');
+    if (hash != std::string_view::npos) {
+        t.fragment = s.substr(hash + 1);
+        t.has_fragment = true;
+        s = s.substr(0, hash);
+    }
+    auto q = s.find('?');
+    if (q != std::string_view::npos) {
+        t.query = s.substr(q + 1);
+        t.has_query = true;
+        s = s.substr(0, q);
+    }
+    t.path = s;
+    return t;
+}
+
+// RFC 3986 §5.2.2. Query and fragment are split off both base and
+// reference first: treating them as path let a '/' in the base's
+// query pick the merge directory, and dot segments inside a query
+// got collapsed.
 static std::string resolve_url(const std::string &base, const std::string &ref)
 {
     if (ref.empty()) return base;
@@ -114,48 +159,51 @@ static std::string resolve_url(const std::string &base, const std::string &ref)
         return scheme + ":" + ref;
     }
 
-    std::string authority;
-    std::string base_path;
-    auto path_start = base.find('/', scheme_end + 3);
-    if (path_start != std::string::npos) {
-        authority = base.substr(scheme_end + 3, path_start - scheme_end - 3);
-        base_path = base.substr(path_start);
-    } else {
-        authority = base.substr(scheme_end + 3);
-        base_path = "/";
-    }
+    size_t auth_start = scheme_end + 3;
+    size_t auth_end = base.find_first_of("/?#", auth_start);
+    if (auth_end == std::string::npos) auth_end = base.size();
+    std::string_view base_sv = base;
+    UriTail b = split_uri_tail(base_sv.substr(auth_end));
+    UriTail r = split_uri_tail(ref);
 
-    std::string merged;
-    if (ref[0] == '/') {
-        merged = remove_dot_segments(ref);
+    std::string path;
+    std::string_view query = r.query;
+    bool has_query = r.has_query;
+    if (r.path.empty()) {
+        // "?page=2" or "#top": same document, so the base path stays,
+        // and its query too unless the reference brings one.
+        path = b.path;
+        if (!has_query) {
+            query = b.query;
+            has_query = b.has_query;
+        }
+    } else if (r.path[0] == '/') {
+        path = remove_dot_segments(std::string(r.path));
     } else {
-        auto last_slash = base_path.rfind('/');
-        if (last_slash != std::string::npos)
-            merged = base_path.substr(0, last_slash + 1) + ref;
+        auto last_slash = b.path.rfind('/');
+        std::string merged;
+        if (last_slash != std::string_view::npos)
+            merged = std::string(b.path.substr(0, last_slash + 1));
         else
-            merged = "/" + ref;
-        merged = remove_dot_segments(merged);
+            merged = "/";
+        merged += r.path;
+        path = remove_dot_segments(merged);
     }
 
-    return scheme + "://" + authority + merged;
+    std::string out = scheme + "://";
+    out += base_sv.substr(auth_start, auth_end - auth_start);
+    out += path;
+    if (has_query) {
+        out += '?';
+        out += query;
+    }
+    if (r.has_fragment) {
+        out += '#';
+        out += r.fragment;
+    }
+    return out;
 }
 
-static bool ci_match_at(const std::string &s, size_t pos,
-                        const char *lit, size_t n)
-{
-    if (pos + n > s.size()) return false;
-    for (size_t i = 0; i < n; i++)
-        if (std::tolower((unsigned char)s[pos + i]) !=
-            std::tolower((unsigned char)lit[i])) return false;
-    return true;
-}
-
-// Rewrite one occurrence of `attr` (e.g. "src" or "href") inside
-// `tag` by resolving its value against `base`. Modifies `tag`
-// in place. Handles double-quoted, single-quoted, and unquoted
-// attribute values. No-op if the attribute isn't present or the
-// value is already absolute (resolve_url returns ref unchanged
-// in that case, so tag.replace sees no diff).
 static std::string trim_ws(std::string_view s)
 {
     auto ws = [](char c) {
@@ -183,43 +231,93 @@ static std::string resolve_base(const std::string &base,
     return resolved.size() > max_base_len ? base : resolved;
 }
 
-static void rewrite_tag_attr(std::string &tag, const char *attr,
-                             const std::string &base)
+static bool is_html_space(char c)
 {
-    size_t n = std::strlen(attr);
-    for (size_t i = 1; i + n < tag.size(); i++) {
-        if (!ci_match_at(tag, i, attr, n)) continue;
-        char prev = tag[i - 1];
-        if (!(std::isspace((unsigned char)prev) || prev == '<'))
-            continue;
-        size_t p = i + n;
-        while (p < tag.size() && std::isspace((unsigned char)tag[p])) p++;
-        if (p >= tag.size() || tag[p] != '=') continue;
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+static bool ci_equal(std::string_view a, const char *b)
+{
+    if (a.size() != std::strlen(b)) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (std::tolower((unsigned char)a[i]) != b[i]) return false;
+    return true;
+}
+
+// Copy the start tag at html[i] (just past its '<') to `out`, with
+// its first src and href resolved against `base`. Attributes are
+// walked as a browser tokenizes them, so a '>' inside a quoted value
+// doesn't end the tag and "src = x" inside another value isn't taken
+// for the attribute. Returns the index past the tag, or npos when
+// the tag never ends, in which case `out` is left alone.
+static size_t rewrite_start_tag(const std::string &html, size_t i,
+                                const std::string &base, std::string &out)
+{
+    size_t start = i - 1;
+    size_t p = i;
+    while (p < html.size() && !is_html_space(html[p]) &&
+           html[p] != '/' && html[p] != '>')
         p++;
-        while (p < tag.size() && std::isspace((unsigned char)tag[p])) p++;
-        if (p >= tag.size()) continue;
-        char q = tag[p];
-        size_t vs, ve;
-        if (q == '"' || q == '\'') {
-            vs = p + 1;
-            ve = tag.find(q, vs);
-            if (ve == std::string::npos) return;
-        } else {
-            vs = p;
-            ve = vs;
-            while (ve < tag.size() &&
-                   !std::isspace((unsigned char)tag[ve]) &&
-                   tag[ve] != '>')
-                ve++;
+    std::string tag(html, start, p - start);
+    bool seen_src = false, seen_href = false;
+    for (;;) {
+        size_t ws = p;
+        while (p < html.size() && (is_html_space(html[p]) || html[p] == '/'))
+            p++;
+        if (p >= html.size()) return std::string::npos;
+        if (html[p] == '>') {
+            tag.append(html, ws, p - ws + 1);
+            out += tag;
+            return p + 1;
         }
-        std::string val = tag.substr(vs, ve - vs);
+        size_t name_start = p;
+        while (p < html.size() && !is_html_space(html[p]) &&
+               html[p] != '/' && html[p] != '>' &&
+               (html[p] != '=' || p == name_start))
+            p++;
+        std::string_view name(html.data() + name_start, p - name_start);
+        size_t q = p;
+        while (q < html.size() && is_html_space(html[q])) q++;
+        if (q >= html.size() || html[q] != '=') {
+            tag.append(html, ws, p - ws);
+            continue;
+        }
+        q++;
+        while (q < html.size() && is_html_space(html[q])) q++;
+        if (q >= html.size()) return std::string::npos;
+        size_t vs, ve, after;
+        if (html[q] == '"' || html[q] == '\'') {
+            vs = q + 1;
+            ve = html.find(html[q], vs);
+            if (ve == std::string::npos) return std::string::npos;
+            after = ve + 1;
+        } else {
+            vs = q;
+            ve = vs;
+            while (ve < html.size() && !is_html_space(html[ve]) &&
+                   html[ve] != '>')
+                ve++;
+            after = ve;
+        }
+        // Browsers use the first of a repeated attribute.
+        bool *seen = nullptr;
+        if (ci_equal(name, "src")) seen = &seen_src;
+        else if (ci_equal(name, "href")) seen = &seen_href;
+        tag.append(html, ws, vs - ws);
+        std::string val(html, vs, ve - vs);
         // Browsers ignore padding in URL attributes. Left in, a leading
         // space hides the scheme and the absolute URL gets appended to
-        // the base directory.
-        std::string resolved = resolve_url(base, trim_ws(val));
-        if (resolved != val)
-            tag.replace(vs, ve - vs, resolved);
-        return;
+        // the base directory. A same-page "#fn1" stays as it is: made
+        // absolute it names the feed document, not the article, and
+        // the preview handles bare fragments itself.
+        std::string ref = trim_ws(val);
+        if (seen && !*seen && !ref.empty() && ref[0] != '#')
+            tag += resolve_url(base, ref);
+        else
+            tag += val;
+        if (seen) *seen = true;
+        tag.append(html, ve, after - ve);
+        p = after;
     }
 }
 
@@ -243,17 +341,21 @@ static std::string rewrite_relative_urls_in_html(
     size_t budget = 2 * html.size() + 32768;
     size_t i = 0;
     while (i < html.size()) {
-        if (html[i] != '<') { out += html[i++]; continue; }
-        size_t tag_end = html.find('>', i);
-        if (tag_end == std::string::npos || out.size() > budget) {
+        // Only a start tag can carry src or href; end tags, comments
+        // and stray '<' are copied through as text.
+        if (html[i] != '<' || i + 1 >= html.size() ||
+            !std::isalpha((unsigned char)html[i + 1])) {
+            out += html[i++];
+            continue;
+        }
+        size_t next = out.size() > budget
+            ? std::string::npos
+            : rewrite_start_tag(html, i + 1, base, out);
+        if (next == std::string::npos) {
             out.append(html, i, std::string::npos);
             break;
         }
-        std::string tag = html.substr(i, tag_end - i + 1);
-        rewrite_tag_attr(tag, "src",  base);
-        rewrite_tag_attr(tag, "href", base);
-        out += tag;
-        i = tag_end + 1;
+        i = next;
     }
     return out;
 }
