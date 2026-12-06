@@ -36,6 +36,18 @@ private:
     // Default (no sort key) is insertion order, i.e. chronological.
     void apply_sort();
 
+    // One snapshot row: a copy of the log line plus what sorting and
+    // display need without re-deriving it per comparison.
+    struct Row {
+        LogEntry e;
+        size_t seq;    // index in app->log: insertion order, the tiebreak
+        size_t split;  // offset of the first ": " in e.message, or npos
+    };
+    // Strict total order for column `col` (-1: insertion order).
+    static bool row_less(const Row &a, const Row &b, int col, bool asc);
+    bool keep(LogKind k) const;
+    Row make_row(const LogEntry &e, size_t seq) const;
+
     Elfeed *app_;
     wxCheckBox *cb_info_ = nullptr;
     wxCheckBox *cb_req_ = nullptr;
@@ -49,14 +61,16 @@ private:
     void build_columns(const std::vector<std::string> &order);
 
     friend class LogListModel;
-    std::vector<LogEntry> snapshot_;
+    std::vector<Row> snapshot_;
     std::vector<std::string> default_order_;
 
     // Change-tracking for refresh() so it short-circuits on the
-    // common "on_wake polled me but nothing actually happened" path.
-    // Without this, every wake event re-runs model->Reset(), which
-    // yanks the user's manual scroll back to the top and makes the
-    // log un-scrollable during active fetches.
+    // common "on_wake polled me but nothing actually happened" path,
+    // and so growth only appends or inserts the new lines. A full
+    // model->Reset() yanks the user's manual scroll back to the top
+    // (and drops the selection off macOS), which made the log
+    // un-scrollable during active fetches. last_log_size_ counts
+    // the app->log entries already consumed into snapshot_.
     size_t last_log_size_     = 0;
     int    last_filter_mask_  = -1;  // sentinel: never refreshed
     bool   last_autoscroll_   = false;
