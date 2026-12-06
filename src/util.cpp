@@ -86,6 +86,23 @@ std::string elfeed_user_agent()
            " (+https://github.com/skeeto/elfeed2; feed reader)";
 }
 
+// Read an environment variable as UTF-8. Windows goes through
+// wxGetEnv (wide _wgetenv). Elsewhere wxGetEnv decodes with
+// wxConvLibc, and wxGTK leaves LC_CTYPE at "C", so a non-ASCII
+// XDG_*_HOME came back empty and was silently ignored; take the bytes
+// as they are instead.
+static wxString env_var(const char *name)
+{
+#ifdef __WXMSW__
+    wxString v;
+    if (!wxGetEnv(name, &v)) v.clear();
+    return v;
+#else
+    const char *v = std::getenv(name);
+    return v ? wxString::FromUTF8(v) : wxString();
+#endif
+}
+
 std::string user_data_dir()
 {
     wxString app = (wxTheApp && !wxTheApp->GetAppName().empty())
@@ -97,8 +114,8 @@ std::string user_data_dir()
     // the ~/.local/share fallback stays Linux-only, because applying
     // it elsewhere would silently move existing macOS / Windows
     // databases out from under users who never asked for XDG.
-    wxString base;
-    if (wxGetEnv("XDG_DATA_HOME", &base) && !base.empty())
+    wxString base = env_var("XDG_DATA_HOME");
+    if (!base.empty())
         return (base + "/" + app).utf8_string();
 
 #if defined(__WXGTK__) || defined(__linux__) || defined(__FreeBSD__)
@@ -107,8 +124,8 @@ std::string user_data_dir()
     // flip doesn't take effect for GetUserDataDir in practice and
     // the DB ends up at $HOME/.<app> — the pre-XDG "classic" wx
     // default. Build the XDG default by hand.
-    wxString home;
-    if (!wxGetEnv("HOME", &home) || home.empty())
+    wxString home = env_var("HOME");
+    if (home.empty())
         home = wxGetHomeDir();
     return (home + "/.local/share/" + app).utf8_string();
 #else
@@ -125,13 +142,13 @@ std::string user_config_dir()
     //   1. $XDG_CONFIG_HOME/<app>   (explicit opt-in, wins on all OSes)
     //   2. $HOME/.config/<app>
     //   3. $USERPROFILE/.config/<app>   (Windows-only fallback)
-    // wxGetEnv is wide internally on Windows, so this is Unicode-safe.
-    wxString base;
-    if (!wxGetEnv("XDG_CONFIG_HOME", &base) || base.empty()) {
-        wxString home;
-        if (!wxGetEnv("HOME", &home) || home.empty()) {
+    wxString base = env_var("XDG_CONFIG_HOME");
+    if (base.empty()) {
+        wxString home = env_var("HOME");
+        if (home.empty()) {
 #ifdef __WXMSW__
-            if (!wxGetEnv("USERPROFILE", &home) || home.empty())
+            home = env_var("USERPROFILE");
+            if (home.empty())
                 home = wxGetHomeDir();
 #else
             home = wxGetHomeDir();

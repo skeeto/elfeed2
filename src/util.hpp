@@ -47,10 +47,10 @@ bool make_directory(const std::string &path);
 std::string user_data_dir();
 
 // Per-user config directory for this app (hand-edited text config).
-// Follows XDG on Unix/macOS so users can reach it from a terminal
-// without Finder gymnastics; falls back to the data dir on Windows.
-//   macOS / Linux:  $XDG_CONFIG_HOME/<app> (default ~/.config/<app>)
-//   Windows:        %APPDATA%\<app>
+// The same XDG-style cascade on every OS, so users can reach it from
+// a terminal instead of digging under AppData or Library:
+//   $XDG_CONFIG_HOME/<app>, else $HOME/.config/<app>,
+//   else (Windows only) %USERPROFILE%\.config\<app>
 std::string user_config_dir();
 
 // The user's home directory (e.g. for `~` expansion in config paths).
