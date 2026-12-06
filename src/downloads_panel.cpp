@@ -3,6 +3,7 @@
 
 #include <wx/button.h>
 #include <wx/clipbrd.h>
+#include <wx/filename.h>
 #include <wx/menu.h>
 #include <wx/sizer.h>
 #include <wx/variant.h>
@@ -366,9 +367,16 @@ void DownloadsPanel::on_context_menu(wxDataViewEvent &event)
             wxTheClipboard->Close();
         }
         break;
-    case ID_Reveal:
-        reveal_in_file_manager(dest_path);
+    case ID_Reveal: {
+        // An HTTP download still in progress lives under its .part
+        // name until it completes.
+        std::string p = dest_path;
+        if (!wxFileName::FileExists(wxString::FromUTF8(p)) &&
+            wxFileName::FileExists(wxString::FromUTF8(p + ".part")))
+            p += ".part";
+        reveal_in_file_manager(p);
         break;
+    }
     }
 }
 

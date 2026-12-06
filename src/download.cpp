@@ -15,7 +15,8 @@
 #include "http.hpp"
 #include "util.hpp"
 
-#include <wx/ffile.h>
+#include <wx/filefn.h>
+#include <wx/wxcrt.h>
 #include <wx/log.h>
 #include <wx/process.h>
 #include <wx/stream.h>
@@ -24,7 +25,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <thread>
 
@@ -282,7 +286,10 @@ struct HttpJob {
     std::atomic<bool>     cancelled{false};
 
     // Written on the worker before `finished` flips; only read after.
-    int         status = 0;
+    // `aborted` means the user cancelled (pause / remove / quit), which
+    // is neither a success nor a failure to count.
+    bool        succeeded = false;
+    bool        aborted = false;
     std::string error;
 };
 
@@ -304,15 +311,46 @@ static std::string format_bytes(uint64_t n)
     return buf;
 }
 
+// Move a finished .part file to its final name. The name was chosen
+// at enqueue time, so another item (or the user) may have taken it
+// since; pick the next free " (N)" name then.
+static bool finalize_part(const std::string &part, const std::string &dest)
+{
+    wxString wpart = wxString::FromUTF8(part);
+    if (wxRenameFile(wpart, wxString::FromUTF8(dest), false)) return true;
+    size_t slash = dest.find_last_of("/\\");
+    std::string dir = slash == std::string::npos ? "" : dest.substr(0, slash);
+    std::string base = slash == std::string::npos ? dest
+                                                  : dest.substr(slash + 1);
+    std::string ext;
+    size_t dot = base.rfind('.');
+    if (dot != std::string::npos && dot > 0) {
+        ext = base.substr(dot + 1);
+        base.erase(dot);
+    }
+    std::string alt = disambiguate_path(dir, base, ext);
+    return wxRenameFile(wpart, wxString::FromUTF8(alt), false);
+}
+
 static void http_worker(Elfeed *app, HttpJob *job, std::string url)
 {
+    // wx file functions report failures through wxLogSysError, which
+    // from this thread becomes a modal popup on the UI thread. The
+    // reason reaches the Log panel through job->error instead.
+    wxLogNull quiet;
+
     // Make sure http_init() has run — it initializes the CA bundle on
     // POSIX. Cheap if already done.
     http_init();
 
-    wxFFile out;
-    if (!out.Open(wxString::FromUTF8(job->dest), "wb")) {
-        job->error = "cannot open output file: " + job->dest;
+    // Stream into a .part file and rename only on success, so a
+    // cancel, a dead link's error page or a transfer cut short never
+    // sits under the final name looking like a finished episode.
+    std::string part = job->dest + ".part";
+    FILE *out = wxFopen(wxString::FromUTF8(part), "wb");
+    if (!out) {
+        job->error = "cannot open output file: " + part + ": " +
+                     std::strerror(errno);
         job->finished = true;
         app_wake_ui(app);
         return;
@@ -321,33 +359,63 @@ static void http_worker(Elfeed *app, HttpJob *job, std::string url)
     HttpDownloadRequest req;
     req.url = std::move(url);
     req.user_agent = elfeed_user_agent();
+    // Per read, not per transfer: a stalled connection gives up after
+    // this long instead of the HTTP library's 5 minutes, which is how
+    // long cancel (only seen when data arrives) and quit could block.
+    req.timeout_seconds = 30;
 
-    req.write = [&out, job](const char *data, size_t n) -> bool {
+    std::string write_error;
+    req.write = [out, job, &write_error](const char *data, size_t n) -> bool {
         if (job->cancelled.load()) return false;
-        if (out.Write(data, n) != n || out.Error()) return false;
+        if (fwrite(data, 1, n, out) != n) {
+            write_error = std::strerror(errno);
+            return false;
+        }
         return true;
     };
-    req.progress = [job, app](uint64_t cur, uint64_t total) -> bool {
+    // The backends call this once per received chunk (~16 KiB), and
+    // each wake runs the whole on_wake, so wake at most every 100 ms.
+    // The final wake below covers completion.
+    std::chrono::steady_clock::time_point last_wake{};
+    req.progress = [job, app, last_wake](uint64_t cur,
+                                         uint64_t total) mutable -> bool {
         if (job->cancelled.load()) return false;
         job->cur.store(cur);
         job->total.store(total);
-        app_wake_ui(app);
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_wake >= std::chrono::milliseconds(100)) {
+            last_wake = now;
+            app_wake_ui(app);
+        }
         return true;
     };
 
     HttpDownloadResult res = http_download(req);
-    out.Close();
+    // stdio holds the tail of the file until fclose, so a full disk
+    // or a quota can surface only here.
+    if (fclose(out) != 0 && write_error.empty())
+        write_error = std::strerror(errno);
 
-    if (res.cancelled) {
-        job->error = "cancelled";
+    bool ok = !res.cancelled && res.error.empty() && write_error.empty() &&
+              res.status >= 200 && res.status < 300;
+    if (ok) {
+        if (finalize_part(part, job->dest)) {
+            job->succeeded = true;
+        } else {
+            job->error = "cannot rename " + part + " to " + job->dest;
+        }
+    } else if (job->cancelled.load()) {
+        job->aborted = true;
+    } else if (!write_error.empty()) {
+        job->error = "write failed: " + part + ": " + write_error;
     } else if (!res.error.empty()) {
         job->error = res.error;
-    } else if (res.status < 200 || res.status >= 300) {
+    } else {
         char buf[64];
         snprintf(buf, sizeof(buf), "HTTP %d", res.status);
         job->error = buf;
     }
-    job->status = res.status;
+    if (!job->succeeded) wxRemoveFile(wxString::FromUTF8(part));
 
     job->finished = true;
     app_wake_ui(app);
@@ -385,7 +453,7 @@ static void http_pump(Elfeed *app)
 
     if (g_http->thread.joinable()) g_http->thread.join();
 
-    if (g_http->error.empty() && g_http->status >= 200 && g_http->status < 300) {
+    if (g_http->succeeded) {
         // Success: drop the item from the queue.
         int id = g_http->item_id;
         app->downloads.erase(
@@ -393,7 +461,7 @@ static void http_pump(Elfeed *app)
                            [id](auto &d) { return d.id == id; }),
             app->downloads.end());
     } else if (item) {
-        if (g_http->error != "cancelled") {
+        if (!g_http->aborted) {
             item->failures++;
             const std::string msg = g_http->error.empty()
                                         ? "HTTP download failed"
