@@ -482,8 +482,9 @@ struct Stmt {
 
 } // namespace
 
-bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
+bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
 {
+    if (changed) *changed = false;
     if (!app->db || entries.empty()) return true;
 
     // Main row upsert. title/link/content can change on refetch; the
@@ -682,6 +683,9 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         != SQLITE_OK)
         return fail("begin");
 
+    // Reported only after COMMIT: a rolled-back batch changed nothing.
+    bool any_change = false;
+
     // Rowids whose title, link or content was written, for the FTS
     // pass after the loop.
     std::vector<sqlite3_int64> fts_rowids;
@@ -735,6 +739,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         if (written && have_fts)
             fts_rowids.push_back(existed ? rowid
                                          : sqlite3_last_insert_rowid(app->db));
+        any_change |= written || !existed;
 
         if (!existed) {
             for (auto &tag : e.tags) {
@@ -747,6 +752,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
 
         int same = existed ? same_authors(e) : 1;
         if (same < 0) return fail("read authors");
+        any_change |= !same;
         if (existed && !same) {
             sqlite3_bind_text(auth_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(auth_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
@@ -765,6 +771,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
 
         same = existed ? same_enclosures(e) : 1;
         if (same < 0) return fail("read enclosures");
+        any_change |= !same;
         if (existed && !same) {
             sqlite3_bind_text(enc_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(enc_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
@@ -803,6 +810,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     if (sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr)
         != SQLITE_OK)
         return fail("commit");
+    if (changed) *changed = any_change;
     return true;
 }
 

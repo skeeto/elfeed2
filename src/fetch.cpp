@@ -303,7 +303,11 @@ bool fetch_process_results(Elfeed *app)
 
     if (results.empty()) return just_finished;
 
+    // Only changes the user can see count: an all-304 batch would
+    // otherwise requery the listing and refresh the Feeds panel for
+    // nothing.
     bool titles_changed = false;
+    bool visible_change = just_finished;
 
     for (auto &r : results) {
         Feed *feed = nullptr;
@@ -399,7 +403,9 @@ bool fetch_process_results(Elfeed *app)
         // (still with the old validators).
         if (feed->last_update == 0 && feed->failures == 0)
             db_update_feed(app, *feed);
-        bool stored = db_add_entries(app, parsed.entries);
+        bool entries_changed = false;
+        bool stored = db_add_entries(app, parsed.entries, &entries_changed);
+        visible_change |= entries_changed;
 
         // Both validators follow the latest full response. A stale
         // ETag the server no longer sends would otherwise ride along
@@ -434,6 +440,7 @@ bool fetch_process_results(Elfeed *app)
                            : same_ns ? " (consider updating config)"
                                      : "");
             }
+            if (feed->canonical_url != r.final_url) visible_change = true;
             feed->canonical_url = r.final_url;
         } else {
             // The redirect stopped (it was temporary, or the config
@@ -441,6 +448,7 @@ bool fetch_process_results(Elfeed *app)
             // Feeds panel marker, Copy URL and Subscribe stop using
             // it. final_url is empty unless a redirect really
             // happened, on both backends.
+            if (!feed->canonical_url.empty()) visible_change = true;
             feed->canonical_url.clear();
         }
         if (stored) {
@@ -456,5 +464,5 @@ bool fetch_process_results(Elfeed *app)
     // this runs on the UI thread once per wake, so skip it when no
     // title changed, as for 304s and errors.
     if (titles_changed) db_load_feed_titles(app);
-    return true;
+    return visible_change || titles_changed;
 }

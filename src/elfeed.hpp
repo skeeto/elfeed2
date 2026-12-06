@@ -345,8 +345,11 @@ void db_close(Elfeed *app);
 // Upsert a batch of entries in one transaction, all or nothing.
 // Returns false (after logging) when nothing was stored, e.g. on a
 // full disk, so callers can avoid recording validators for a batch
-// that never landed.
-bool db_add_entries(Elfeed *app, std::vector<Entry> &entries);
+// that never landed. `changed`, if given, is set when the batch
+// inserted an entry or rewrote one's title, link, content, authors
+// or enclosures, i.e. when the entry list may look different.
+bool db_add_entries(Elfeed *app, std::vector<Entry> &entries,
+                    bool *changed = nullptr);
 // `default_limit > 0` caps result rows when the filter itself
 // doesn't specify `#N`. Used by the live-listing path to bound
 // work to the visible viewport (plus scroll buffer) — classic
@@ -533,8 +536,11 @@ std::string msw_quote_arg(const std::string &arg);
 // Fetching
 void fetch_all(Elfeed *app);
 void fetch_stop(Elfeed *app);
-// Drain the worker->UI inbox. Returns true if at least one result was
-// processed (so the caller knows whether to requery the entry list).
+// Drain the worker->UI inbox. Returns true when something visible
+// changed (entries stored or rewritten, a feed title or redirect
+// target changed) or the batch just finished, so the caller knows
+// whether to requery the entry list and refresh the Feeds panel.
+// 304s and errors alone return false.
 bool fetch_process_results(Elfeed *app);
 
 // Logging.

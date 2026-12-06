@@ -1126,12 +1126,13 @@ void MainFrame::set_filter_to_category(const std::string &tag)
 
 void MainFrame::on_wake(wxThreadEvent &)
 {
-    // Every drained result (304s and errors included) and the end of
-    // a batch return true here. The refresh costs a full listing
-    // query plus the Feeds panel's grouped queries, too much to run
-    // per result, so results only mark it due; the timer is not
-    // restarted while pending, so arrivals still show up steadily
-    // during a long fetch.
+    // True when a drained result changed something visible (entries
+    // stored or rewritten, a feed title or redirect target) and at
+    // the end of a batch; 304s and errors alone don't count. The
+    // refresh costs a full listing query plus the Feeds panel's
+    // grouped queries, too much to run per result, so results only
+    // mark it due; the timer is not restarted while pending, so
+    // arrivals still show up steadily during a long fetch.
     if (fetch_process_results(app_)) {
         fetch_dirty_ = true;
         if (!fetch_refresh_timer_.IsRunning())
@@ -1186,8 +1187,9 @@ void MainFrame::fetch_refresh()
     // toggle_pane.
     if (pane_shown("feeds") && feeds_) feeds_->refresh();
     // Activity's DB query is the only one of the bottom panes that
-    // touches real storage, so it waits for a fetch refresh rather
-    // than running on every wake.
+    // touches real storage, so it waits for a fetch refresh, which
+    // means new or changed entries, rather than running on every
+    // wake.
     if (pane_shown("activity") && activity_) activity_->refresh();
     update_status_background();
 }
