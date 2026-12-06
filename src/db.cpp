@@ -40,7 +40,14 @@ CREATE TABLE IF NOT EXISTS entry (
     PRIMARY KEY (namespace, id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_entry_date ON entry(date DESC, namespace, id);
+-- Declared ascending with descending tiebreaks: a reverse scan
+-- yields the newest-first listing order (date DESC, namespace, id),
+-- and new entries, which nearly always carry the newest date, append
+-- at the right edge. Declared (date DESC, ...) every insert split a
+-- page at the left edge, which leaves pages half empty and the index
+-- twice its size. db_open drops an index of the old shape.
+CREATE INDEX IF NOT EXISTS idx_entry_date
+    ON entry(date ASC, namespace DESC, id DESC);
 -- date rides along so the per-feed MAX(date) in
 -- db_feed_newest_entry_dates is a covering scan instead of a table
 -- seek per entry. This replaced idx_entry_feed(feed_url), which
@@ -211,6 +218,30 @@ std::string db_open(Elfeed *app)
     // a write during its transaction fails at once, and a read mark
     // or tag edit is lost. Short, because it blocks the UI thread.
     sqlite3_busy_timeout(app->db, 2000);
+
+    // Unused memory isn't allocated, but what a large listing touches
+    // stays: up to 64 MiB. The listing walks more pages than the 2 MB
+    // default holds, so each requery read them all back from the OS.
+    sqlite3_exec(app->db, "PRAGMA cache_size=-65536",
+                 nullptr, nullptr, nullptr);
+
+    // CREATE INDEX IF NOT EXISTS never redefines an index, so drop
+    // idx_entry_date if it still has its original (date DESC, ...)
+    // shape and let schema_sql rebuild it, once, packed.
+    {
+        sqlite3_stmt *old = nullptr;
+        bool stale = false;
+        if (sqlite3_prepare_v2(app->db,
+                "SELECT 1 FROM sqlite_master WHERE type='index'"
+                " AND name='idx_entry_date' AND sql LIKE '%date DESC%'",
+                -1, &old, nullptr) == SQLITE_OK) {
+            stale = sqlite3_step(old) == SQLITE_ROW;
+            sqlite3_finalize(old);
+        }
+        if (stale)
+            sqlite3_exec(app->db, "DROP INDEX idx_entry_date",
+                         nullptr, nullptr, nullptr);
+    }
 
     // A file that isn't a database, or a system SQLite without FTS5,
     // fails here. The handle stays open, since reads may still work.
@@ -950,11 +981,12 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         }
     }
 
-    // idx_entry_date `(date DESC, namespace, id)`, or for a single
-    // feed idx_entry_feed_date, drives the scan and rows stream in
-    // display order. ASC is a reverse scan, which yields the
-    // tiebreak columns descending, so SQLite adds a sorter for each
-    // run of equal dates; rows still stream. The FTS path, a list of
+    // idx_entry_date `(date ASC, namespace DESC, id DESC)` scanned in
+    // reverse, or for a single feed idx_entry_feed_date, drives the
+    // scan and rows stream in display order. ASC is a forward scan
+    // of idx_entry_date, which yields the tiebreak columns
+    // descending, so SQLite adds a sorter for each run of equal
+    // dates; rows still stream. The FTS path, a list of
     // several feeds and a tag-driven scan sort every candidate before
     // the first row in either direction.
     const char *order = ascending
