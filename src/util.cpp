@@ -44,34 +44,34 @@ void reveal_in_file_manager(const std::string &path)
     if (path.empty()) return;
     wxString p = wxString::FromUTF8(path);
 
-#if defined(__WXMAC__) || defined(__WXMSW__)
-    // Shell-quote with double quotes; escape embedded `"` so a
-    // pathological filename can't break out of the quoted argument.
-    // Lambda only declared on platforms that use it — without the
-    // ifdef guard it triggers -Wunused-but-set-variable on Linux.
-    auto quote = [](const wxString &s) {
-        wxString out = "\"";
-        for (size_t i = 0; i < s.size(); i++) {
-            if (s[i] == '"' || s[i] == '\\') out += '\\';
-            out += s[i];
-        }
-        out += "\"";
-        return out;
-    };
-#endif
-
 #if defined(__WXMAC__)
-    // `open -R` reveals (selects) the file in its Finder window.
-    wxExecute("/usr/bin/open -R " + quote(p), wxEXEC_ASYNC);
+    // `open -R` reveals (selects) the file in its Finder window. wx
+    // splits this string Unix-style, so quote and backslash-escape.
+    wxString q = "\"";
+    for (size_t i = 0; i < p.size(); i++) {
+        if (p[i] == '"' || p[i] == '\\') q += '\\';
+        q += p[i];
+    }
+    q += "\"";
+    wxExecute("/usr/bin/open -R " + q, wxEXEC_ASYNC);
 #elif defined(__WXMSW__)
-    // `explorer.exe /select,<path>` — comma separator, no space.
-    wxExecute("explorer.exe /select," + quote(p), wxEXEC_ASYNC);
+    // `explorer.exe /select,<path>` — comma separator, no space. wx
+    // hands this string to CreateProcess verbatim, so backslashes are
+    // literal and must not be doubled, and Explorer wants them rather
+    // than the '/' our own path joins produce. '"' can't occur in a
+    // Windows file name, so plain quotes are enough.
+    p.Replace("/", "\\");
+    wxExecute("explorer.exe /select,\"" + p + "\"", wxEXEC_ASYNC);
 #else
-    // Linux: no portable reveal verb; just open the parent dir
-    // through the system's default handler (xdg-open / kde-open).
-    wxFileName fn(p);
-    wxString dir = fn.GetPath();
-    if (dir.empty()) dir = p;
+    // Linux: no portable reveal verb; open the containing directory
+    // through the system's default handler (xdg-open / kde-open). A
+    // directory is opened itself: wxFileName would treat its last
+    // component as a file name and open the parent.
+    wxString dir = p;
+    if (!wxFileName::DirExists(p)) {
+        dir = wxFileName(p).GetPath();
+        if (dir.empty()) dir = p;
+    }
     wxLaunchDefaultApplication(dir);
 #endif
 }
