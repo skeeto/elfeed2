@@ -684,6 +684,14 @@ double parse_rfc822(const std::string &s)
 // the column's wxString title (assumed not to contain ',', '=', or
 // ':' — true for all our columns). Hidden is "0" or "1".
 
+// Last known positive width per control and column title. wxGTK
+// reports 0 for every column of a control that was never shown (a
+// hidden AUI pane is never size-allocated), and saving that would
+// wipe the user's widths for good, since 0 means "default" on load.
+static std::unordered_map<const wxDataViewCtrl *,
+                          std::unordered_map<std::string, int>>
+    known_widths;
+
 std::string dataview_serialize_columns(wxDataViewCtrl *ctrl)
 {
     // Emit columns in display order (which can differ from model
@@ -701,13 +709,22 @@ std::string dataview_serialize_columns(wxDataViewCtrl *ctrl)
                   return a.first < b.first;
               });
 
+    auto &known = known_widths[ctrl];
     std::string out;
     for (auto &[pos, col] : by_pos) {
         (void)pos;
+        std::string title = col->GetTitle().utf8_string();
+        int width = col->GetWidth();
+        if (width > 0) {
+            known[title] = width;
+        } else {
+            auto it = known.find(title);
+            if (it != known.end()) width = it->second;
+        }
         if (!out.empty()) out += ',';
-        out += col->GetTitle().utf8_string();
+        out += title;
         out += '=';
-        out += std::to_string(col->GetWidth());
+        out += std::to_string(width);
         out += ':';
         out += col->IsHidden() ? '1' : '0';
     }
@@ -792,13 +809,24 @@ void dataview_apply_columns(wxDataViewCtrl *ctrl, const std::string &saved)
         by_title[title] = {width, hidden};
     }
 
+    auto &known = known_widths[ctrl];
+    for (auto &[title, wh] : by_title)
+        if (wh.first > 0) known[title] = wh.first;
+
+    bool any_visible = false;
     for (unsigned i = 0; i < ctrl->GetColumnCount(); i++) {
         auto *col = ctrl->GetColumn(i);
         auto it = by_title.find(col->GetTitle().utf8_string());
-        if (it == by_title.end()) continue;
-        if (it->second.first > 0) col->SetWidth(it->second.first);
-        col->SetHidden(it->second.second);
+        if (it != by_title.end()) {
+            if (it->second.first > 0) col->SetWidth(it->second.first);
+            col->SetHidden(it->second.second);
+        }
+        any_visible |= !col->IsHidden();
     }
+    // With every column hidden there is no header to right-click on
+    // Windows and GTK, so the column menu could never be reopened.
+    if (!any_visible && ctrl->GetColumnCount() > 0)
+        ctrl->GetColumn(0)->SetHidden(false);
 }
 
 void dataview_show_column_menu(wxDataViewCtrl *ctrl,
@@ -806,10 +834,16 @@ void dataview_show_column_menu(wxDataViewCtrl *ctrl,
 {
     wxMenu menu;
     const int base_id = wxID_HIGHEST + 100;
+    unsigned visible = 0;
+    for (unsigned i = 0; i < ctrl->GetColumnCount(); i++)
+        visible += !ctrl->GetColumn(i)->IsHidden();
     for (unsigned i = 0; i < ctrl->GetColumnCount(); i++) {
         auto *col = ctrl->GetColumn(i);
         auto *item = menu.AppendCheckItem(base_id + (int)i, col->GetTitle());
         item->Check(!col->IsHidden());
+        // Hiding the last visible column removes the header this menu
+        // is opened from (on Windows and GTK), with no way back.
+        if (!col->IsHidden() && visible == 1) item->Enable(false);
     }
     menu.Bind(wxEVT_MENU,
               // base_id is a const int with a constant-expression
