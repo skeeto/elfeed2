@@ -575,10 +575,23 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     Stmt enc_sel_stmt, enc_del_stmt, enc_ins_stmt;
     Stmt fts_sel_stmt, fts_ins_stmt;
 
-    // A library without FTS5 can't prepare the entry_fts write, and
-    // on a database created with FTS5 not even the entry upsert
-    // (the DELETE trigger names entry_fts). Say so rather than
-    // dropping every entry silently.
+    // Without FTS5, db_open's schema stops at the CREATE VIRTUAL
+    // TABLE, so entry_fts doesn't exist. Store entries anyway and
+    // skip indexing: only bare-word filters need the index, and
+    // rejecting every batch would store nothing at all.
+    bool have_fts = false;
+    {
+        Stmt q;
+        if (sqlite3_prepare_v2(app->db,
+                "SELECT 1 FROM sqlite_master WHERE name='entry_fts'",
+                -1, &q.p, nullptr) == SQLITE_OK)
+            have_fts = sqlite3_step(q) == SQLITE_ROW;
+    }
+
+    // A database created with FTS5 but opened by a library without
+    // it can't prepare even the entry upsert (the DELETE trigger
+    // names entry_fts). Say so rather than dropping every entry
+    // silently.
     auto prep = [&](const char *sql, Stmt &out) {
         if (sqlite3_prepare_v2(app->db, sql, -1, &out.p, nullptr)
             == SQLITE_OK)
@@ -594,7 +607,8 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         !prep(author_del, auth_del_stmt) || !prep(author_ins, auth_ins_stmt) ||
         !prep(enc_sel, enc_sel_stmt) ||
         !prep(enc_del, enc_del_stmt) || !prep(enc_ins, enc_ins_stmt) ||
-        !prep(fts_sel, fts_sel_stmt) || !prep(fts_ins, fts_ins_stmt))
+        (have_fts && (!prep(fts_sel, fts_sel_stmt) ||
+                      !prep(fts_ins, fts_ins_stmt))))
         return false;
 
     // The batch is all or nothing. On SQLITE_FULL, SQLITE_IOERR and
@@ -718,7 +732,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
             }
             return fail("insert entry");
         }
-        if (written)
+        if (written && have_fts)
             fts_rowids.push_back(existed ? rowid
                                          : sqlite3_last_insert_rowid(app->db));
 
