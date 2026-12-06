@@ -56,6 +56,10 @@ private:
     void on_key(wxKeyEvent &);
     void on_sort(wxDataViewEvent &);
 
+    // Confirm, then clear `unread` from every entry of the feed.
+    // Takes a copy because the refresh it triggers rebuilds rows_.
+    void mark_all_read(Row r);
+
     // Sort rows_ in place by the current column header sort state.
     // Called from refresh() and the column-sorted event handler.
     void apply_sort();

@@ -49,6 +49,11 @@ public:
     // for scrolling, etc.) still works.
     void on_detail_key(wxKeyEvent &e);
 
+    // Reload app->entries and every view derived from them after a
+    // panel changed tags directly in the DB (FeedsPanel's Mark All
+    // as Read), since the in-memory entries are then stale.
+    void entries_changed();
+
 private:
     // ---- Building ----
     void build_menus();

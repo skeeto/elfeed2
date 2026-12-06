@@ -335,6 +335,11 @@ void db_feed_newest_entry_dates(
 // panel's Unread column. Feeds with no unread entries are absent.
 void db_feed_unread_counts(
     Elfeed *app, std::unordered_map<std::string, int64_t> &out);
+// Remove `unread` from every entry stored under `url` or, if
+// non-empty, `canonical_url`. Returns the number of entries changed.
+// Touches only the DB: callers must requery app->entries.
+int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
+                          const std::string &canonical_url);
 // Empty the image cache and VACUUM the DB. Returns approximate
 // bytes freed (file-size delta before → after). Blocks on the
 // UI thread while running — VACUUM rebuilds the whole file, so

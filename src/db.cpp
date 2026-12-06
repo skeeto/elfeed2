@@ -992,6 +992,29 @@ void db_feed_unread_counts(
     sqlite3_finalize(stmt);
 }
 
+int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
+                          const std::string &canonical_url)
+{
+    if (!app->db) return 0;
+    // One statement so hundreds of entries cost one fsync rather than
+    // one per db_untag. Walking idx_tag visits only unread rows, each
+    // checked against its entry by primary key.
+    const char *sql =
+        "DELETE FROM entry_tag WHERE tag='unread' AND EXISTS"
+        " (SELECT 1 FROM entry e WHERE e.namespace=entry_tag.namespace"
+        "  AND e.id=entry_tag.entry_id AND e.feed_url IN (?,?))";
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return 0;
+    const std::string &alt = canonical_url.empty() ? url : canonical_url;
+    sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, alt.c_str(), -1, SQLITE_TRANSIENT);
+    int64_t n = 0;
+    if (sqlite3_step(stmt) == SQLITE_DONE) n = sqlite3_changes(app->db);
+    sqlite3_finalize(stmt);
+    return n;
+}
+
 void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag)
 {

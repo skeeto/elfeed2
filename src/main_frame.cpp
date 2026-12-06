@@ -1395,6 +1395,15 @@ static void add_unread(Entry &e, Elfeed *app)
     }
 }
 
+void MainFrame::entries_changed()
+{
+    // requery also re-renders the preview, so its tag subtitle
+    // drops a stale "unread" along with the list's bold rows.
+    requery();
+    update_status();
+    refresh_feed_counts();
+}
+
 void MainFrame::refresh_feed_counts()
 {
     // The Unread column is a grouped DB query, so skip it while the

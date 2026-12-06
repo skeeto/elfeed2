@@ -4,6 +4,7 @@
 
 #include <wx/clipbrd.h>
 #include <wx/menu.h>
+#include <wx/msgdlg.h>
 #include <wx/sizer.h>
 #include <wx/utils.h>
 #include <wx/variant.h>
@@ -215,7 +216,8 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
 
     enum { ID_CopyFeed = wxID_HIGHEST + 1,
            ID_CopyCanonical,
-           ID_OpenBrowser };
+           ID_OpenBrowser,
+           ID_MarkAllRead };
     wxMenu menu;
     // Canonical URL copy only shows up when there is one — hiding
     // rather than graying it out keeps the menu short on the common
@@ -230,6 +232,8 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
     }
     menu.AppendSeparator();
     menu.Append(ID_OpenBrowser, "Open in &Browser");
+    menu.AppendSeparator();
+    menu.Append(ID_MarkAllRead, "Mark All as &Read");
 
     // The row doesn't auto-select on right-click (macOS especially);
     // select it so the keystroke bindings below act on the same row
@@ -246,6 +250,36 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
         const std::string &target =
             r.canonical_url.empty() ? r.url : r.canonical_url;
         wxLaunchDefaultBrowser(wxString::FromUTF8(iri_to_uri(target)));
+    } else if (choice == ID_MarkAllRead) {
+        mark_all_read(r);
+    }
+}
+
+void FeedsPanel::mark_all_read(Row r)
+{
+    auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    if (r.unread <= 0) {
+        if (frame) frame->flash_status("No unread entries");
+        return;
+    }
+    // Confirm because there's no undo: read state isn't recorded
+    // anywhere else, so a misclick would otherwise lose track of
+    // everything still waiting in the feed.
+    wxString msg = wxString::Format(
+        "Mark %lld %s in ", (long long)r.unread,
+        r.unread == 1 ? "entry" : "entries");
+    msg += wxString::FromUTF8(r.title);
+    msg += " as read?";
+    if (wxMessageBox(msg, "Mark All as Read",
+                     wxYES_NO | wxICON_QUESTION, this) != wxYES)
+        return;
+
+    int64_t n = db_feed_mark_read(app_, r.url, r.canonical_url);
+    if (frame) {
+        frame->entries_changed();
+        frame->flash_status(wxString::Format(
+            "Marked %lld %s as read", (long long)n,
+            n == 1 ? "entry" : "entries"));
     }
 }
 
