@@ -356,8 +356,11 @@ struct HttpJob {
     std::atomic<uint64_t> total{0};
     std::atomic<bool>     finished{false};
 
-    // UI → worker
+    // UI → worker. Set through cancel_http, never directly: the flag
+    // alone is only seen when data arrives, `active` is what lets
+    // http_abort break a read that is blocked on a stalled server.
     std::atomic<bool>     cancelled{false};
+    std::atomic<bool>     active{true};
 
     // Written on the worker before `finished` flips; only read after.
     // `aborted` means the user cancelled (pause / remove / quit), which
@@ -368,6 +371,13 @@ struct HttpJob {
 };
 
 static std::unique_ptr<HttpJob> g_http;
+
+static void cancel_http(HttpJob *job)
+{
+    job->cancelled = true;
+    job->active = false;
+    http_abort(&job->active);
+}
 
 static std::string format_bytes(uint64_t n)
 {
@@ -433,9 +443,10 @@ static void http_worker(Elfeed *app, HttpJob *job, std::string url)
     HttpDownloadRequest req;
     req.url = std::move(url);
     req.user_agent = elfeed_user_agent();
-    // Per read, not per transfer: a stalled connection gives up after
-    // this long instead of the HTTP library's 5 minutes, which is how
-    // long cancel (only seen when data arrives) and quit could block.
+    req.active = &job->active;
+    // Per read, not per transfer: a stalled connection fails after
+    // this long instead of the HTTP library's 5 minutes, so the queue
+    // moves on and the retry backoff takes over.
     req.timeout_seconds = 30;
 
     std::string write_error;
@@ -728,7 +739,7 @@ void download_remove(Elfeed *app, int id)
         if (app->download_process) {
             static_cast<DownloadProcess *>(app->download_process)->kill(false);
         } else if (g_http && g_http->item_id == id) {
-            g_http->cancelled = true;
+            cancel_http(g_http.get());
             // Worker will finish shortly; http_pump() will reap it. For
             // the synchronous remove we just let the item go — the
             // worker won't touch it after it's gone (it only reads the
@@ -751,7 +762,7 @@ void download_pause(Elfeed *app, int id)
                 static_cast<DownloadProcess *>(app->download_process)
                     ->kill(true);
             } else if (g_http && g_http->item_id == id) {
-                g_http->cancelled = true;
+                cancel_http(g_http.get());
             }
         }
         break;
@@ -780,7 +791,7 @@ void download_stop(Elfeed *app)
         app->download_active_id = 0;
     }
     if (g_http) {
-        g_http->cancelled = true;
+        cancel_http(g_http.get());
         if (g_http->thread.joinable()) g_http->thread.join();
         g_http.reset();
         app->download_active_id = 0;
