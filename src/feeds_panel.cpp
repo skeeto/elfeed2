@@ -6,6 +6,7 @@
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
+#include <wx/time.h>
 #include <wx/utils.h>
 #include <wx/variant.h>
 
@@ -26,10 +27,15 @@ public:
     {
         if (row >= owner_->rows_.size()) { value = wxString(); return; }
         const FeedsPanel::Row &r = owner_->rows_[row];
-        if (r.all && col != 3) {
+        if ((r.all || r.header) && col != 3) {
             // No single date or URL describes every feed; leave
             // those cells blank rather than invent one.
-            value = col == 0 ? wxString("(all feeds)") : wxString();
+            if (col != 0)
+                value = wxString();
+            else if (r.all)
+                value = wxString("(all feeds)");
+            else
+                value = wxString::FromUTF8(r.title);
         } else if (col == 0) {
             // Title, with a small trailing arrow if the feed's fetch
             // URL resolved through a redirect. Users who want to see
@@ -59,14 +65,17 @@ public:
         return false;
     }
 
-    // Italic so the pseudo-row doesn't read as a feed that happens
-    // to be titled "(all feeds)".
+    // Italic so the pseudo-rows don't read as feeds that happen to
+    // be titled "(all feeds)" or "(untagged)"; bold so headers stand
+    // out as section labels rather than feeds.
     bool GetAttrByRow(unsigned int row, unsigned int,
                       wxDataViewItemAttr &attr) const override
     {
-        if (row >= owner_->rows_.size() || !owner_->rows_[row].all)
-            return false;
-        attr.SetItalic(true);
+        if (row >= owner_->rows_.size()) return false;
+        const FeedsPanel::Row &r = owner_->rows_[row];
+        if (!r.all && !r.header) return false;
+        if (r.header) attr.SetBold(true);
+        if (r.all || r.category.empty()) attr.SetItalic(true);
         return true;
     }
 
@@ -93,7 +102,8 @@ struct Quiet {
 }
 
 FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
-                       std::function<void(const std::string &, bool)>
+                       std::function<void(const std::string &,
+                                          const std::string &, bool)>
                            on_activate)
     : wxPanel(parent, wxID_ANY)
     , app_(app)
@@ -116,6 +126,7 @@ FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
     build_columns(dataview_parse_column_order(saved_cols));
     dataview_apply_columns(list_, saved_cols);
     dataview_apply_sort(list_, db_load_ui_state(app_, "sort.feeds"));
+    grouped_ = db_load_ui_state(app_, "feeds.grouped") != "0";
     sz->Add(list_, 1, wxEXPAND);
     SetSizer(sz);
 
@@ -177,6 +188,21 @@ void FeedsPanel::apply_sort()
     if (first != rows_.end() && first->all) ++first;
     std::sort(first, rows_.end(),
               [col, asc](const Row &a, const Row &b) {
+                  // Sections come first and ignore the column sort:
+                  // a header is a place to find, and reshuffling the
+                  // sections on every Unread change would lose it.
+                  // "(untagged)" goes last. Ungrouped rows all have
+                  // an empty category, so this is a no-op then.
+                  if (a.category != b.category) {
+                      if (a.category.empty() || b.category.empty())
+                          return b.category.empty();
+                      int g = ci_compare(a.category, b.category);
+                      // Tags are case-sensitive, so "News" and "news"
+                      // are distinct sections; keep them apart.
+                      if (g == 0) return a.category < b.category;
+                      return g < 0;
+                  }
+                  if (a.header != b.header) return a.header;
                   int c = 0;
                   switch (col) {
                   case 0: c = ci_compare(a.title, b.title); break;
@@ -241,14 +267,19 @@ bool FeedsPanel::copy_to_clipboard(const std::string &text)
 
 void FeedsPanel::on_context_menu(wxDataViewEvent &e)
 {
+    // Every port delivers this with an invalid item for a click below
+    // the last row, which still gets the menu for the grouping toggle.
     wxDataViewItem item = e.GetItem();
-    if (!item.IsOk()) return;
-    unsigned idx = model_->GetRow(item);
-    if (idx >= rows_.size()) return;
-    const Row &r = rows_[idx];
-    // Every item acts on one feed, so the pseudo-row has no menu.
-    // Clear any highlight GTK / generic moved to it on right-click.
-    if (r.all) { sync_selection(); return; }
+    Row r{};
+    bool on_row = false;
+    if (item.IsOk()) {
+        unsigned idx = model_->GetRow(item);
+        if (idx >= rows_.size()) return;
+        // A copy: a wake during the modal menu may refresh rows_.
+        r = rows_[idx];
+        on_row = true;
+    }
+    bool feed = on_row && !r.all && !r.header;
 
     // No y / Ctrl+C hints here, unlike the entry list's menu: those
     // keys copy the selected feed, and sync_selection() moves the
@@ -257,25 +288,35 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
     enum { ID_CopyFeed = wxID_HIGHEST + 1,
            ID_CopyCanonical,
            ID_OpenBrowser,
-           ID_MarkAllRead };
+           ID_MarkAllRead,
+           ID_Grouped };
     wxMenu menu;
-    // Canonical URL copy only shows up when there is one — hiding
-    // rather than graying it out keeps the menu short on the common
-    // case (most feeds don't redirect).
-    if (!r.canonical_url.empty()) {
-        menu.Append(ID_CopyFeed, "Copy Feed &URL");
-        menu.Append(ID_CopyCanonical, "Copy &Canonical URL");
-    } else {
-        menu.Append(ID_CopyFeed, "Copy Feed &URL");
+    if (feed) {
+        // Canonical URL copy only shows up when there is one — hiding
+        // rather than graying it out keeps the menu short on the
+        // common case (most feeds don't redirect).
+        if (!r.canonical_url.empty()) {
+            menu.Append(ID_CopyFeed, "Copy Feed &URL");
+            menu.Append(ID_CopyCanonical, "Copy &Canonical URL");
+        } else {
+            menu.Append(ID_CopyFeed, "Copy Feed &URL");
+        }
+        menu.AppendSeparator();
+        menu.Append(ID_OpenBrowser, "Open in &Browser");
+        menu.AppendSeparator();
+        menu.Append(ID_MarkAllRead, "Mark All as &Read");
+        menu.AppendSeparator();
+    } else if (on_row && r.header && !r.category.empty()) {
+        // Not on "(untagged)": no tag selects exactly those entries.
+        menu.Append(ID_MarkAllRead, "Mark All as &Read");
+        menu.AppendSeparator();
     }
-    menu.AppendSeparator();
-    menu.Append(ID_OpenBrowser, "Open in &Browser");
-    menu.AppendSeparator();
-    menu.Append(ID_MarkAllRead, "Mark All as &Read");
+    menu.AppendCheckItem(ID_Grouped, "&Group by Category");
+    menu.Check(ID_Grouped, grouped_);
 
     // The row doesn't auto-select on right-click (macOS especially);
-    // select it so the user can see which feed the menu acts on.
-    {
+    // select it so the user can see which row the menu acts on.
+    if (on_row) {
         Quiet q(quiet_);
         list_->Select(item);
     }
@@ -296,7 +337,17 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
         wxLaunchDefaultBrowser(wxString::FromUTF8(iri_to_uri(target)));
     } else if (choice == ID_MarkAllRead) {
         mark_all_read(r);
+    } else if (choice == ID_Grouped) {
+        toggle_grouped();
     }
+}
+
+void FeedsPanel::toggle_grouped()
+{
+    grouped_ = !grouped_;
+    db_save_ui_state(app_, "feeds.grouped", grouped_ ? "1" : "0");
+    // refresh() re-syncs the selection since the categories changed.
+    refresh();
 }
 
 void FeedsPanel::mark_all_read(Row r)
@@ -310,15 +361,16 @@ void FeedsPanel::mark_all_read(Row r)
     // anywhere else, so a misclick would otherwise lose track of
     // everything still waiting in the feed.
     wxString msg = wxString::Format(
-        "Mark %lld %s in ", (long long)r.unread,
-        r.unread == 1 ? "entry" : "entries");
+        r.header ? "Mark %lld %s tagged " : "Mark %lld %s in ",
+        (long long)r.unread, r.unread == 1 ? "entry" : "entries");
     msg += wxString::FromUTF8(r.title);
     msg += " as read?";
     if (wxMessageBox(msg, "Mark All as Read",
                      wxYES_NO | wxICON_QUESTION, this) != wxYES)
         return;
 
-    int64_t n = db_feed_mark_read(app_, r.url, r.canonical_url);
+    int64_t n = r.header ? db_tag_mark_read(app_, r.category)
+                         : db_feed_mark_read(app_, r.url, r.canonical_url);
     if (frame) {
         frame->entries_changed();
         frame->flash_status(wxString::Format(
@@ -349,7 +401,7 @@ void FeedsPanel::on_key(wxKeyEvent &e)
                    !e.AltDown();
     if (is_y || is_copy) {
         const Row *r = selected_row();
-        if (r && !r->all) {
+        if (r && !r->all && !r->header) {
             const std::string &target =
                 r->canonical_url.empty() ? r->url : r->canonical_url;
             copy_to_clipboard(target);
@@ -432,17 +484,45 @@ static int64_t unread_for(
     return n;
 }
 
-void FeedsPanel::select_url(const std::string &url)
+// Whether two rows are the same feed, header, or pseudo-row, across
+// rebuilds. A feed is its URL alone, so it stays selected even when
+// a config reload moves it to another category.
+static bool same_row(const FeedsPanel::Row &a, const FeedsPanel::Row &b)
+{
+    if (a.all || b.all) return a.all == b.all;
+    if (a.header != b.header) return false;
+    return a.header ? a.category == b.category : a.url == b.url;
+}
+
+// Unread count for a header: entries carrying its tag, or for
+// "(untagged)", the sum over its feeds, which no tag can select.
+static int64_t header_unread(
+    const std::unordered_map<std::string, int64_t> &tag_unread,
+    const std::vector<FeedsPanel::Row> &rows,
+    const FeedsPanel::Row &h)
+{
+    if (!h.category.empty()) {
+        auto it = tag_unread.find(h.category);
+        return it != tag_unread.end() ? it->second : 0;
+    }
+    int64_t n = 0;
+    for (auto &r : rows)
+        if (!r.all && !r.header && r.category.empty()) n += r.unread;
+    return n;
+}
+
+bool FeedsPanel::select_like(const Row &like)
 {
     Quiet q(quiet_);
     for (size_t i = 0; i < rows_.size(); i++) {
-        if (rows_[i].url == url) {
+        if (same_row(rows_[i], like)) {
             wxDataViewItem item = model_->GetItem((unsigned int)i);
             list_->Select(item);
             list_->EnsureVisible(item);
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 void FeedsPanel::refresh_counts()
@@ -450,13 +530,24 @@ void FeedsPanel::refresh_counts()
     Quiet q(quiet_);
     std::unordered_map<std::string, int64_t> unread;
     db_feed_unread_counts(app_, unread);
+    std::unordered_map<std::string, int64_t> tag_unread;
+    if (headers()) db_tag_unread_counts(app_, tag_unread);
 
     std::vector<unsigned> changed;
     int64_t total = 0;
     for (size_t i = 0; i < rows_.size(); i++) {
-        if (rows_[i].all) continue;
+        if (rows_[i].all || rows_[i].header) continue;
         int64_t n = unread_for(unread, rows_[i]);
         total += n;
+        if (n != rows_[i].unread) {
+            rows_[i].unread = n;
+            changed.push_back((unsigned)i);
+        }
+    }
+    // After the feeds, since "(untagged)" sums its feeds' new counts.
+    for (size_t i = 0; i < rows_.size(); i++) {
+        if (!rows_[i].header) continue;
+        int64_t n = header_unread(tag_unread, rows_, rows_[i]);
         if (n != rows_[i].unread) {
             rows_[i].unread = n;
             changed.push_back((unsigned)i);
@@ -469,18 +560,16 @@ void FeedsPanel::refresh_counts()
     if (changed.empty()) return;
 
     if (dataview_current_sort(list_).col == 3) {
-        std::vector<std::string> before;
-        before.reserve(rows_.size());
-        for (auto &r : rows_) before.push_back(r.url);
+        std::vector<Row> before = rows_;
         apply_sort();
         bool moved = false;
         for (size_t i = 0; i < rows_.size() && !moved; i++)
-            moved = rows_[i].url != before[i];
+            moved = !same_row(rows_[i], before[i]);
         if (moved) {
             // Selection is by index, so read it against the old
             // order (still what the view shows) before Reset.
             bool had_sel = false;
-            std::string sel;
+            Row sel{};
             wxDataViewItem item = list_->GetSelection();
             if (item.IsOk()) {
                 unsigned row = model_->GetRow(item);
@@ -490,7 +579,7 @@ void FeedsPanel::refresh_counts()
                 }
             }
             model_->Reset((unsigned int)rows_.size());
-            if (had_sel) select_url(sel);
+            if (had_sel) select_like(sel);
             return;
         }
     }
@@ -500,14 +589,32 @@ void FeedsPanel::refresh_counts()
 void FeedsPanel::refresh()
 {
     Quiet q(quiet_);
-    // Tracked separately because the "(all feeds)" row's url is
-    // empty too, so an empty `sel` alone can't mean "nothing".
+    // Tracked separately because every pseudo-row's url is empty
+    // too, so a default Row alone can't mean "nothing".
     bool had_sel = false;
-    std::string sel;
+    Row sel{};
     if (const Row *r = selected_row()) {
         had_sel = true;
-        sel = r->url;
+        sel = *r;
     }
+
+    // A feed's category is its first tag line's first tag, so the
+    // config's own order decides, and each feed sits in one section.
+    // Collected even with grouping off: a header pick's `+tag` may
+    // still be in the filter after the toggle, and later picks must
+    // still be able to remove it.
+    std::vector<std::string> old_categories = std::move(categories_);
+    bool old_headers = std::any_of(rows_.begin(), rows_.end(),
+                                   [](const Row &r) { return r.header; });
+    categories_.clear();
+    bool untagged = false;
+    for (auto &f : app_->feeds) {
+        if (f.autotags.empty()) untagged = true;
+        else categories_.push_back(f.autotags[0]);
+    }
+    std::sort(categories_.begin(), categories_.end());
+    categories_.erase(std::unique(categories_.begin(), categories_.end()),
+                      categories_.end());
 
     // Snapshot (url, display title) pairs in display order. Display
     // title comes from the DB-backed map (which honors user_title
@@ -523,7 +630,8 @@ void FeedsPanel::refresh()
     db_feed_unread_counts(app_, unread);
 
     rows_.clear();
-    rows_.reserve(app_->feeds.size() + 1);
+    rows_.reserve(app_->feeds.size() + categories_.size() + 2);
+    bool grouping = headers();
     Row all{};
     all.all = true;
     rows_.push_back(std::move(all));
@@ -543,13 +651,41 @@ void FeedsPanel::refresh()
             nit = newest.find(f.canonical_url);
         r.updated = (nit != newest.end()) ? nit->second : 0.0;
         r.unread = unread_for(unread, r);
+        if (grouping && !f.autotags.empty()) r.category = f.autotags[0];
         rows_[0].unread += r.unread;
         rows_.push_back(std::move(r));
     }
 
+    // When no feed has a tag, there is nothing to group by, and a
+    // lone "(untagged)" header would only push every feed down.
+    if (grouping) {
+        std::unordered_map<std::string, int64_t> tag_unread;
+        db_tag_unread_counts(app_, tag_unread);
+        for (auto &tag : categories_) {
+            Row h{};
+            h.header = true;
+            h.title = tag;
+            h.category = tag;
+            rows_.push_back(std::move(h));
+        }
+        if (untagged) {
+            Row h{};
+            h.header = true;
+            h.title = "(untagged)";
+            rows_.push_back(std::move(h));
+        }
+        for (auto &r : rows_)
+            if (r.header) r.unread = header_unread(tag_unread, rows_, r);
+    }
+
     apply_sort();
     model_->Reset((unsigned int)rows_.size());
-    if (had_sel) select_url(sel);
+    // New categories, or headers appearing or vanishing, change which
+    // row the filter's `+tag` terms name, so the old selection can't
+    // be trusted to match it.
+    if (categories_ != old_categories || grouping != old_headers ||
+        !had_sel || !select_like(sel))
+        sync_selection();
 }
 
 void FeedsPanel::on_activated(wxDataViewEvent &e)
@@ -560,14 +696,26 @@ void FeedsPanel::on_activated(wxDataViewEvent &e)
     // The click that started a double-click already filtered via
     // on_selection_changed; a pending coalesced change is superseded.
     select_pending_ = false;
-    if (row < rows_.size() && on_activate_)
-        on_activate_(rows_[row].url, true);
+    if (row < rows_.size()) emit_row(rows_[row], true);
+}
+
+void FeedsPanel::emit_row(const Row &r, bool activated)
+{
+    if (!on_activate_) return;
+    if (!r.header) {
+        on_activate_(r.url, std::string(), activated);
+    } else if (!r.category.empty()) {
+        on_activate_(std::string(), r.category, activated);
+    }
+    // "(untagged)" leaves the filter alone: no tag term selects
+    // exactly its feeds. Its highlight stays put rather than snapping
+    // back to the filter's row, which would trap arrow keys above it.
 }
 
 void FeedsPanel::emit_selection(bool activated)
 {
     const Row *r = selected_row();
-    if (r && on_activate_) on_activate_(r->url, activated);
+    if (r) emit_row(*r, activated);
 }
 
 void FeedsPanel::on_selection_changed(wxDataViewEvent &)
@@ -597,10 +745,25 @@ void FeedsPanel::sync_selection()
     const std::vector<std::string> &terms = app_->current_filter.feeds;
     long target = -1;
     if (terms.empty()) {
-        if (!rows_.empty() && rows_[0].all) target = 0;
+        std::vector<const std::string *> cats;
+        for (auto &t : app_->current_filter.must_have)
+            if (std::binary_search(categories_.begin(), categories_.end(),
+                                   t))
+                cats.push_back(&t);
+        if (cats.empty()) {
+            if (!rows_.empty() && rows_[0].all) target = 0;
+        } else if (cats.size() == 1 && headers()) {
+            for (size_t i = 0; i < rows_.size(); i++) {
+                if (rows_[i].header && rows_[i].category == *cats[0]) {
+                    target = (long)i;
+                    break;
+                }
+            }
+        }
     } else if (terms.size() == 1) {
         for (size_t i = 0; i < rows_.size(); i++) {
-            if (!rows_[i].all &&
+            // Headers have an empty url, which a bare "=" would match.
+            if (!rows_[i].all && !rows_[i].header &&
                 ci_compare(filter_feed_term(rows_[i].url), terms[0]) == 0) {
                 target = (long)i;
                 break;

@@ -1,5 +1,6 @@
 #include "elfeed.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -141,11 +142,12 @@ std::string filter_feed_term(const std::string &feed_url)
     return tail;
 }
 
-std::string filter_replace_feeds(const std::string &expr,
-                                 const std::string &term)
+std::string filter_replace_scope(const std::string &expr,
+                                 const std::vector<std::string> &categories,
+                                 const std::string &token)
 {
     // Tokenize exactly as filter_parse does (spaces only, no quoting)
-    // so what counts as an `=` token here is what the parser saw.
+    // so what counts as an `=` or `+` token here is what the parser saw.
     std::string out;
     size_t pos = 0;
     while (pos < expr.size()) {
@@ -154,13 +156,20 @@ std::string filter_replace_feeds(const std::string &expr,
         size_t start = pos;
         while (pos < expr.size() && expr[pos] != ' ') pos++;
         if (expr[start] == '=') continue;
+        // Category tags AND together, and each feed carries only one
+        // as its category, so a leftover one would intersect the new
+        // scope down to nothing (or to tag-rule strays).
+        if (expr[start] == '+' &&
+            std::find(categories.begin(), categories.end(),
+                      expr.substr(start + 1, pos - start - 1)) !=
+                categories.end())
+            continue;
         if (!out.empty()) out += ' ';
         out.append(expr, start, pos - start);
     }
-    if (!term.empty()) {
+    if (!token.empty()) {
         if (!out.empty()) out += ' ';
-        out += '=';
-        out += term;
+        out += token;
     }
     return out;
 }

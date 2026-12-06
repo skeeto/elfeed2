@@ -10,16 +10,20 @@
 class FeedsPanelModel;
 
 // wxAUI-dockable panel listing all configured feeds under a pinned
-// "(all feeds)" row. Selecting a feed swaps the filter's `=` term
-// for that feed; selecting "(all feeds)" removes it.
+// "(all feeds)" row, optionally grouped under category headers (a
+// feed's category is its first autotag). Selecting a feed swaps the
+// filter's `=` term for that feed; selecting a header swaps in its
+// `+tag`; selecting "(all feeds)" removes both.
 class FeedsPanel : public wxPanel {
 public:
-    // `on_activate` is invoked with the feed's URL (empty for the
-    // "(all feeds)" row) when the user selects a row, with
-    // `activated` true for a double-click / Enter. MainFrame uses it
-    // to rewrite the filter bar text.
+    // `on_activate` is invoked when the user selects a row, with the
+    // feed's URL (empty for the "(all feeds)" row) or, for a category
+    // header, its tag, and `activated` true for a double-click /
+    // Enter. MainFrame uses it to rewrite the filter bar text.
     FeedsPanel(wxWindow *parent, Elfeed *app,
-               std::function<void(const std::string &, bool activated)>
+               std::function<void(const std::string &url,
+                                  const std::string &tag,
+                                  bool activated)>
                    on_activate);
 
     // Re-snapshot from app->feeds and repopulate. UI-thread only.
@@ -27,10 +31,21 @@ public:
     void refresh();
 
     // Highlight the row matching app->current_filter's `=` terms:
-    // "(all feeds)" for none, the feed whose URL minus scheme equals
-    // a lone term, otherwise nothing. Never calls on_activate. Call
-    // after every filter change so the highlight can't go stale.
+    // the feed whose URL minus scheme equals a lone term; with no `=`
+    // term, the header of a lone category `+tag`, or "(all feeds)"
+    // when there is neither; otherwise nothing. Never calls
+    // on_activate. Call after every filter change so the highlight
+    // can't go stale.
     void sync_selection();
+
+    // Category tags (every feed's first tag), sorted, whether or not
+    // grouping shows them as headers. These are the `+tag` terms a
+    // feed or header pick replaces; with no tagged feeds it's empty
+    // and picks leave every `+tag` alone, as before categories.
+    const std::vector<std::string> &categories() const
+    {
+        return categories_;
+    }
 
     // Re-query only the Unread column into the existing rows. Cheap
     // enough for every r/u keypress: rows whose count changed are
@@ -61,6 +76,12 @@ public:
         // The "(all feeds)" pseudo-row, always rows_[0]. Its url is
         // empty and unread is the sum over the real rows.
         bool all = false;
+        // A category header pseudo-row: url is empty, title is the
+        // tag, and unread counts unread entries carrying the tag.
+        bool header = false;
+        // The tag a header heads, or a feed row's first autotag when
+        // grouping. Empty on the "(untagged)" header and its feeds.
+        std::string category;
     };
 
 private:
@@ -68,13 +89,17 @@ private:
     void on_selection_changed(wxDataViewEvent &);
     // Hand the current selection to on_activate_, if any.
     void emit_selection(bool activated);
+    void emit_row(const Row &r, bool activated);
     void on_context_menu(wxDataViewEvent &);
     void on_key(wxKeyEvent &);
     void on_sort(wxDataViewEvent &);
 
-    // Confirm, then clear `unread` from every entry of the feed.
-    // Takes a copy because the refresh it triggers rebuilds rows_.
+    // Confirm, then clear `unread` from every entry of the feed, or
+    // for a header, every entry carrying its tag. Takes a copy
+    // because the refresh it triggers rebuilds rows_.
     void mark_all_read(Row r);
+    // Flip and persist grouping, then rebuild.
+    void toggle_grouped();
 
     // Sort rows_ in place by the current column header sort state.
     // Called from refresh() and the column-sorted event handler.
@@ -89,14 +114,15 @@ private:
     // right-click menu and keystroke handlers.
     const Row *selected_row() const;
 
-    // Select and scroll to the row for `url`, if present. Rows are
-    // addressed by index, so after a Reset the URL is the only
-    // stable handle on what the user had selected. An empty `url`
-    // is the "(all feeds)" row.
-    void select_url(const std::string &url);
+    // Select and scroll to the row that is the same feed, header, or
+    // pseudo-row as `like`, if present. Rows are addressed by index,
+    // so after a Reset this identity is the only stable handle on
+    // what the user had selected. Returns false if the row is gone.
+    bool select_like(const Row &like);
 
     Elfeed *app_;
-    std::function<void(const std::string &, bool)> on_activate_;
+    std::function<void(const std::string &, const std::string &, bool)>
+        on_activate_;
     wxDataViewCtrl *list_ = nullptr;
     wxObjectDataPtr<FeedsPanelModel> model_;
 
@@ -122,6 +148,12 @@ private:
 
     friend class FeedsPanelModel;
     std::vector<Row> rows_;
+    // Persisted as "feeds.grouped". On by default: a config without
+    // tags shows no headers anyway.
+    bool grouped_ = true;
+    std::vector<std::string> categories_;
+    // Whether rows_ carries category headers.
+    bool headers() const { return grouped_ && !categories_.empty(); }
 
     // Default column order at construction time. Also serves as the
     // reset target for reset_layout() and the fallback completion

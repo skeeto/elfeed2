@@ -351,6 +351,14 @@ void db_feed_unread_counts(
 // Touches only the DB: callers must requery app->entries.
 int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
                           const std::string &canonical_url);
+// Count of unread entries per tag (each entry counts once under every
+// tag it carries), for the Feeds panel's category headers. Tags with
+// no unread entries are absent.
+void db_tag_unread_counts(
+    Elfeed *app, std::unordered_map<std::string, int64_t> &out);
+// Remove `unread` from every entry tagged `tag`. Returns the number
+// of entries changed. Touches only the DB, like db_feed_mark_read.
+int64_t db_tag_mark_read(Elfeed *app, const std::string &tag);
 // Empty the image cache and VACUUM the DB. Returns approximate
 // bytes freed (file-size delta before → after). Blocks on the
 // UI thread while running — VACUUM rebuilds the whole file, so
@@ -424,10 +432,13 @@ std::string elfeed_cleanup(const std::string &s);
 Filter filter_parse(const std::string &expr);
 // The `=` term that selects `feed_url`: the URL minus its scheme.
 std::string filter_feed_term(const std::string &feed_url);
-// `expr` with every `=` token removed and `=term` appended (nothing
-// appended when `term` is empty). Other tokens keep their order.
-std::string filter_replace_feeds(const std::string &expr,
-                                 const std::string &term);
+// `expr` with every `=` token, and every `+tag` token whose tag is in
+// `categories`, removed and `token` (e.g. "=feed" or "+tag") appended
+// (nothing appended when `token` is empty). Other tokens keep their
+// order. Rewrites the filter for a Feeds panel pick.
+std::string filter_replace_scope(const std::string &expr,
+                                 const std::vector<std::string> &categories,
+                                 const std::string &token);
 
 // Downloads
 void download_enqueue(Elfeed *app, const std::string &url,

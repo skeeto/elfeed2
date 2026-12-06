@@ -22,9 +22,13 @@ public:
     ~MainFrame() override;
 
     // Called by FeedsPanel when the user picks a feed. Replaces the
-    // filter's `=` terms with one for `feed_url`, keeping the rest;
+    // filter's `=` terms, and its category `+tag` terms when the
+    // panel is grouping, with one for `feed_url`, keeping the rest;
     // an empty `feed_url` just removes them (all feeds).
     void set_filter_to_feed(const std::string &feed_url);
+    // The same swap for a FeedsPanel category header: `+tag` in place
+    // of the `=` and category terms.
+    void set_filter_to_category(const std::string &tag);
 
     // Show a transient confirmation message in the status bar (e.g.
     // "Copied to clipboard"). Restored to the normal status text

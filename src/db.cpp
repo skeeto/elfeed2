@@ -1015,6 +1015,46 @@ int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
     return n;
 }
 
+void db_tag_unread_counts(
+    Elfeed *app, std::unordered_map<std::string, int64_t> &out)
+{
+    out.clear();
+    if (!app->db) return;
+    sqlite3_stmt *stmt;
+    // Same shape as db_feed_unread_counts: idx_tag finds the unread
+    // rows, and the primary key's (namespace, entry_id) prefix finds
+    // each one's other tags without touching the entry table.
+    if (sqlite3_prepare_v2(app->db,
+            "SELECT t.tag, COUNT(*) FROM entry_tag u"
+            " JOIN entry_tag t ON t.namespace=u.namespace"
+            "  AND t.entry_id=u.entry_id"
+            " WHERE u.tag='unread' GROUP BY t.tag",
+            -1, &stmt, nullptr) != SQLITE_OK) return;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        auto *t = (const char *)sqlite3_column_text(stmt, 0);
+        if (t) out[t] = sqlite3_column_int64(stmt, 1);
+    }
+    sqlite3_finalize(stmt);
+}
+
+int64_t db_tag_mark_read(Elfeed *app, const std::string &tag)
+{
+    if (!app->db) return 0;
+    // One statement for the same fsync reason as db_feed_mark_read.
+    const char *sql =
+        "DELETE FROM entry_tag WHERE tag='unread' AND EXISTS"
+        " (SELECT 1 FROM entry_tag t WHERE t.namespace=entry_tag.namespace"
+        "  AND t.entry_id=entry_tag.entry_id AND t.tag=?)";
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return 0;
+    sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
+    int64_t n = 0;
+    if (sqlite3_step(stmt) == SQLITE_DONE) n = sqlite3_changes(app->db);
+    sqlite3_finalize(stmt);
+    return n;
+}
+
 void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag)
 {

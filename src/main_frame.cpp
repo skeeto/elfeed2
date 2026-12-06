@@ -298,8 +298,12 @@ void MainFrame::build_widgets()
     if (zoom_level_ != 0) detail_->set_zoom(zoom_scale(zoom_level_));
     feeds_     = new FeedsPanel(aui_host, app_,
                                 [this](const std::string &url,
+                                       const std::string &tag,
                                        bool activated) {
-                                    set_filter_to_feed(url);
+                                    if (!tag.empty())
+                                        set_filter_to_category(tag);
+                                    else
+                                        set_filter_to_feed(url);
                                     // Selecting already filtered, so a
                                     // double-click / Enter means "go
                                     // read": hand the keys to the list.
@@ -726,12 +730,27 @@ void MainFrame::set_filter_to_feed(const std::string &feed_url)
     // not its whole history. Multiple = terms OR together, so the old
     // ones must go rather than accumulate. An empty result is left
     // empty, i.e. every entry: that is literally what the user's
-    // filter minus its feed restriction asks for.
-    std::string term = feed_url.empty() ? "" : filter_feed_term(feed_url);
+    // filter minus its feed restriction asks for. A category term
+    // goes too: the feed is the narrower pick, and keeping +news
+    // while picking a feed from another category would match nothing.
+    std::string token =
+        feed_url.empty() ? "" : "=" + filter_feed_term(feed_url);
     std::string cur = filter_->GetValue().utf8_string();
-    std::string text = filter_replace_feeds(cur, term);
+    std::string text = filter_replace_scope(
+        cur, feeds_ ? feeds_->categories() : std::vector<std::string>{},
+        token);
     // A double-click selects and then activates the same row; the
     // second pass would requery for nothing.
+    if (text == cur) return;
+    apply_filter(text);
+}
+
+void MainFrame::set_filter_to_category(const std::string &tag)
+{
+    std::string cur = filter_->GetValue().utf8_string();
+    std::string text = filter_replace_scope(
+        cur, feeds_ ? feeds_->categories() : std::vector<std::string>{},
+        "+" + tag);
     if (text == cur) return;
     apply_filter(text);
 }

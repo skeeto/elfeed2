@@ -105,6 +105,14 @@ repeatable).
 
 Indentation is cosmetic, and the parser doesn't require it.
 
+A feed's first tag is its category: the Feeds panel lists feeds in
+sections under a bold header per category (`blog` and `comic` above),
+sorted by name, with untagged feeds last under *(untagged)*, a label
+with no filter of its own. A header's Unread count is the unread
+entries carrying its tag, and its context menu offers Mark All as Read
+for them. Uncheck "Group by Category" in the panel's context menu for a
+flat list; a config without tags is always flat.
+
 ### Tag rules
 
 `tag-title REGEX TAG` and `tag-link REGEX TAG` add `TAG` to a new entry
@@ -236,11 +244,14 @@ Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
 `min`, `sec`/`s`. Suffixes like `-ago` and `-old` are ignored.
 
 Selecting a feed in the Feeds panel (click or arrow keys), or the
-entry context menu's "Filter to This Feed", replaces only the `=`
-terms, so `@6-months-ago +unread` becomes
-`@6-months-ago +unread =example.com/feed/`. The panel's pinned
-*(all feeds)* row removes the `=` terms. Double-click or Enter on a
-feed also moves focus to the entry list.
+entry context menu's "Filter to This Feed", replaces the `=` terms, so
+`@6-months-ago +unread` becomes
+`@6-months-ago +unread =example.com/feed/`. Selecting a category header
+instead swaps in its tag, `@6-months-ago +unread +blog`. Both kinds of
+pick also drop any category `+tag` (a tag that is some feed's first
+tag), grouped or not, since categories don't combine; other terms stay
+as they are. The panel's pinned *(all feeds)* row removes both.
+Double-click or Enter on a feed also moves focus to the entry list.
 
 ### Listing keys
 
