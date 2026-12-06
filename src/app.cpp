@@ -258,9 +258,11 @@ void elfeed_init(Elfeed *app)
         e.content_type = "html";
         e.tags         = {"unread", "elfeed2"};
         std::vector<Entry> batch{ std::move(e) };
-        db_add_entries(app, batch);
-
-        db_save_ui_state(app, "welcome.installed", "1");
+        // Mark it installed only once it is really there, so a
+        // failed write (read-only or full disk) tries again next
+        // launch instead of never showing the welcome at all.
+        if (db_add_entries(app, batch))
+            db_save_ui_state(app, "welcome.installed", "1");
     }
 
     app->current_filter = filter_parse(app->default_filter);

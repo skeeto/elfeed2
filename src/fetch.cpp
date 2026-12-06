@@ -382,14 +382,20 @@ bool fetch_process_results(Elfeed *app)
         // (still with the old validators).
         if (feed->last_update == 0 && feed->failures == 0)
             db_update_feed(app, *feed);
-        db_add_entries(app, parsed.entries);
+        bool stored = db_add_entries(app, parsed.entries);
 
         // Both validators follow the latest full response. A stale
         // ETag the server no longer sends would otherwise ride along
         // with a fresh Last-Modified forever, and If-None-Match
         // overrides If-Modified-Since, so every fetch would be a 200.
-        feed->etag = r.etag;
-        feed->last_modified = r.last_modified;
+        // But only once the entries are really stored: after a failed
+        // write (disk full, I/O error) the new validators would turn
+        // the next fetch into a 304 and those entries would never
+        // arrive. Keeping the old ones makes it a full 200 again.
+        if (stored) {
+            feed->etag = r.etag;
+            feed->last_modified = r.last_modified;
+        }
         if (!r.final_url.empty() && r.final_url != r.url) {
             // Log only when the canonical URL first appears or
             // changes, so repeated fetches of a stable redirect
@@ -420,8 +426,12 @@ bool fetch_process_results(Elfeed *app)
             // happened, on both backends.
             feed->canonical_url.clear();
         }
-        feed->failures = 0;
-        feed->last_update = (double)time(nullptr);
+        if (stored) {
+            feed->failures = 0;
+            feed->last_update = (double)time(nullptr);
+        } else {
+            feed->failures++;
+        }
         db_update_feed(app, *feed);
     }
     // A new self-declared title (or the first one) must reach the
