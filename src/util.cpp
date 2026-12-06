@@ -700,7 +700,25 @@ double parse_rfc822(const std::string &s)
 
 // Format: comma-separated entries, each "Title=Width:Hidden". Title is
 // the column's wxString title (assumed not to contain ',', '=', or
-// ':' — true for all our columns). Hidden is "0" or "1".
+// ':' — true for all our columns). Hidden is "0" or "1". Width 0
+// means "the panel's default".
+//
+// On Windows a pseudo-entry "@dpi=0:N" records the DPI the widths
+// were measured at. wxMSW widths are physical pixels, so a layout
+// saved on a 100% monitor came back half as wide on a 200% one. The
+// entry is shaped like a column so older builds, the column-order
+// merge (which drops unknown titles) and EntryList's zoom rescaling
+// (which leaves width 0 alone) all pass it through harmlessly.
+static const char dpi_tag[] = "@dpi";
+
+static int dataview_dpi([[maybe_unused]] wxDataViewCtrl *ctrl)
+{
+#ifdef __WXMSW__
+    return ctrl->GetDPI().y;
+#else
+    return 0;  // GTK and macOS widths are already logical units
+#endif
+}
 
 // Last known positive width per control and column title. wxGTK
 // reports 0 for every column of a control that was never shown (a
@@ -728,7 +746,10 @@ std::string dataview_serialize_columns(wxDataViewCtrl *ctrl)
               });
 
     auto &known = known_widths[ctrl];
-    std::string out;
+    std::vector<int> widths;
+    widths.reserve(n);
+    int total = 0;
+    int last_visible = -1;
     for (auto &[pos, col] : by_pos) {
         (void)pos;
         std::string title = col->GetTitle().utf8_string();
@@ -739,12 +760,40 @@ std::string dataview_serialize_columns(wxDataViewCtrl *ctrl)
             auto it = known.find(title);
             if (it != known.end()) width = it->second;
         }
+        if (!col->IsHidden()) {
+            total += width;
+            last_visible = (int)widths.size();
+        }
+        widths.push_back(width);
+    }
+
+    // Every port stretches the last visible column to fill the view
+    // and reports the stretched width. Restoring that with SetWidth
+    // pins it (Windows and GTK then refuse to shrink it when the
+    // window narrows), and zooming scales it past the view. When the
+    // columns don't overflow, the last width is the control's doing,
+    // not the user's, so save "default" for it. An overflowing last
+    // column was sized by hand and is kept. A never-shown control has
+    // no client width to judge by, so its widths go out unchanged.
+    int client = ctrl->GetClientSize().x;
+    if (last_visible >= 0 && client > 0 && total <= client)
+        widths[last_visible] = 0;
+
+    std::string out;
+    for (size_t i = 0; i < by_pos.size(); i++) {
+        auto *col = by_pos[i].second;
         if (!out.empty()) out += ',';
-        out += title;
+        out += col->GetTitle().utf8_string();
         out += '=';
-        out += std::to_string(width);
+        out += std::to_string(widths[i]);
         out += ':';
         out += col->IsHidden() ? '1' : '0';
+    }
+    if (int dpi = dataview_dpi(ctrl); dpi > 0) {
+        out += ',';
+        out += dpi_tag;
+        out += "=0:";
+        out += std::to_string(dpi);
     }
     return out;
 }
@@ -809,6 +858,7 @@ void dataview_apply_columns(wxDataViewCtrl *ctrl, const std::string &saved)
     if (saved.empty()) return;
 
     std::unordered_map<std::string, std::pair<int, bool>> by_title;
+    int saved_dpi = 0;
     size_t pos = 0;
     while (pos < saved.size()) {
         size_t comma = saved.find(',', pos);
@@ -822,9 +872,22 @@ void dataview_apply_columns(wxDataViewCtrl *ctrl, const std::string &saved)
         std::string rest = item.substr(eq + 1);
         auto colon = rest.find(':');
         if (colon == std::string::npos) continue;
+        if (title == dpi_tag) {
+            saved_dpi = std::atoi(rest.substr(colon + 1).c_str());
+            continue;
+        }
         int width = std::atoi(rest.substr(0, colon).c_str());
         bool hidden = (rest.substr(colon + 1) == "1");
         by_title[title] = {width, hidden};
+    }
+
+    // A string without the tag (older builds, other ports) is used
+    // as-is, which is what every build did before the tag existed.
+    int dpi = dataview_dpi(ctrl);
+    if (saved_dpi > 0 && dpi > 0 && saved_dpi != dpi) {
+        double ratio = (double)dpi / saved_dpi;
+        for (auto &[title, wh] : by_title)
+            if (wh.first > 0) wh.first = (int)(wh.first * ratio + 0.5);
     }
 
     auto &known = known_widths[ctrl];
@@ -845,6 +908,15 @@ void dataview_apply_columns(wxDataViewCtrl *ctrl, const std::string &saved)
     // Windows and GTK, so the column menu could never be reopened.
     if (!any_visible && ctrl->GetColumnCount() > 0)
         ctrl->GetColumn(0)->SetHidden(false);
+
+#ifdef __WXOSX__
+    // macOS refits the last column only from a size event, so a
+    // rebuild of a visible control (EntryList::set_zoom) would leave
+    // a default-width last column short of the edge until the next
+    // resize. A control still being constructed gets its size event
+    // when it is first laid out.
+    if (ctrl->IsShownOnScreen()) ctrl->SendSizeEvent();
+#endif
 }
 
 void dataview_show_column_menu(wxDataViewCtrl *ctrl,
