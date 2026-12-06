@@ -918,6 +918,48 @@ std::string pin_tag(std::string tag, Dims d, int w)
     return tag;
 }
 
+// The width a <table> adds around a single column's content, in HTML
+// pixels: wxHtmlTableCell puts cell spacing on both sides of the
+// column, padding inside the cell and the border outside, with
+// defaults of 2, 3 and 0. An image pinned to the full pane width
+// inside a default table would overflow it by 10 pixels, enough for a
+// horizontal scrollbar. Values are clamped so a hostile cellpadding
+// can't squeeze every image in the table down to nothing; past the
+// clamp the table overflows, as it would anyway. A table with several
+// columns still overflows, as no subtraction can account for its
+// siblings.
+int table_margin(const std::string &tag)
+{
+    int spacing = 2, padding = 3, border = 0;
+    bool seen[3] = {};
+    walk_attrs(tag, 0, [&](const Attr &a) {
+        static const char *const names[3] = {
+            "cellspacing", "cellpadding", "border",
+        };
+        int *vals[3] = {&spacing, &padding, &border};
+        for (int k = 0; k < 3; k++) {
+            size_t n = std::strlen(names[k]);
+            if (seen[k] || a.name_end - a.at != n ||
+                !iequals_at(tag, a.at, names[k], n))
+                continue;
+            seen[k] = true;  // wx honors the first of duplicates
+            std::string v = a.has_value ? tag.substr(a.beg, a.end - a.beg)
+                                        : std::string();
+            if (k == 2 && v.empty()) {
+                border = 1;  // a bare BORDER, as wx reads it
+                break;
+            }
+            char *e;
+            long x = std::strtol(v.c_str(), &e, 10);
+            if (e != v.c_str() && *e == 0)
+                *vals[k] = (int)std::clamp(x, 0L, 64L);
+            break;
+        }
+        return true;
+    });
+    return 2 * (spacing + padding + border);
+}
+
 // Replace the src value in `tag` with `new_src`, keeping the rest of
 // the tag intact.
 std::string replace_src(const std::string &tag, const std::string &new_src)
@@ -972,7 +1014,8 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     int64_t now = time(nullptr);
     *fit = {};
     bool in_link = false;
-    int table_depth = 0;
+    std::vector<int> tables;  // each open table's table_margin
+    int table_margins = 0;    // their sum
     int list_depth = 0;
     CacheBatch batch(app->inline_images ? app->db : nullptr);
 
@@ -1016,11 +1059,12 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     // one), a list to its longest line of text, or to nothing for an
     // image-only item. There it gets a width in pixels instead, which
     // needs a height to keep its shape, and a re-render on any resize.
-    // Each list level indents its content by list_indent.
+    // Each list level indents its content by list_indent, and each
+    // table level by its table_margin.
     auto shrink = [&](std::string &tag, Dims d) {
-        bool pin = table_depth || list_depth;
+        bool pin = !tables.empty() || list_depth;
         if (d.w <= 0 || (pin && d.h <= 0)) return false;
-        int indent = list_depth * std::max(list_indent, 0);
+        int indent = list_depth * std::max(list_indent, 0) + table_margins;
         fit->widths.push_back(d.w + indent);
         if (max_width <= 0 || d.w + indent <= max_width) return false;
         if (pin) {
@@ -1073,9 +1117,13 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
 
         std::string tag = html.substr(tag_start, tag_end - tag_start + 1);
         if (kind == Tag::table) {
-            table_depth++;
+            tables.push_back(table_margin(tag));
+            table_margins += tables.back();
         } else if (kind == Tag::table_end) {
-            table_depth -= table_depth > 0;
+            if (!tables.empty()) {
+                table_margins -= tables.back();
+                tables.pop_back();
+            }
         } else if (kind == Tag::list) {
             list_depth++;
         } else if (kind == Tag::list_end) {

@@ -13,9 +13,10 @@ struct Elfeed;
 // background fetch; once the fetch lands, the UI thread re-renders
 // the entry and the data URI takes over. UI-thread only.
 //
-// Images wider than `max_width` HTML pixels are set to fill their
-// container instead (inside a table or list: max_width pixels, less
-// `list_indent` per enclosing list level), and linked to the original
+// Images that would overflow `max_width` HTML pixels are set to fill
+// their container instead (inside a table or list: max_width pixels,
+// less `list_indent` per enclosing list level and each enclosing
+// table's spacing, padding and border), and linked to the original
 // if not already in a link; max_width <= 0 means unknown and fits
 // nothing. `fit` reports what the result depends on, so the caller can
 // tell which pane resizes would change it.
