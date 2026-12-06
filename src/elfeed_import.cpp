@@ -41,6 +41,7 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -621,12 +622,26 @@ static double as_double(const Value *v)
     return 0;
 }
 
+// Out-of-range values read as 0, like a missing one: the reader
+// saturates huge integers and turns 1e999 into infinity, and casting
+// either (or NaN) to int is undefined.
 static int as_int(const Value *v)
 {
     if (!v) return 0;
-    if (v->type == Value::Type::Int)   return (int)v->i;
-    if (v->type == Value::Type::Float) return (int)v->f;
+    if (v->type == Value::Type::Int)
+        return v->i >= INT_MIN && v->i <= INT_MAX ? (int)v->i : 0;
+    if (v->type == Value::Type::Float)
+        return v->f > INT_MIN - 1.0 && v->f < INT_MAX + 1.0 ? (int)v->f : 0;
     return 0;
+}
+
+// A date as Unix seconds, 0 (as if missing) when outside the range
+// the formatters accept. An infinite or year-50000 date would also
+// sort above every real entry forever.
+static double as_epoch(const Value *v)
+{
+    double t = as_double(v);
+    return epoch_in_range(t) ? t : 0;
 }
 
 // Strip the leading ':' from a keyword symbol; leave plain symbols
@@ -764,7 +779,7 @@ static bool extract_feed(const Value *key, const Value *v, Feed &out)
         if (const Value *t = meta->get("failures"))
             out.failures = as_int(t);
         if (const Value *t = meta->get("last-update"))
-            out.last_update = as_double(t);
+            out.last_update = as_epoch(t);
     }
     return !out.url.empty();
 }
@@ -785,7 +800,7 @@ static bool extract_entry(const Value *key, const Value *v, Entry &out)
 
     out.title        = as_string(v->children[1].get());
     out.link         = as_string(v->children[2].get());
-    out.date         = as_double(v->children[3].get());
+    out.date         = as_epoch(v->children[3].get());
     // children[4] is content: an elfeed-ref struct pointing at an
     // external file. Per the user, we skip it. Classic stores nil
     // content-type for non-HTML content; leave that empty (NULL).
