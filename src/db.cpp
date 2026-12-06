@@ -1529,30 +1529,26 @@ void db_feed_unread_counts(
     sqlite3_finalize(stmt);
 }
 
-int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
-                          const std::string &canonical_url)
+int64_t db_feed_mark_read(Elfeed *app, const std::string &url)
 {
     if (!app->db) return 0;
     // One statement so hundreds of entries cost one fsync rather than
     // one per db_untag. Walking idx_tag visits only unread rows, each
     // checked against its entry by primary key.
     //
-    // Entries are stored under the configured URL even after a
-    // redirect, so rows under canonical_url belong to whatever feed
-    // is subscribed there. They still count here because the Feeds
-    // panel's Unread column (unread_for) sums both keys, and the
-    // confirmation promises that number: drop canonical_url from both
-    // at once or the count and the action disagree.
+    // Only the configured URL: entries are stored under it even after
+    // a redirect, so rows under the canonical URL belong to whatever
+    // feed is subscribed there. The Feeds panel's Unread column
+    // (unread_for) counts the same key, and the confirmation promises
+    // that number.
     const char *sql =
         "DELETE FROM entry_tag WHERE tag='unread' AND EXISTS"
         " (SELECT 1 FROM entry e WHERE e.namespace=entry_tag.namespace"
-        "  AND e.id=entry_tag.entry_id AND e.feed_url IN (?,?))";
+        "  AND e.id=entry_tag.entry_id AND e.feed_url=?)";
     sqlite3_stmt *stmt;
     if (!prepare_logged(app, "db mark feed read", sql, &stmt))
         return 0;
-    const std::string &alt = canonical_url.empty() ? url : canonical_url;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, alt.c_str(), -1, SQLITE_TRANSIENT);
     if (!step_logged(app, "db mark feed read", stmt)) return 0;
     return sqlite3_changes(app->db);
 }

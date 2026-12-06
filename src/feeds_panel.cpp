@@ -414,7 +414,7 @@ void FeedsPanel::mark_all_read(Row r)
         return;
 
     int64_t n = r.header ? db_tag_mark_read(app_, r.category)
-                         : db_feed_mark_read(app_, r.url, std::string());
+                         : db_feed_mark_read(app_, r.url);
     if (frame) {
         frame->entries_changed();
         frame->flash_status(wxString::Format(
