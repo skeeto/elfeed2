@@ -1928,6 +1928,7 @@ void MainFrame::on_list_key(wxKeyEvent &e)
 {
     int code = e.GetKeyCode();
     bool plain = !e.HasAnyModifiers();
+    bool shift_only = e.GetModifiers() == wxMOD_SHIFT;
     if (is_modifier_key(code)) { e.Skip(); return; }
     if (!sticky_status_.empty()) {
         sticky_status_.clear();
@@ -2007,9 +2008,9 @@ void MainFrame::on_list_key(wxKeyEvent &e)
         // With a count both g and G jump to that 1-based row, like
         // vi's `5G` and `5gg` (our g stands in for vi's gg).
         long n = (long)app_->entries.size();
-        if (count > 0 && (plain || e.ShiftDown()))
+        if (count > 0 && (plain || shift_only))
             go_to(std::min(count, n) - 1);
-        else if (e.ShiftDown())
+        else if (shift_only)
             go_to(n - 1);
         else if (plain)
             go_to(0);
@@ -2026,8 +2027,10 @@ void MainFrame::on_list_key(wxKeyEvent &e)
         // path chosen in action_download). Capital D (Shift+D):
         // toggle the Downloads panel so the user can watch
         // progress. Pairs with 'd' mnemonically.
-        if (e.ShiftDown()) { toggle_pane("downloads"); return; }
-        if (plain)         { action_download();        return; }
+        // Shift alone, so Ctrl+Shift+D reaches the Download URL
+        // accelerator: on Windows and GTK this hook runs first.
+        if (shift_only) { toggle_pane("downloads"); return; }
+        if (plain)      { action_download();        return; }
         break;
     case 'L':
         // Lowercase l: toggle the Log panel. Vim's `l` (move one
@@ -2076,8 +2079,12 @@ bool MainFrame::try_preset_key(wxKeyEvent &e)
     // `preset` config directive. Skip when modifiers are held —
     // those are reserved for native shortcuts (Ctrl+W, Cmd+Q, …).
     // Shift counts as "case modifier" for letters: `preset H` and
-    // `preset h` are independently bindable.
-    if (e.ControlDown() || e.AltDown() || e.MetaDown()) return false;
+    // `preset h` are independently bindable. On macOS ControlDown
+    // is Cmd and the physical Control key is RawControlDown only, so
+    // without it Ctrl+C in the Feeds panel applied `preset c`.
+    if (e.ControlDown() || e.RawControlDown() || e.AltDown() ||
+        e.MetaDown())
+        return false;
     int code = e.GetKeyCode();
     if (code < 0x20 || code >= 0x7F) return false;
     char c = (char)code;
