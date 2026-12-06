@@ -931,6 +931,22 @@ std::string dataview_serialize_columns(wxDataViewCtrl *ctrl)
     return out;
 }
 
+bool dataview_columns_allocated(wxWindow *w)
+{
+    if (!w) return true;
+    if (auto *ctrl = dynamic_cast<wxDataViewCtrl *>(w)) {
+        if (ctrl->GetClientSize().x <= 0) return false;
+        for (unsigned i = 0; i < ctrl->GetColumnCount(); i++) {
+            auto *col = ctrl->GetColumn(i);
+            if (!col->IsHidden() && col->GetWidth() <= 0) return false;
+        }
+        return true;
+    }
+    for (wxWindow *child : w->GetChildren())
+        if (!dataview_columns_allocated(child)) return false;
+    return true;
+}
+
 std::vector<std::string>
 dataview_parse_column_order(const std::string &saved)
 {

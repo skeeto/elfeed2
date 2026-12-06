@@ -1958,34 +1958,29 @@ void MainFrame::save_layout_state()
     // every tick. Hidden panes' columns can't have been dragged, and
     // on GTK a never-shown column reports width 0, so leave those to
     // on_close.
+    //
+    // A visible column reading width 0 is a GTK column rebuilt (zoom,
+    // Reset Layout) and not yet allocated, never a user's choice, so
+    // skip the tick. Ask the controls rather than the saved strings:
+    // those store a stretched last column as 0 ("default") on purpose.
+    bool feeds_on = feeds_ && pane_shown("feeds");
+    bool log_on = log_ && pane_shown("log");
+    bool downloads_on = downloads_ && pane_shown("downloads");
+    if (!dataview_columns_allocated(list_) ||
+        (feeds_on && !dataview_columns_allocated(feeds_)) ||
+        (log_on && !dataview_columns_allocated(log_)) ||
+        (downloads_on && !dataview_columns_allocated(downloads_)))
+        return;
+
     std::string before = layout_snapshot(db);
     if (sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
         return;
-    std::vector<const char *> keys;
-    if (list_) {
-        list_->save_columns();
-        keys.push_back("cols.entry_list");
-    }
-    if (feeds_ && pane_shown("feeds")) {
-        feeds_->save_columns();
-        keys.push_back("cols.feeds");
-    }
-    if (log_ && pane_shown("log")) {
-        log_->save_columns();
-        keys.push_back("cols.log");
-    }
-    if (downloads_ && pane_shown("downloads")) {
-        downloads_->save_columns();
-        keys.push_back("cols.downloads");
-    }
+    if (list_) list_->save_columns();
+    if (feeds_on) feeds_->save_columns();
+    if (log_on) log_->save_columns();
+    if (downloads_on) downloads_->save_columns();
     write_layout_state();
-    // A visible column at width 0 is a GTK column rebuilt (zoom,
-    // Reset Layout) and not yet allocated, never a user's choice.
-    bool settled = true;
-    for (const char *k : keys)
-        settled &= db_load_ui_state(app_, k).find("=0:0") ==
-                   std::string::npos;
-    bool changed = settled && layout_snapshot(db) != before;
+    bool changed = layout_snapshot(db) != before;
     sqlite3_exec(db, changed ? "COMMIT" : "ROLLBACK", nullptr, nullptr,
                  nullptr);
 }

@@ -12,6 +12,7 @@
 
 class wxDataViewCtrl;
 class wxString;
+class wxWindow;
 
 // ---- User agent ----
 
@@ -96,6 +97,12 @@ void dataview_clear_columns(wxDataViewCtrl *ctrl);
 // reflects any user drag-reordering), so the round-trip through
 // dataview_apply_columns + a panel-side rebuild preserves ordering.
 std::string dataview_serialize_columns(wxDataViewCtrl *ctrl);
+
+// Whether every wxDataViewCtrl at or under `w` reports a positive
+// width for each visible column. wxGTK reports 0 for a column it
+// hasn't size-allocated yet (a control rebuilt by zoom or Reset
+// Layout, or never shown); other ports always report a width.
+bool dataview_columns_allocated(wxWindow *w);
 
 // Apply a previously-serialized column state to `ctrl`. Only widths
 // and hidden flags are applied here; panels that want to restore
