@@ -51,6 +51,8 @@ std::string user_data_dir();
 // a terminal instead of digging under AppData or Library:
 //   $XDG_CONFIG_HOME/<app>, else $HOME/.config/<app>,
 //   else (Windows only) %USERPROFILE%\.config\<app>
+// On Windows an existing %USERPROFILE% config beats a missing $HOME
+// one, so a launch from an MSYS2/Cygwin shell finds the same file.
 std::string user_config_dir();
 
 // The user's home directory (e.g. for `~` expansion in config paths).

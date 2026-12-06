@@ -141,7 +141,11 @@ std::string user_config_dir()
     // ~/Library/Application Support. The cascade:
     //   1. $XDG_CONFIG_HOME/<app>   (explicit opt-in, wins on all OSes)
     //   2. $HOME/.config/<app>
-    //   3. $USERPROFILE/.config/<app>   (Windows-only fallback)
+    //   3. $USERPROFILE/.config/<app>   (Windows-only fallback, and
+    //      ahead of 2 when only this one already holds a config)
+    wxString app = (wxTheApp && !wxTheApp->GetAppName().empty())
+        ? wxTheApp->GetAppName()
+        : wxString("elfeed2");
     wxString base = env_var("XDG_CONFIG_HOME");
     if (base.empty()) {
         wxString home = env_var("HOME");
@@ -154,11 +158,25 @@ std::string user_config_dir()
             home = wxGetHomeDir();
 #endif
         }
+#ifdef __WXMSW__
+        // Explorer launches have no HOME, but MSYS2 and Cygwin export
+        // their own (C:\msys64\home\NAME) to native children. The DB
+        // ignores HOME, so a single launch from such a shell would seed
+        // a sample config there and show it over the user's database.
+        // Prefer a config that already exists under USERPROFILE.
+        else {
+            wxString profile = env_var("USERPROFILE");
+            auto has_config = [&](const wxString &h) {
+                return wxFileName::FileExists(
+                    h + "/.config/" + app + "/config");
+            };
+            if (!profile.empty() && !has_config(home) &&
+                has_config(profile))
+                home = profile;
+        }
+#endif
         base = home + "/.config";
     }
-    wxString app = (wxTheApp && !wxTheApp->GetAppName().empty())
-        ? wxTheApp->GetAppName()
-        : wxString("elfeed2");
     return (base + "/" + app).utf8_string();
 }
 
