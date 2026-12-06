@@ -285,6 +285,18 @@ read. Entries skipped by a count (`3n`) are never shown and stay unread.
 Stepping back to an entry just marked with `u` marks it read again; use
 `u` from the listing to leave an entry for later.
 
+### Zoom
+
+The View menu scales the text of the entry list and the preview pane,
+from whichever pane has focus. `Ctrl` is `Cmd` on macOS. The zoom is
+remembered across runs.
+
+| Key                       | Action                          |
+|---------------------------|---------------------------------|
+| `Ctrl+=` / `Ctrl+Shift+=` | Zoom in (10% steps, up to 200%) |
+| `Ctrl+-`                  | Zoom out (down to 50%)          |
+| `Ctrl+0`                  | Actual size                     |
+
 ### Download manager
 
 Elfeed2 can download enclosures (e.g. podcasts) using its built-in HTTP

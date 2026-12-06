@@ -53,6 +53,11 @@ public:
     // have to drive it explicitly.
     void scroll_lines(int lines);
 
+    // Scale the header labels and the HTML body to `zoom` times
+    // their default sizes (1.0 is 100%). Keeps the reading position
+    // at the same fraction of the document.
+    void set_zoom(double zoom);
+
 private:
     void on_link_click(wxMouseEvent &);
     void render();  // rebuild HTML from current_ and push to body_
@@ -69,6 +74,10 @@ private:
     std::string   link_url_;   // click target for link_
     wxHtmlWindow *body_ = nullptr;
     Entry        *current_ = nullptr;
+    // Unzoomed sizes, captured at construction so zoom steps don't
+    // compound on the current fonts.
+    double        title_size_ = 0;
+    double        text_size_ = 0;
     // Identity of the entry last shown, copied rather than read
     // through current_, which may dangle or alias another entry
     // after app->entries is refilled.

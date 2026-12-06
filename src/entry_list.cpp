@@ -7,6 +7,8 @@
 #include <wx/variant.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 #include <unordered_set>
 
 #ifdef __WXMAC__
@@ -18,7 +20,7 @@
 // digits get equal advance widths so successive dates line up.
 // macOS exposes this via Core Text feature settings; wxFont has a
 // CTFontRef constructor we can pass the result to.
-static wxFont tabular_system_font(int point_size)
+static wxFont tabular_system_font(double point_size)
 {
     CTFontRef base = CTFontCreateUIFontForLanguage(
         kCTFontUIFontSystem, (CGFloat)point_size, NULL);
@@ -124,7 +126,7 @@ private:
         wxDataViewCtrl *view = GetView();
         wxFont base = view ? view->GetFont() : *wxNORMAL_FONT;
 #ifdef __WXMAC__
-        return tabular_system_font(base.GetPointSize());
+        return tabular_system_font(base.GetFractionalPointSize());
 #else
         return base;
 #endif
@@ -235,15 +237,24 @@ private:
 
 // ---- View -----------------------------------------------------------
 
-EntryList::EntryList(wxWindow *parent, Elfeed *app)
+EntryList::EntryList(wxWindow *parent, Elfeed *app, double zoom)
     : wxDataViewCtrl(parent, wxID_ANY,
                      wxDefaultPosition, wxDefaultSize,
                      wxDV_MULTIPLE | wxDV_ROW_LINES |
                      wxDV_VERT_RULES)
     , app_(app)
     , model_(new EntryListModel(app))
+    , zoom_(zoom)
 {
     AssociateModel(model_.get());
+
+    // Zoom before any column exists: Cocoa copies the control's font
+    // into each column's cell when the column is created. Saved
+    // column widths below were persisted at this same zoom.
+    base_font_size_ = GetFont().GetFractionalPointSize();
+    wxFont f = GetFont();
+    f.SetFractionalPointSize(base_font_size_ * zoom_);
+    SetFont(f);
 
     default_order_ = {"Date", "Title", "Feed", "Tags"};
 
@@ -341,22 +352,27 @@ void EntryList::append_column(const wxString &title)
     const int flags = wxDATAVIEW_COL_RESIZABLE |
                       wxDATAVIEW_COL_REORDERABLE |
                       wxDATAVIEW_COL_SORTABLE;
+    // Default widths follow the zoom so the Date column still fits
+    // its text when the list starts zoomed without a saved layout.
+    auto width = [this](int dip) {
+        return (int)(FromDIP(dip) * zoom_ + 0.5);
+    };
     if (title == "Date") {
         // Custom renderer (instead of AppendTextColumn) so dates
         // render in tabular figures and digits line up across rows
         // — proportional shapes for everything else.
         AppendColumn(new wxDataViewColumn(
             "Date", new TabularTextRenderer(), 0,
-            FromDIP(90), wxALIGN_LEFT, flags));
+            width(90), wxALIGN_LEFT, flags));
     } else if (title == "Title") {
         AppendTextColumn("Title", 1, wxDATAVIEW_CELL_INERT,
-                         FromDIP(400), wxALIGN_LEFT, flags);
+                         width(400), wxALIGN_LEFT, flags);
     } else if (title == "Feed") {
         AppendTextColumn("Feed",  2, wxDATAVIEW_CELL_INERT,
-                         FromDIP(150), wxALIGN_LEFT, flags);
+                         width(150), wxALIGN_LEFT, flags);
     } else if (title == "Tags") {
         AppendTextColumn("Tags",  3, wxDATAVIEW_CELL_INERT,
-                         FromDIP(120), wxALIGN_LEFT, flags);
+                         width(120), wxALIGN_LEFT, flags);
     }
 }
 
@@ -367,6 +383,74 @@ void EntryList::build_columns(const std::vector<std::string> &order)
          dataview_merge_column_order(order, default_order_)) {
         append_column(wxString::FromUTF8(t));
     }
+}
+
+// Rewrite each "title=W:h" item of a dataview_serialize_columns
+// string with W scaled by ratio. Non-positive widths mean "default"
+// to dataview_apply_columns, so they pass through untouched.
+static std::string scale_column_widths(const std::string &cols,
+                                       double ratio)
+{
+    std::string out;
+    size_t pos = 0;
+    while (pos < cols.size()) {
+        size_t comma = cols.find(',', pos);
+        if (comma == std::string::npos) comma = cols.size();
+        std::string item = cols.substr(pos, comma - pos);
+        pos = comma + 1;
+        size_t eq = item.find('=');
+        size_t colon = eq == std::string::npos
+                     ? std::string::npos : item.find(':', eq);
+        if (colon != std::string::npos) {
+            int w = std::atoi(item.substr(eq + 1, colon - eq - 1).c_str());
+            if (w > 0) {
+                w = (int)(w * ratio + 0.5);
+                item = item.substr(0, eq + 1) + std::to_string(w)
+                     + item.substr(colon);
+            }
+        }
+        if (!out.empty()) out += ',';
+        out += item;
+    }
+    return out;
+}
+
+void EntryList::set_zoom(double zoom)
+{
+    if (zoom == zoom_) return;
+    std::string cols = dataview_serialize_columns(this);
+    std::string sort = dataview_serialize_sort(this);
+    // The rebuild below drops the selection on macOS, which would
+    // leave row actions and the reader with nothing to act on.
+    std::vector<long> sel = selection();
+    long cur = primary();
+
+    wxFont f = GetFont();
+    f.SetFractionalPointSize(base_font_size_ * zoom);
+    SetFont(f);
+
+    // SetFont resizes the rows, but on macOS the text columns keep
+    // the font their cells were created with, so rebuild them. Widths
+    // scale with the text, like a browser zoom, so the Date column
+    // doesn't truncate and the user's proportions survive.
+    // Scale the serialized widths rather than reading GetWidth() back
+    // after the rebuild: on GTK that reports the allocated width, which
+    // is 0 for a fresh column until the next size-allocate.
+    cols = scale_column_widths(cols, zoom / zoom_);
+    zoom_ = zoom;
+    build_columns(dataview_parse_column_order(cols));
+    dataview_apply_columns(this, cols);
+    dataview_apply_sort(this, sort);
+    // The constructor applies saved widths as-is at the saved zoom,
+    // so keep the two paired rather than waiting for app close.
+    db_save_ui_state(app_, "cols.entry_list", cols.c_str());
+    if (selection() != sel) {
+        UnselectAll();
+        for (long r : sel)
+            Select(model_->GetItem((unsigned int)r));
+    }
+    if (cur >= 0) SetCurrentItem(model_->GetItem((unsigned int)cur));
+    Refresh();
 }
 
 void EntryList::reset_layout()

@@ -134,6 +134,9 @@ private:
     void on_toggle_downloads(wxCommandEvent &);
     void on_toggle_activity(wxCommandEvent &);
     void on_reset_layout(wxCommandEvent &);
+    // Clamp `level` (10% steps from the platform default), apply it
+    // to the entry list and preview, persist it, and flash the size.
+    void set_zoom(int level);
     void on_about(wxCommandEvent &);
     void on_quit(wxCommandEvent &);
     void on_close(wxCloseEvent &);
@@ -200,6 +203,10 @@ private:
     // the reader, same as n/p, so r/u/b/d there shouldn't leave the
     // next entry unread while n would have marked it.
     bool in_reader_key_ = false;
+
+    // Text zoom of the entry list and preview, in 10% steps from the
+    // platform default. Persisted in ui_state as "zoom".
+    int zoom_level_ = 0;
 
     // Snapshot of the AUI perspective right after build_widgets has
     // applied the construction-time defaults but before any saved

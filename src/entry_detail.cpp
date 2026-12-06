@@ -12,6 +12,8 @@
 #include <wx/stattext.h>
 #include <wx/utils.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
@@ -33,11 +35,13 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     title_font.SetPointSize(title_font.GetPointSize() + 2);
     title_->SetFont(title_font);
     title_->SetMinSize(kShrinkable);
+    title_size_ = title_font.GetFractionalPointSize();
 
     subtitle_ = new wxStaticText(this, wxID_ANY, "",
                                  wxDefaultPosition, wxDefaultSize,
                                  wxST_ELLIPSIZE_END);
     subtitle_->SetMinSize(kShrinkable);
+    text_size_ = subtitle_->GetFont().GetFractionalPointSize();
 
     // Clickable URL label. We use wxStaticText instead of
     // wxHyperlinkCtrl because the latter has no ellipsize support and
@@ -134,6 +138,42 @@ void EntryDetail::scroll_lines(int lines)
     int new_vy = vy + lines;
     if (new_vy < 0) new_vy = 0;
     body_->Scroll(vx, new_vy);
+}
+
+void EntryDetail::set_zoom(double zoom)
+{
+    auto resize = [zoom](wxWindow *w, double base) {
+        wxFont f = w->GetFont();  // keeps bold / underline
+        f.SetFractionalPointSize(base * zoom);
+        w->SetFont(f);
+    };
+    resize(title_, title_size_);
+    resize(subtitle_, text_size_);
+    resize(link_, text_size_);
+
+    // Rebuild the size table wxHtmlWinParser derives by default
+    // (wxGetDefaultHTMLFontSize / wxBuildFontSizes, both static in
+    // winpars.cpp), so 100% reproduces the unzoomed parser state.
+    // Not SetStandardFonts: with an empty face it substitutes the
+    // system UI face for the default SWISS face (Helvetica, Arial),
+    // so the first zoom would change the typeface, not just the size.
+    int s = (int)std::lround(std::max(wxNORMAL_FONT->GetPointSize(), 10)
+                             * zoom);
+    int sizes[7] = {
+        int(s * 0.75), int(s * 0.83), s, int(s * 1.2),
+        int(s * 1.44), int(s * 1.73), int(s * 2),
+    };
+
+    // SetFonts re-lays out the page. Line positions all move, so
+    // restore the scroll as a fraction of the document height.
+    int vx = 0, vy = 0;
+    body_->GetViewStart(&vx, &vy);
+    int old_h = body_->GetVirtualSize().GetHeight();
+    body_->SetFonts(wxEmptyString, wxEmptyString, sizes);
+    int new_h = body_->GetVirtualSize().GetHeight();
+    if (old_h > 0) vy = (int)((long long)vy * new_h / old_h);
+    body_->Scroll(vx, vy);
+    Layout();
 }
 
 void EntryDetail::show_entry(Entry *e)

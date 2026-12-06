@@ -12,7 +12,9 @@ class EntryListModel;
 // drag to reorder.
 class EntryList : public wxDataViewCtrl {
 public:
-    EntryList(wxWindow *parent, Elfeed *app);
+    // `zoom` scales the font relative to the platform default (1.0
+    // is 100%), applied before the columns are built.
+    EntryList(wxWindow *parent, Elfeed *app, double zoom);
 
     // Re-snapshot from app->entries.
     void refresh_items();
@@ -63,6 +65,10 @@ public:
     // comes back in its natural (date DESC) SQL order.
     void reset_layout();
 
+    // Rescale the font, row height, and column widths to `zoom`
+    // times the platform default, then persist the columns.
+    void set_zoom(double zoom);
+
 private:
     void on_sort(wxDataViewEvent &);
     void append_column(const wxString &title);
@@ -71,6 +77,10 @@ private:
     Elfeed *app_;
     wxObjectDataPtr<EntryListModel> model_;
     std::vector<std::string> default_order_;
+    // Font size the control was created with, captured once so each
+    // zoom step is computed from it instead of compounding.
+    double base_font_size_ = 0;
+    double zoom_ = 1.0;
 };
 
 #endif

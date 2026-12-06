@@ -48,7 +48,20 @@ enum {
     ID_ToggleDownloads,
     ID_ToggleActivity,
     ID_ResetLayout,
+    ID_ZoomIn,
+    ID_ZoomOut,
+    ID_ZoomReset,
 };
+
+// Zoom steps are 10% of the platform default size. The floor keeps
+// text legible; past the ceiling few list rows fit on screen.
+static const int kZoomMin = -5;
+static const int kZoomMax = 10;
+
+static double zoom_scale(int level)
+{
+    return 1.0 + level / 10.0;
+}
 
 MainFrame::MainFrame(Elfeed *app)
     : wxFrame(nullptr, wxID_ANY, "Elfeed2",
@@ -105,11 +118,22 @@ MainFrame::MainFrame(Elfeed *app)
     SetIcon(wxICON(elfeed2));
 #endif
 
+    // Needed before build_widgets so the panels come up zoomed
+    // rather than repainting after the first frame.
+    zoom_level_ = std::clamp(
+        std::atoi(db_load_ui_state(app_, "zoom").c_str()),
+        kZoomMin, kZoomMax);
+
     build_menus();
     build_widgets();
     bind_events();
 
     CreateStatusBar(1);
+    // No menu item carries a help string, so wx's menu help would only
+    // ever write "" into the field. On macOS a menu accelerator (zoom's
+    // Cmd+=) highlights its item around the command, and that blank
+    // replaced the command's own flash_status message.
+    SetStatusBarPane(-1);
 
     requery();
     update_status();
@@ -215,6 +239,12 @@ void MainFrame::build_menus()
         m_view->AppendCheckItem(ID_ToggleActivity,  "&Activity")->GetId();
     m_view->AppendSeparator();
     m_view->Append(ID_ResetLayout, "&Reset Layout");
+    // Ctrl is Cmd on macOS. Ctrl+Shift+= and the keypad +/- also
+    // work; see the frame's wxEVT_CHAR_HOOK in bind_events.
+    m_view->AppendSeparator();
+    m_view->Append(ID_ZoomIn,    "Zoom &In\tCtrl+=");
+    m_view->Append(ID_ZoomOut,   "Zoom &Out\tCtrl+-");
+    m_view->Append(ID_ZoomReset, "Actual &Size\tCtrl+0");
     mbar->Append(m_view, "&View");
 
     auto *m_help = new wxMenu;
@@ -255,8 +285,9 @@ void MainFrame::build_widgets()
 
     mgr_.SetManagedWindow(aui_host);
 
-    list_      = new EntryList(aui_host, app_);
+    list_      = new EntryList(aui_host, app_, zoom_scale(zoom_level_));
     detail_    = new EntryDetail(aui_host, app_);
+    if (zoom_level_ != 0) detail_->set_zoom(zoom_scale(zoom_level_));
     feeds_     = new FeedsPanel(aui_host, app_,
                                 [this](const std::string &url,
                                        bool activated) {
@@ -391,6 +422,34 @@ void MainFrame::bind_events()
     Bind(wxEVT_MENU, &MainFrame::on_toggle_downloads, this, ID_ToggleDownloads);
     Bind(wxEVT_MENU, &MainFrame::on_toggle_activity,  this, ID_ToggleActivity);
     Bind(wxEVT_MENU, &MainFrame::on_reset_layout,     this, ID_ResetLayout);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent &) { set_zoom(zoom_level_ + 1); },
+         ID_ZoomIn);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent &) { set_zoom(zoom_level_ - 1); },
+         ID_ZoomOut);
+    Bind(wxEVT_MENU,
+         [this](wxCommandEvent &) { set_zoom(0); },
+         ID_ZoomReset);
+    // A menu item holds one accelerator, but `+` is shifted on US
+    // layouts, so people press Ctrl+Shift+= (or Ctrl++) for zoom in,
+    // as browsers accept. Every pane's key handler Skips modified
+    // keys it doesn't use, so they arrive here from any focus.
+    Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent &e) {
+        int code = e.GetKeyCode();
+        if (e.ControlDown() && !e.AltDown()) {
+            if (code == '+' || code == WXK_NUMPAD_ADD ||
+                (code == '=' && e.ShiftDown())) {
+                set_zoom(zoom_level_ + 1);
+                return;
+            }
+            if (code == WXK_NUMPAD_SUBTRACT) {
+                set_zoom(zoom_level_ - 1);
+                return;
+            }
+        }
+        e.Skip();
+    });
     Bind(wxEVT_MENU, &MainFrame::on_about, this, wxID_ABOUT);
     Bind(wxEVT_MENU, &MainFrame::on_quit,  this, wxID_EXIT);
     Bind(wxEVT_CLOSE_WINDOW, &MainFrame::on_close, this);
@@ -925,6 +984,26 @@ void MainFrame::on_reset_layout(wxCommandEvent &)
         requery();
     }
     update_menu_checks();
+}
+
+void MainFrame::set_zoom(int level)
+{
+    level = std::clamp(level, kZoomMin, kZoomMax);
+    if (level != zoom_level_) {
+        zoom_level_ = level;
+        double scale = zoom_scale(level);
+        // On macOS the entry list's column rebuild leaves no window
+        // focused, so after Cmd+= every key but a menu accelerator
+        // went nowhere, j/k included, until the user clicked.
+        wxWindow *focus = wxWindow::FindFocus();
+        list_->set_zoom(scale);
+        detail_->set_zoom(scale);
+        if (focus && wxWindow::FindFocus() != focus) focus->SetFocus();
+        db_save_ui_state(app_, "zoom", std::to_string(level).c_str());
+    }
+    // Flash even at a clamp, so a press that changes nothing still
+    // says why.
+    flash_status(wxString::Format("Zoom %d%%", 100 + level * 10));
 }
 
 void MainFrame::on_about(wxCommandEvent &)
