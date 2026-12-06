@@ -728,17 +728,10 @@ static std::string atom_node_content(pugi::xml_node content_node)
         return result;
     }
 
-    std::string text = node_text(content_node);
-    // The preview renders every body as HTML, so declared plain text
-    // must be escaped or "p<0.05" loses everything up to the next '>'.
-    // Untyped content is text per RFC 4287 too, but sloppy publishers
-    // put escaped HTML there, and it has always rendered as HTML.
-    if (type == "text") {
-        std::string escaped;
-        append_escaped(escaped, text.c_str(), false);
-        return escaped;
-    }
-    return text;
+    // Text content is stored as the text itself, with no content_type,
+    // and the preview escapes it at render time. That also covers rows
+    // stored before the preview knew the difference.
+    return node_text(content_node);
 }
 
 // Body of an entry, and through `used` the element it came from.
@@ -887,13 +880,15 @@ static void parse_atom(const std::string &url, const std::string &base,
         if (content_node)
             content_base = resolve_base(entry_base,
                                         attr_val(content_node, "base"));
-        e.content = rewrite_relative_urls_in_html(content, content_base);
-
-        if (content_node) {
-            std::string type = attr_val(content_node, "type");
-            if (type.find("html") != std::string::npos)
-                e.content_type = "html";
-        }
+        // "html", "xhtml" and MIME types like "text/html" are markup.
+        // Anything else is text (RFC 4287's default when type is
+        // absent), where "src=" is just characters and not a URL.
+        bool is_html = content_node &&
+            attr_val(content_node, "type").find("html") != std::string::npos;
+        if (is_html) e.content_type = "html";
+        e.content = is_html
+            ? rewrite_relative_urls_in_html(content, content_base)
+            : content;
 
         // ID: id > link > sha1(content). The fallbacks were always
         // computed against the configured URL; after a redirect,
@@ -912,7 +907,8 @@ static void parse_atom(const std::string &url, const std::string &base,
                     old_base = resolve_base(old_base,
                                             attr_val(content_node, "base"));
                 id_str = generate_id(
-                    rewrite_relative_urls_in_html(content, old_base),
+                    is_html ? rewrite_relative_urls_in_html(content, old_base)
+                            : content,
                     e.title, date_str);
             }
         }

@@ -418,6 +418,75 @@ std::string html_escape(const std::string &s)
     return out;
 }
 
+// Plain-text content (Atom type="text", or no type at all) as HTML:
+// escaped so "vec<int>()" survives, with its line breaks kept and the
+// indentation of code or quoted mail held by &nbsp;, since wxHtml
+// collapses whitespace runs. <pre> would keep all of it too, but wx
+// never wraps inside <pre>, and long paragraphs would run off the
+// pane. The XML formatting around the text is dropped: the blank
+// lines at either end, and the indentation every line shares, which
+// in "<summary>\n    text\n  </summary>" is the document's, not the
+// text's.
+static std::string text_to_html(const std::string &s)
+{
+    auto blank = [](char c) { return c == ' ' || c == '\t'; };
+    auto ws = [&](char c) { return blank(c) || c == '\n' || c == '\r'; };
+    size_t beg = 0, end = s.size();
+    while (beg < end && ws(s[beg])) beg++;
+    while (end > beg && ws(s[end - 1])) end--;
+    while (beg > 0 && blank(s[beg - 1])) beg--;
+
+    size_t dedent = std::string::npos;
+    for (size_t i = beg; i < end;) {
+        size_t n = 0;
+        while (i + n < end && blank(s[i + n])) n++;
+        if (i + n < end && s[i + n] != '\n' && s[i + n] != '\r')
+            dedent = std::min(dedent, n);
+        while (i < end && s[i] != '\n') i++;
+        i++;
+    }
+
+    std::string out;
+    out.reserve(end - beg + (end - beg) / 8);
+    bool line_start = true;
+    size_t skip = dedent;
+    for (size_t i = beg; i < end; i++) {
+        char c = s[i];
+        if (line_start && skip && blank(c)) {
+            skip--;
+            continue;
+        }
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;";  break;
+        case '>': out += "&gt;";  break;
+        case '\r':
+            if (i + 1 < end && s[i + 1] == '\n') continue;
+            [[fallthrough]];
+        case '\n':
+            out += "<br>";
+            line_start = true;
+            skip = dedent;
+            continue;
+        case '\t':
+            out += "&nbsp;&nbsp;&nbsp;&nbsp;";
+            break;
+        case ' ':
+            // Only the first space of a run may stay breakable;
+            // the rest would collapse into it.
+            if (line_start || (i > beg && blank(s[i - 1])))
+                out += "&nbsp;";
+            else
+                out += ' ';
+            continue;
+        default:
+            out += c;
+        }
+        line_start = false;
+    }
+    return out;
+}
+
 // The <body> tag every page is wrapped in, with colors that track the
 // system theme so the preview reads correctly in dark mode. wxHtml has
 // very limited CSS but honors the legacy bgcolor/text/link/vlink
@@ -825,9 +894,14 @@ void EntryDetail::render()
         body += "</p><hr>";
     }
 
-    // wxHtmlWindow expects HTML; Atom/RSS bodies are HTML by convention.
-    if (!e->content.empty()) {
-        body += e->content;
+    // RSS, RDF and Atom (x)html bodies are stored as "html". Anything
+    // else is plain text, as classic Elfeed treated it. Feeds that put
+    // escaped HTML in untyped Atom content show markup here, as they
+    // did there.
+    std::string content = e->content_type == "html"
+        ? e->content : text_to_html(e->content);
+    if (!content.empty()) {
+        body += content;
     } else if (e->enclosures.empty()) {
         body += "<p><i>(no content)</i></p>";
     }
