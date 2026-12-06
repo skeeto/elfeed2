@@ -8,7 +8,56 @@
 #include <wx/sizer.h>
 #include <wx/variant.h>
 
+#include <algorithm>
+#include <cstring>
 #include <unordered_set>
+
+// The percentage in a progress string such as "73.4%", or -1. Only a
+// trailing '%' makes it one: the bar must never show some other
+// number's mantissa as a fraction of 100.
+static double progress_percent(const std::string &s)
+{
+    if (s.empty() || s.back() != '%') return -1;
+    try { return std::stod(s); }
+    catch (...) { return -1; }
+}
+
+// Bytes in a size string such as "114.29MiB", "512B" or yt-dlp's
+// estimate "~52.34MiB", so that sorting by Size follows the units.
+// Unparseable or empty sizes sort as 0.
+static double size_bytes(const std::string &s)
+{
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '~')) i++;
+    size_t start = i;
+    while (i < s.size() && (std::isdigit((unsigned char)s[i]) ||
+                            s[i] == '.'))
+        i++;
+    if (i == start) return 0;
+    double n;
+    try { n = std::stod(s.substr(start, i - start)); }
+    catch (...) { return 0; }
+    static const char prefixes[] = "KMGTP";
+    if (i < s.size()) {
+        const char *p = std::strchr(prefixes, s[i]);
+        if (p && *p) {
+            double unit = (i + 1 < s.size() && s[i + 1] == 'i') ? 1024 : 1000;
+            for (const char *q = prefixes; q <= p; q++) n *= unit;
+        }
+    }
+    return n;
+}
+
+// Shared by the Status column and its sort so the two can't drift.
+// "failed" is a row the scheduler has given up on: it stays queued
+// but won't run again until the user chooses Retry.
+static const char *row_status(const DownloadsPanel::Row &r, int max_failures)
+{
+    if (r.active) return "downloading";
+    if (r.paused) return "paused";
+    if (r.failures >= max_failures) return "failed";
+    return "queued";
+}
 
 class DownloadsPanelModel : public wxDataViewVirtualListModel {
 public:
@@ -31,33 +80,16 @@ public:
         const DownloadsPanel::Row &r = owner_->snapshot_[row];
         switch (col) {
         case 0: {
-            // 0-100 long for the progress renderer. Parse the leading
-            // number from the human progress string we already track
-            // ("73.4%") so we don't need a separate progress field.
-            long pct = 0;
-            if (r.active && !r.progress.empty()) {
-                try { pct = (long)std::stod(r.progress); }
-                catch (...) {}
-            }
-            value = pct;
+            // 0-100 long for the progress renderer, parsed from the
+            // human progress string we already track ("73.4%") so we
+            // don't need a separate progress field.
+            double pct = r.active ? progress_percent(r.progress) : -1;
+            value = pct < 0 ? 0L : (long)std::min(pct, 100.0);
             return;
         }
-        case 1: {
-            // Status — what the % column used to show as words.
-            // "failed" wins when the scheduler has given up
-            // (failures past app->max_download_failures); the row
-            // stays in the queue but won't run again until the user
-            // chooses Retry from the right-click menu.
-            wxString s;
-            if (r.active)      s = wxT("downloading");
-            else if (r.paused) s = wxT("paused");
-            else if (owner_->app_ &&
-                     r.failures >= owner_->app_->max_download_failures)
-                s = wxT("failed");
-            else               s = wxT("queued");
-            value = s;
+        case 1:
+            value = wxString(row_status(r, owner_->app_->max_download_failures));
             return;
-        }
         case 2: value = wxString::FromUTF8(r.total); return;
         case 3: value = wxString::FromUTF8(r.name);  return;
         case 4:
@@ -142,51 +174,28 @@ static int ci_cmp_dl(const std::string &a, const std::string &b)
     return 0;
 }
 
-// Extract the leading number from a progress or size string like
-// "73.4%", "114.29MiB" or yt-dlp's estimate "~52.34MiB". Used for
-// numeric sort on columns whose display text is not straight numeric.
-static double parse_leading_number(const std::string &s)
-{
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '~')) i++;
-    size_t start = i;
-    while (i < s.size() && (std::isdigit((unsigned char)s[i]) ||
-                            s[i] == '.' || s[i] == '-'))
-        i++;
-    if (i == start) return 0;
-    try { return std::stod(s.substr(start, i - start)); }
-    catch (...) { return 0; }
-}
-
 void DownloadsPanel::apply_sort(std::vector<Row> &rows)
 {
     DataViewSort s = dataview_current_sort(list_);
     if (s.col < 0) return;  // insertion order — handled elsewhere
     std::stable_sort(
         rows.begin(), rows.end(),
-        [col = s.col, asc = s.ascending](const Row &a, const Row &b) {
+        [col = s.col, asc = s.ascending,
+         maxf = app_->max_download_failures](const Row &a, const Row &b) {
             int c = 0;
-            // Status string for sort col 1 — must match what the
-            // model's GetValueByRow returns so the displayed order
-            // matches what users see.
-            auto status = [](const Row &r) {
-                if (r.active) return std::string("downloading");
-                if (r.paused) return std::string("paused");
-                return std::string("queued");
-            };
             switch (col) {
             case 0: {  // Progress (numeric)
-                double na = parse_leading_number(a.progress);
-                double nb = parse_leading_number(b.progress);
+                double na = progress_percent(a.progress);
+                double nb = progress_percent(b.progress);
                 if (na != nb) c = na < nb ? -1 : 1;
                 break;
             }
             case 1:    // Status
-                c = ci_cmp_dl(status(a), status(b));
+                c = ci_cmp_dl(row_status(a, maxf), row_status(b, maxf));
                 break;
-            case 2: {  // Size (numeric, leading digits)
-                double na = parse_leading_number(a.total);
-                double nb = parse_leading_number(b.total);
+            case 2: {  // Size (in bytes, whatever the unit shown)
+                double na = size_bytes(a.total);
+                double nb = size_bytes(b.total);
                 if (na != nb) c = na < nb ? -1 : 1;
                 break;
             }

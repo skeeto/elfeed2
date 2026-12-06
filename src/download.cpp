@@ -444,8 +444,10 @@ static void http_pump(Elfeed *app)
             item->progress = buf;
             item->total = format_bytes(tot);
         } else if (cur > 0) {
-            item->progress = format_bytes(cur);
-            item->total.clear();
+            // No Content-Length: there is no percentage to show, so
+            // the running byte count goes in the Size column.
+            item->progress.clear();
+            item->total = format_bytes(cur);
         }
     }
 
