@@ -34,6 +34,15 @@ static constexpr int64_t kCacheCapBytes = 256LL * 1024 * 1024;
 // images still inline fine and render instantly.
 static constexpr size_t kInlineMaxBytes = 1 * 1024 * 1024;
 
+// The same concern measured in decoded pixels, which the byte cap
+// doesn't bound: a 51 KB 1-bit PNG can be 16000x16000. Per image, and
+// for the whole page along with the bytes inlined, since every image
+// cell keeps its own full-size bitmap. Generous enough for any real
+// photo and for a post with dozens of them.
+static constexpr int64_t kInlineMaxPixels = 32LL * 1000 * 1000;
+static constexpr int64_t kPageMaxPixels = 100LL * 1000 * 1000;
+static constexpr int64_t kPageMaxBytes = 24LL * 1024 * 1024;
+
 // Per-batch worker concurrency. 4 matches our fetch workers; beyond
 // that the benefit tapers off and publishers' CDNs dislike it.
 static constexpr size_t kMaxConcurrent = 4;
@@ -113,9 +122,27 @@ Dims natural_size(const std::string &b)
         w = be32(16);
         h = be32(20);
     } else if (b.size() >= 10 && b.compare(0, 3, "GIF") == 0) {
-        // Logical screen width and height, little-endian.
+        // wx draws the first frame, sized by its image descriptor,
+        // which may differ from the logical screen and may even exceed
+        // it. Skip the global color table and any extension blocks to
+        // reach it; the screen size is the fallback. Little-endian.
         w = u(7) << 8 | u(6);
         h = u(9) << 8 | u(8);
+        size_t i = 13;
+        if (b.size() > 10 && (u(10) & 0x80)) i += 3 * (2 << (u(10) & 7));
+        while (i < b.size()) {
+            if (u(i) == 0x2C) {  // image descriptor
+                if (i + 9 <= b.size()) {
+                    w = u(i + 6) << 8 | u(i + 5);
+                    h = u(i + 8) << 8 | u(i + 7);
+                }
+                break;
+            }
+            if (u(i) != 0x21) break;  // not an extension either
+            i += 2;                   // introducer and label
+            while (i < b.size() && u(i) != 0) i += u(i) + 1;  // sub-blocks
+            i++;                      // block terminator
+        }
     } else if (b.size() >= 4 && u(0) == 0xFF && u(1) == 0xD8) {
         // Walk the marker segments up to the first SOFn frame header.
         // APPn (Exif thumbnails, ICC profiles) and the rest are
@@ -150,23 +177,43 @@ Dims natural_size(const std::string &b)
 
 // ---- DB helpers (UI thread) --------------------------------------
 
+// Look up `url`. On a hit, *size is the image's byte count, and bytes
+// holds them unless they are over kInlineMaxBytes, in which case the
+// image is only ever shown as a link and its bytes are not wanted.
+//
+// Such images are stored with an empty blob and their real size, so a
+// revisit doesn't download them again, while they don't take cache
+// space from images that do get shown. length(bytes) comes from the
+// record header, and the CASEs read the size column, which sits past
+// the blob, and the blob itself only when needed.
 bool cache_get(Elfeed *app, const std::string &url,
-               std::string &mime, std::string &bytes)
+               std::string &mime, std::string &bytes, size_t *size)
 {
     if (!app->db) return false;
     const char *sql =
-        "SELECT mime_type, bytes FROM image_cache WHERE url = ?";
+        "SELECT mime_type, length(bytes),"
+        " CASE WHEN length(bytes) = 0 THEN size END,"
+        " CASE WHEN length(bytes) <= ?2 THEN bytes END"
+        " FROM image_cache WHERE url = ?1";
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return false;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)kInlineMaxBytes);
     bool hit = false;
+    bool shed = false;  // an oversize row from before rows could be empty
+    bytes.clear();
     if (sqlite3_step(stmt) == SQLITE_ROW) {
         if (auto *t = (const char *)sqlite3_column_text(stmt, 0))
             mime = t;
-        int n = sqlite3_column_bytes(stmt, 1);
+        sqlite3_int64 n = sqlite3_column_int64(stmt, 1);
+        if (n == 0) n = sqlite3_column_int64(stmt, 2);
+        else shed = n > (sqlite3_int64)kInlineMaxBytes;
         if (n > 0) {
-            bytes.assign((const char *)sqlite3_column_blob(stmt, 1), n);
+            *size = (size_t)n;
+            if (sqlite3_column_type(stmt, 3) == SQLITE_BLOB)
+                bytes.assign((const char *)sqlite3_column_blob(stmt, 3),
+                             sqlite3_column_bytes(stmt, 3));
             hit = true;
         }
     }
@@ -174,10 +221,12 @@ bool cache_get(Elfeed *app, const std::string &url,
     if (!hit) return false;
 
     // Bump last_used so LRU eviction keeps freshly-viewed images
-    // resident. Separate UPDATE so a stray error on the read side
-    // still returns cached bytes.
-    const char *bump =
-        "UPDATE image_cache SET last_used = ? WHERE url = ?";
+    // resident, dropping a stale oversize payload on the way. Separate
+    // UPDATE so a stray error on the read side still returns cached
+    // bytes.
+    const char *bump = shed
+        ? "UPDATE image_cache SET last_used = ?, bytes = x'' WHERE url = ?"
+        : "UPDATE image_cache SET last_used = ? WHERE url = ?";
     sqlite3_stmt *bstmt;
     if (sqlite3_prepare_v2(app->db, bump, -1, &bstmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_double(bstmt, 1, (double)time(nullptr));
@@ -188,25 +237,33 @@ bool cache_get(Elfeed *app, const std::string &url,
     return true;
 }
 
-void cache_put(Elfeed *app, const std::string &url,
+// Store an image, oversize ones without their bytes (see cache_get).
+// Returns whether the row is in the cache afterwards: if not, the
+// caller has to record a failure, or every re-render would queue the
+// same fetch again.
+bool cache_put(Elfeed *app, const std::string &url,
                const std::string &mime, const std::string &bytes)
 {
-    if (!app->db || bytes.empty()) return;
+    if (!app->db || bytes.empty()) return false;
     const char *sql =
         "INSERT OR REPLACE INTO image_cache"
         " (url, mime_type, bytes, size, last_used)"
         " VALUES (?, ?, ?, ?, ?)";
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
-        return;
+        return false;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, mime.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmt, 3, bytes.data(), (int)bytes.size(),
-                      SQLITE_TRANSIENT);
+    if (bytes.size() > kInlineMaxBytes)
+        sqlite3_bind_zeroblob(stmt, 3, 0);
+    else
+        sqlite3_bind_blob(stmt, 3, bytes.data(), (int)bytes.size(),
+                          SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 4, (int64_t)bytes.size());
     sqlite3_bind_double(stmt, 5, (double)time(nullptr));
-    sqlite3_step(stmt);
+    int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return false;
 
     // LRU-evict until we're under the cap. Prepare the two hot
     // statements once outside the loop and rebind each round —
@@ -215,9 +272,12 @@ void cache_put(Elfeed *app, const std::string &url,
     // SQLite prepared statements exist to skip. Cheap because
     // idx_image_cache_lru makes ORDER BY last_used O(log n) and
     // we stop as soon as the running total dips below the cap.
+    // length(bytes), not the size column: it counts what is actually
+    // stored, and reads only record headers, where size would walk
+    // each blob's overflow chain to reach the column after it.
     sqlite3_stmt *sum_stmt = nullptr;
     sqlite3_prepare_v2(app->db,
-        "SELECT COALESCE(SUM(size),0) FROM image_cache",
+        "SELECT COALESCE(SUM(length(bytes)),0) FROM image_cache",
         -1, &sum_stmt, nullptr);
 
     auto read_total = [&]() -> int64_t {
@@ -232,23 +292,30 @@ void cache_put(Elfeed *app, const std::string &url,
 
     int64_t total = read_total();
     if (total > kCacheCapBytes) {
+        // last_used has one-second resolution, so the oldest 16 can
+        // include the row just written; spare it explicitly.
         sqlite3_stmt *evict_stmt = nullptr;
         sqlite3_prepare_v2(app->db,
             "DELETE FROM image_cache WHERE url IN"
-            " (SELECT url FROM image_cache ORDER BY last_used ASC LIMIT ?)",
+            " (SELECT url FROM image_cache WHERE url != ?"
+            "  ORDER BY last_used ASC LIMIT ?)",
             -1, &evict_stmt, nullptr);
         while (total > kCacheCapBytes && evict_stmt) {
             // Delete the 16 oldest rows per round; cheap if we're
             // only a little over cap, but quickly converges after
             // a big import.
             sqlite3_reset(evict_stmt);
-            sqlite3_bind_int(evict_stmt, 1, 16);
+            sqlite3_bind_text(evict_stmt, 1, url.c_str(), -1,
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int(evict_stmt, 2, 16);
             if (sqlite3_step(evict_stmt) != SQLITE_DONE) break;
+            if (sqlite3_changes(app->db) == 0) break;
             total = read_total();
         }
         if (evict_stmt) sqlite3_finalize(evict_stmt);
     }
     if (sum_stmt) sqlite3_finalize(sum_stmt);
+    return true;
 }
 
 // ---- Background fetcher -----------------------------------------
@@ -591,6 +658,22 @@ std::string extract_src(const std::string &tag)
     return src;
 }
 
+// Decode a base64 data: URI into `bytes`. False for any other kind,
+// which is left to wx as it is.
+bool decode_data_uri(const std::string &uri, std::string &bytes)
+{
+    size_t comma = uri.find(',');
+    if (comma == std::string::npos || comma < 12 ||
+        !iequals_at(uri, comma - 7, ";base64", 7))
+        return false;
+    wxMemoryBuffer buf = wxBase64Decode(uri.c_str() + comma + 1,
+                                        uri.size() - comma - 1,
+                                        wxBase64DecodeMode_SkipWS);
+    if (buf.IsEmpty()) return false;
+    bytes.assign((const char *)buf.GetData(), buf.GetDataLen());
+    return true;
+}
+
 // Build a data: URI from the cached bytes.
 std::string make_data_uri(const std::string &mime, const std::string &bytes)
 {
@@ -758,6 +841,32 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     // image in one). There it gets the pane width in pixels instead,
     // which needs a height to keep its shape, and a re-render on any
     // resize.
+    // Whether an image of `size` bytes, `bytes` if we have them, may
+    // be inlined, charging it to the page if so. The empty string means
+    // yes; otherwise it's the label for the link shown instead. wx
+    // decodes every image to a full-size bitmap on the UI thread, on
+    // each render, so a small PNG that unpacks to 16000x16000 costs
+    // gigabytes and seconds, and so do enough ordinary photos at once.
+    // Dimensions we can't read (WebP, SVG, corrupt files) mean nothing
+    // wx 3.2 can decode either: it would only draw a broken image and
+    // log an error.
+    int64_t page_bytes = 0, page_pixels = 0;
+    auto over_budget = [&](size_t size, const std::string &bytes)
+        -> std::string {
+        if (size > kInlineMaxBytes || bytes.empty()) return format_bytes(size);
+        Dims d = natural_size(bytes);
+        int64_t pixels = (int64_t)d.w * d.h;
+        if (pixels > kInlineMaxPixels)
+            return std::to_string(d.w) + "x" + std::to_string(d.h);
+        if (pixels <= 0 ||
+            page_bytes + (int64_t)size > kPageMaxBytes ||
+            page_pixels + pixels > kPageMaxPixels)
+            return format_bytes(size);
+        page_bytes += size;
+        page_pixels += pixels;
+        return {};
+    };
+
     auto shrink = [&](std::string &tag, Dims d) {
         if (d.w <= 0 || (table_depth && d.h <= 0)) return false;
         fit->widths.push_back(d.w);
@@ -808,17 +917,17 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
 
         if (!src.empty() && is_http_url(src)) {
             std::string mime, bytes;
-            if (cache_get(app, src, mime, bytes)) {
-                if (bytes.size() > kInlineMaxBytes) {
-                    // Too big to inline without locking the UI
-                    // thread while wxHtmlWindow decodes. Emit a
-                    // clickable link instead — small label, no
-                    // expensive render, user can open the real
-                    // image in a browser if they want.
+            size_t size = 0;
+            if (cache_get(app, src, mime, bytes, &size)) {
+                std::string over = over_budget(size, bytes);
+                if (!over.empty()) {
+                    // Emit a clickable link instead — small label, no
+                    // expensive render, user can open the real image
+                    // in a browser if they want.
                     out.append("<a href=\"");
                     out.append(attr_escape(src));
                     out.append("\">[Image: ");
-                    out.append(format_bytes(bytes.size()));
+                    out.append(over);
                     out.append("]</a>");
                 } else if (shrink(tag, display_size(tag, bytes))) {
                     // wx scales it down to the pane, losing detail, so
@@ -864,6 +973,22 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                 out.append(placeholder_tag(tag));
                 to_fetch.push_back(src);
             }
+        } else if (iequals_at(src, 0, "data:", 5)) {
+            // Feed-embedded images get the same limits and fitting as
+            // fetched ones. Not linked when shrunk: a data: href goes
+            // nowhere useful.
+            std::string bytes;
+            if (decode_data_uri(src, bytes)) {
+                std::string over = over_budget(bytes.size(), bytes);
+                if (!over.empty()) {
+                    out.append("[Image: " + over + "]");
+                } else {
+                    shrink(tag, display_size(tag, bytes));
+                    out.append(tag);
+                }
+            } else {
+                out.append(tag);
+            }
         } else {
             out.append(tag);
         }
@@ -897,8 +1022,17 @@ bool image_cache_process_results(Elfeed *app)
             if (fresh) any = true;
             continue;
         }
+        if (!cache_put(app, item.url, item.mime, item.bytes)) {
+            // Treated as a failed fetch, so the 60-second retry limit
+            // applies instead of a refetch on every re-render.
+            elfeed_log(app, LOG_ERROR, "Image cache write failed: %s",
+                       app->db ? sqlite3_errmsg(app->db) : "no database");
+            auto [it, fresh] = app->image_failed.try_emplace(item.url, now);
+            it->second = now;
+            if (fresh) any = true;
+            continue;
+        }
         app->image_failed.erase(item.url);
-        cache_put(app, item.url, item.mime, item.bytes);
         any = true;
     }
     return any;

@@ -7,6 +7,7 @@
 #include <wx/cursor.h>
 #include <wx/font.h>
 #include <wx/html/htmlwin.h>
+#include <wx/log.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
@@ -772,6 +773,11 @@ void EntryDetail::render()
     // and looks wrong in dark mode.
     body_->SetBackgroundColour(bg);
 
+    // wx decodes images while parsing and reports a corrupt or
+    // truncated one through wxLogGui, a modal dialog at the next idle
+    // that would come back on every re-render. A broken-image cell
+    // already says it.
+    wxLogNull quiet;
     body_->SetPage(wxString::FromUTF8(body));
 }
 
