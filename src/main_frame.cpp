@@ -1165,8 +1165,16 @@ void MainFrame::on_edit_config(wxCommandEvent &)
     ok = wxExecute(argv, wxEXEC_ASYNC) != 0;
 #elif defined(__WXMSW__)
     // An extensionless file has no "edit" verb association, so
-    // ShellExecute would only fail its way to Notepad anyway.
-    const wchar_t *argv[] = {L"notepad.exe", p.wc_str(), nullptr};
+    // ShellExecute would only fail its way to Notepad anyway. Spell
+    // out System32: CreateProcess resolves a bare name against the
+    // exe's directory and then the current directory first, so a
+    // notepad.exe planted in either would run instead.
+    wchar_t sysdir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+    wxString notepad = n > 0 && n < MAX_PATH
+                           ? wxString(sysdir, n) + L"\\notepad.exe"
+                           : wxString(L"notepad.exe");
+    const wchar_t *argv[] = {notepad.wc_str(), p.wc_str(), nullptr};
     ok = wxExecute(argv, wxEXEC_ASYNC) != 0;
 #else
     // xdg-open sniffs content, so text/plain lands in an editor.
@@ -2716,6 +2724,35 @@ bool handler_uri(const std::string &link, std::string &out)
     return web_uri(link, out, false);
 }
 
+#ifdef __WXMSW__
+// wxMSW flattens an argv into one command line by turning '"' into
+// '\"' and wrapping arguments that contain a space or tab in quotes,
+// but it leaves the backslashes before either alone. The child's
+// parser then reads `C:\My Shots\"` as an escaped quote, and the
+// argument swallows everything after it, the link included. Double
+// each backslash run that will end up in front of a quote, so wx's
+// output parses back to the original. Not for argv[0], which the
+// child parses without backslash escapes.
+static wxString msw_argv_backslashes(const std::string &utf8)
+{
+    wxString in = wxString::FromUTF8(utf8);
+    bool quoted = in.find_first_of(" \t") != wxString::npos;
+    wxString out;
+    size_t run = 0;
+    for (wxUniChar c : in) {
+        if (c == '\\') {
+            run++;
+            continue;
+        }
+        out.append(c == '"' ? 2 * run : run, '\\');
+        run = 0;
+        out += c;
+    }
+    out.append(quoted ? 2 * run : run, '\\');
+    return out;
+}
+#endif
+
 // Launch `h` for `link`. On success `msg` is the program's display
 // name; on failure it's the error, already logged.
 bool run_handler(Elfeed *app, const Elfeed::Handler &h,
@@ -2753,7 +2790,9 @@ bool run_handler(Elfeed *app, const Elfeed::Handler &h,
     // mangle a non-ASCII program path, so convert from UTF-8 there.
 #ifdef __WXMSW__
     std::vector<wxString> wide;
-    for (auto &s : args) wide.push_back(wxString::FromUTF8(s));
+    for (auto &s : args)
+        wide.push_back(wide.empty() ? wxString::FromUTF8(s)
+                                    : msw_argv_backslashes(s));
     std::vector<const wchar_t *> argv;
     for (auto &s : wide) argv.push_back(s.wc_str());
 #else
