@@ -33,6 +33,15 @@ set(ENABLE_PROGRAMS         OFF CACHE BOOL "" FORCE)
 set(ENABLE_TESTING          OFF CACHE BOOL "" FORCE)
 set(MBEDTLS_AS_SUBPROJECT   ON  CACHE BOOL "" FORCE)
 set(MBEDTLS_FATAL_WARNINGS  OFF CACHE BOOL "" FORCE)
+# Threading support (see the header for why). mbedTLS attaches this as
+# a PUBLIC compile definition on its targets, so http_posix.cpp sees
+# the same struct layouts through `tls` below. A mismatch would be a
+# silent ABI break, which is why it's a cache variable rather than an
+# edit under _deps.
+set(MBEDTLS_USER_CONFIG_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/mbedtls_user_config.h"
+    CACHE FILEPATH "" FORCE)
+set(LINK_WITH_PTHREAD       ON  CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
   mbedtls
