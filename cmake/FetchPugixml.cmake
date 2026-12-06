@@ -25,3 +25,8 @@ FetchContent_Declare(
   URL_HASH SHA256=2f10e276870c64b1db6809050a75e11a897a8d7456c4be5c6b2e35a11168a015
 )
 FetchContent_MakeAvailable(pugixml)
+# pugixml has no switch for its install rules (static library,
+# headers, CMake and pkg-config files). Excluding the directory drops
+# them so `cmake --install` doesn't put pugixml's development files in
+# the prefix; the library still builds because elfeed2 links it.
+set_property(DIRECTORY "${pugixml_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL ON)

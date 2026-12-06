@@ -123,6 +123,14 @@ include(FetchPugixml)
 if(NOT WIN32)
   include(FetchTLS)
   include(FetchCppHttplib)
+  # mbedTLS installs its headers and static libraries unconditionally
+  # (MBEDTLS_AS_SUBPROJECT only skips its package config). Excluding
+  # the directory drops its install rules, so a plain `cmake --install`
+  # installs elfeed2 alone; the libraries still build since we link
+  # them.
+  if(DEPS STREQUAL "FETCH")
+    set_property(DIRECTORY "${mbedtls_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL ON)
+  endif()
 endif()
 
 # --- Elfeed ---
@@ -300,10 +308,19 @@ endif()
 #            with README.md after. See .github/workflows/release.yml.
 
 # Pin our install rule to its own component so CPack can restrict
-# the DMG to it. Without this, mbedTLS / pugixml subprojects' own
-# install rules run too and dump include/ and lib/ into the DMG.
+# the DMG to it. The bundled mbedTLS / pugixml install rules are
+# already dropped (see FetchPugixml.cmake and the FetchTLS include),
+# but the DMG keeps the restriction in case a dependency adds one.
+# The DMG wants the bundle at its root; elsewhere install to bin/ so
+# a packager's `--prefix /usr` yields /usr/bin/elfeed2.
+if(APPLE OR WIN32)
+  set(elfeed2_bindir .)
+else()
+  include(GNUInstallDirs)
+  set(elfeed2_bindir "${CMAKE_INSTALL_BINDIR}")
+endif()
 install(TARGETS elfeed2
-  RUNTIME DESTINATION . COMPONENT app
+  RUNTIME DESTINATION "${elfeed2_bindir}" COMPONENT app
   BUNDLE  DESTINATION . COMPONENT app
 )
 
