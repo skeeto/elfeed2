@@ -488,7 +488,11 @@ struct FeedParseResult {
     // rest are dropped and the fetcher should say so in the log.
     bool truncated = false;
 };
-FeedParseResult parse_feed(const std::string &url, const std::string &xml_body);
+// `url` is the configured feed URL: entries are keyed by it. Relative
+// links and content URLs resolve against `base_url`, the URL the body
+// was really served from after redirects (empty: same as `url`).
+FeedParseResult parse_feed(const std::string &url, const std::string &base_url,
+                           const std::string &xml_body);
 
 // HTML
 std::string html_strip(const std::string &html);

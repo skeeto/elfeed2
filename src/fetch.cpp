@@ -351,7 +351,9 @@ bool fetch_process_results(Elfeed *app)
         elfeed_log(app, LOG_SUCCESS, "%s: HTTP %d (%zu bytes)",
                    r.url.c_str(), r.status_code, r.body.size());
 
-        auto parsed = parse_feed(r.url, r.body);
+        // Identity stays with the configured URL; relative links
+        // follow the redirect to where the body really lives.
+        auto parsed = parse_feed(r.url, r.final_url, r.body);
         // A body that isn't a feed (malformed XML, an HTML or XHTML
         // page served with 200) is a failure like any HTTP error.
         // Return before the title, validators or canonical_url are

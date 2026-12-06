@@ -807,8 +807,12 @@ static std::vector<Author> atom_authors(pugi::xml_node node)
     return result;
 }
 
-static void parse_atom(const std::string &url, pugi::xml_node root,
-                       FeedParseResult &result)
+// `url` is the configured feed URL, which keys entry identity
+// (feed_url, namespace, and every id fallback). `base` is where the
+// body really came from, the final URL after redirects, and relative
+// links and content URLs resolve against it.
+static void parse_atom(const std::string &url, const std::string &base,
+                       pugi::xml_node root, FeedParseResult &result)
 {
     auto feed_node = root;
     if (strip_ns(root.name()) != "feed") {
@@ -822,10 +826,11 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
     if (!feed_authors.empty())
         result.feed_author = feed_authors[0].name;
 
-    std::string protocol = url_protocol(url);
+    std::string protocol = url_protocol(base);
     std::string ns = url_to_namespace(url);
-    // A relative feed-level xml:base is relative to the feed URL.
-    std::string xml_base = resolve_base(url, attr_val(feed_node, "base"));
+    // A relative feed-level xml:base is relative to the document URL.
+    std::string feed_base_attr = attr_val(feed_node, "base");
+    std::string xml_base = resolve_base(base, feed_base_attr);
 
     for (auto entry_node : find_children(feed_node, "entry")) {
         if (result.entries.size() >= max_entries) {
@@ -855,6 +860,7 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
             }
         }
         if (link.empty()) link = any_link;
+        std::string link_ref = link;
         // With no link at all, resolving "" would yield the base, i.e.
         // the feed URL, which then became the id of every such entry.
         if (!link.empty())
@@ -889,8 +895,27 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
                 e.content_type = "html";
         }
 
-        // ID: id > link > sha1(content)
+        // ID: id > link > sha1(content). The fallbacks were always
+        // computed against the configured URL; after a redirect,
+        // compute them that way still, or every id-less entry of the
+        // feed would come back as a new, unread duplicate.
         std::string id_str = child_text(entry_node, "id");
+        if (id_str.empty() && base != url) {
+            std::string old_base = resolve_base(
+                resolve_base(url, feed_base_attr),
+                attr_val(entry_node, "base"));
+            if (!link.empty()) {
+                id_str = elfeed_cleanup(fixup_protocol(
+                    url_protocol(url), resolve_url(old_base, link_ref)));
+            } else {
+                if (content_node)
+                    old_base = resolve_base(old_base,
+                                            attr_val(content_node, "base"));
+                id_str = generate_id(
+                    rewrite_relative_urls_in_html(content, old_base),
+                    e.title, date_str);
+            }
+        }
         if (id_str.empty()) id_str = e.link;
         if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
         e.id = elfeed_cleanup(id_str);
@@ -952,8 +977,9 @@ static void add_dc_creators(pugi::xml_node item, std::vector<Author> &out)
     }
 }
 
-static void parse_rss2(const std::string &url, pugi::xml_node root,
-                       FeedParseResult &result)
+// `url` and `base` as for parse_atom.
+static void parse_rss2(const std::string &url, const std::string &base,
+                       pugi::xml_node root, FeedParseResult &result)
 {
     auto rss = root;
     if (strip_ns(root.name()) != "rss")
@@ -990,7 +1016,7 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         std::string raw_link = trim_ws(child_text(item, "link"));
         std::string link = raw_link;
         if (link.empty() && is_web_url(trim_ws(guid))) link = trim_ws(guid);
-        if (!link.empty()) link = resolve_url(url, link);
+        if (!link.empty()) link = resolve_url(base, link);
         e.link = elfeed_cleanup(link);
 
         // Date
@@ -1006,19 +1032,25 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
 
         // Content: prefer content:encoded over description. RSS
         // has no xml:base convention — resolve relative URLs in
-        // the content against the feed URL itself, which matches
-        // what a browser would do if the user loaded the feed
-        // directly.
+        // the content against the URL the feed was served from,
+        // which matches what a browser would do if the user loaded
+        // the feed directly.
         std::string content = child_text(item, "encoded");
         if (content.empty()) content = child_text(item, "description");
-        e.content = rewrite_relative_urls_in_html(content, url);
+        e.content = rewrite_relative_urls_in_html(content, base);
 
         // ID. The fallback is the link as written, before it was
         // resolved against the feed URL, which existing guid-less
         // entries are keyed by.
+        // The content hash, too, is of the content as resolved
+        // against the configured URL, as it always was.
         std::string id_str = guid;
         if (id_str.empty()) id_str = fixup_protocol(protocol, raw_link);
-        if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
+        if (id_str.empty())
+            id_str = generate_id(
+                base == url ? e.content
+                            : rewrite_relative_urls_in_html(content, url),
+                e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
         e.tags.push_back("unread");
@@ -1027,7 +1059,7 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         for (auto enc_node : find_children(item, "enclosure")) {
             Enclosure enc;
             enc.url = trim_ws(attr_val(enc_node, "url"));
-            if (!enc.url.empty()) enc.url = resolve_url(url, enc.url);
+            if (!enc.url.empty()) enc.url = resolve_url(base, enc.url);
             enc.type = attr_val(enc_node, "type");
             std::string len = attr_val(enc_node, "length");
             if (!len.empty()) enc.length = std::strtoll(len.c_str(), nullptr, 10);
@@ -1041,8 +1073,9 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
 
 // --- RSS 1.0 (RDF) parsing ---
 
-static void parse_rss1(const std::string &url, pugi::xml_node root,
-                       FeedParseResult &result)
+// `url` and `base` as for parse_atom.
+static void parse_rss1(const std::string &url, const std::string &base,
+                       pugi::xml_node root, FeedParseResult &result)
 {
     auto rdf = root;
     auto channel = find_child(rdf, "channel");
@@ -1073,7 +1106,7 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
         // links were resolved keep their identity.
         std::string raw_link = elfeed_cleanup(child_text(item, "link"));
         if (!raw_link.empty())
-            e.link = elfeed_cleanup(resolve_url(url, raw_link));
+            e.link = elfeed_cleanup(resolve_url(base, raw_link));
 
         std::string date_str = child_text(item, "pubDate");
         if (date_str.empty()) date_str = child_text(item, "date");
@@ -1083,15 +1116,20 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
         add_dc_creators(item, e.authors);
 
         // Prefer content:encoded, as parse_rss2 does. The fallback id
-        // still hashes the description, which it always has.
-        std::string desc = rewrite_relative_urls_in_html(
-            child_text(item, "description"), url);
+        // still hashes the description, which it always has, resolved
+        // against the configured URL as it always was.
+        std::string raw_desc = child_text(item, "description");
+        std::string desc = rewrite_relative_urls_in_html(raw_desc, base);
         std::string encoded = child_text(item, "encoded");
         e.content = encoded.empty()
-            ? desc : rewrite_relative_urls_in_html(encoded, url);
+            ? desc : rewrite_relative_urls_in_html(encoded, base);
 
         std::string id_str = raw_link;
-        if (id_str.empty()) id_str = generate_id(desc, e.title, date_str);
+        if (id_str.empty())
+            id_str = generate_id(
+                base == url ? desc
+                            : rewrite_relative_urls_in_html(raw_desc, url),
+                e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
         e.tags.push_back("unread");
@@ -1161,8 +1199,10 @@ static void sanitize_result(FeedParseResult &result)
     }
 }
 
-FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
+FeedParseResult parse_feed(const std::string &url, const std::string &base_url,
+                           const std::string &xml_body)
 {
+    const std::string &base = base_url.empty() ? url : base_url;
     FeedParseResult result;
 
     std::string transcoded;
@@ -1209,9 +1249,9 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
     }
 
     switch (detect_feed_type(root)) {
-    case FeedType::ATOM: parse_atom(url, root, result); break;
-    case FeedType::RSS2: parse_rss2(url, root, result); break;
-    case FeedType::RSS1: parse_rss1(url, root, result); break;
+    case FeedType::ATOM: parse_atom(url, base, root, result); break;
+    case FeedType::RSS2: parse_rss2(url, base, root, result); break;
+    case FeedType::RSS1: parse_rss1(url, base, root, result); break;
     case FeedType::UNKNOWN: {
         // Root name only, mapped to printable ASCII like the body
         // prefix above, so the message is always valid UTF-8.
