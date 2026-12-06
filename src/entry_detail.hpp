@@ -24,11 +24,11 @@ public:
     // background cache. Callers must keep the pointed-to Entry alive
     // (typically app->entries[row]) until show_entry is called again.
     //
-    // Authors and enclosures are loaded from the DB here on-demand —
-    // db_query_entries deliberately skips them during live listing
-    // queries (they're not needed for the grid and the extra
-    // sub-queries multiplied typing latency). We populate them
-    // right on the app->entries element as a one-time side effect.
+    // Content, authors and enclosures are loaded from the DB here on
+    // demand — db_query_entries deliberately skips them during live
+    // listing queries (they're not needed for the grid, and the
+    // bodies and extra sub-queries multiplied typing latency). We
+    // populate them right on the pointed-to Entry as a side effect.
     void show_entry(Entry *entry);
 
     // Re-render the currently-shown entry. Called after new image

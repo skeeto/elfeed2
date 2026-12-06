@@ -685,9 +685,13 @@ void EntryDetail::show_entry(Entry *e)
                   : !shown_;
     if (e == current_ && same) {
         // A requery rebuilds the Entry at the same address, but without
-        // the authors and enclosures the listing query skips, so the
-        // next relayout() would drop the Enclosure strip.
-        if (e) db_entry_load_details(app_, *e);
+        // the content, authors and enclosures the listing query skips,
+        // so the next relayout() would drop the Enclosure strip and
+        // show "(no content)".
+        if (e) {
+            db_entry_load_details(app_, *e);
+            db_entry_load_content(app_, *e);
+        }
         return;
     }
     current_ = e;
@@ -709,10 +713,12 @@ void EntryDetail::show_entry(Entry *e)
     shown_ns_ = e->namespace_;
     shown_id_ = e->id;
 
-    // Deferred load: the listing query skips author/enclosure
-    // sub-queries for speed. Fill them in now (cheap: one-entry
-    // read) so the subtitle and enclosure strip render properly.
+    // Deferred load: the listing query skips content and the
+    // author/enclosure sub-queries for speed. Fill them in now
+    // (cheap: one-entry read) so the body, subtitle and enclosure
+    // strip render properly.
     db_entry_load_details(app_, *e);
+    db_entry_load_content(app_, *e);
 
     title_->SetLabelText(wxString::FromUTF8(e->title));
 

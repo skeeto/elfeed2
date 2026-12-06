@@ -375,6 +375,12 @@ void db_query_entries(Elfeed *app, const Filter &filter,
 // stall on large DBs. Tags stay in the listing query since the
 // entry list displays them.
 void db_entry_load_details(Elfeed *app, Entry &e);
+// Fill e.content and e.content_type, which db_query_entries leaves
+// empty: only the preview pane reads them, and carrying every listed
+// entry's body made each requery read and copy megabytes of HTML.
+// Not part of db_entry_load_details, which the download action runs
+// for each selected entry.
+void db_entry_load_content(Elfeed *app, Entry &e);
 // Pull just the `date` column for every entry with `date >= since`,
 // unfiltered by anything else. Used by the Activity panel, which
 // shows a whole-history cadence independent of the listing filter.

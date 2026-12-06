@@ -1038,7 +1038,6 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // which our sqlite3_column_text reader handles as "no tags".
     const char *columns =
         "SELECT e.namespace, e.id, e.feed_url, e.title, e.link, e.date,"
-        " e.content, e.content_type,"
         " (SELECT group_concat(tag, char(1)) FROM entry_tag"
         "  WHERE namespace=e.namespace AND entry_id=e.id) AS tags_joined";
     std::string sql = " FROM entry e";
@@ -1273,7 +1272,7 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         return icontains(title, m.literal) || icontains(link, m.literal);
     };
 
-    // Tags arrive as column 8, a char(1)-separated bundle produced
+    // Tags arrive as column 6, a char(1)-separated bundle produced
     // by the SELECT's correlated group_concat subquery. Authors /
     // enclosures still load on-demand from the preview/download
     // paths via db_entry_load_details.
@@ -1293,10 +1292,11 @@ void db_query_entries(Elfeed *app, const Filter &filter,
             e.link = t;
         e.date = sqlite3_column_double(stmt, 5);
 
-        // In-memory filtering comes before content and tags are
-        // copied, so a broad scan that rejects most rows doesn't pay
-        // for every rejected entry's HTML. Matchers are pre-compiled
-        // above the scan loop.
+        // In-memory filtering comes before tags are copied, so a
+        // broad scan that rejects most rows doesn't pay for them.
+        // Content isn't in this query at all: db_entry_load_content
+        // loads it for the preview. Matchers are pre-compiled above
+        // the scan loop.
         bool keep = true;
         for (auto &m : match_matchers) {
             if (!matches_in(m, e.title, e.link)) {
@@ -1348,16 +1348,12 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         }
         if (!keep) continue;
 
-        if (auto *t = (const char *)sqlite3_column_text(stmt, 6))
-            e.content = t;
-        if (auto *t = (const char *)sqlite3_column_text(stmt, 7))
-            e.content_type = t;
-        if (auto *t = (const char *)sqlite3_column_text(stmt, 8)) {
+        if (auto *t = (const char *)sqlite3_column_text(stmt, 6)) {
             // Split on char(1). Sort afterward to match the old
             // behavior's "ORDER BY tag" stability — the attr /
             // color-by-tag path picks "first matching tag" as a
             // priority, so callers rely on a deterministic order.
-            size_t len = (size_t)sqlite3_column_bytes(stmt, 8);
+            size_t len = (size_t)sqlite3_column_bytes(stmt, 6);
             size_t start = 0;
             for (size_t j = 0; j < len; j++) {
                 if (t[j] == '\x01') {
@@ -1430,6 +1426,31 @@ void db_entry_load_details(Elfeed *app, Entry &e)
         }
         sqlite3_finalize(estmt);
     }
+}
+
+void db_entry_load_content(Elfeed *app, Entry &e)
+{
+    e.content.clear();
+    e.content_type.clear();
+    if (!app->db) return;
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db,
+            "SELECT content, content_type FROM entry"
+            " WHERE namespace=? AND id=?",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        elfeed_log(app, LOG_ERROR, "db load content: %s",
+                   sqlite3_errmsg(app->db));
+        return;
+    }
+    sqlite3_bind_text(stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, e.id.c_str(),         -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (auto *t = (const char *)sqlite3_column_text(stmt, 0))
+            e.content = t;
+        if (auto *t = (const char *)sqlite3_column_text(stmt, 1))
+            e.content_type = t;
+    }
+    sqlite3_finalize(stmt);
 }
 
 void db_entry_dates_since(Elfeed *app, double since,
