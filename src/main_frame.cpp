@@ -120,7 +120,7 @@ MainFrame::MainFrame(Elfeed *app)
     // display changes rarely enough that the interval is invisible.
     status_timer_.SetOwner(this);
     Bind(wxEVT_TIMER,
-         [this](wxTimerEvent &) { update_status(); },
+         [this](wxTimerEvent &) { update_status_background(); },
          status_timer_.GetId());
     status_timer_.Start(60 * 1000);
 
@@ -129,7 +129,7 @@ MainFrame::MainFrame(Elfeed *app)
     // confused with the recurring tick above.
     flash_timer_.SetOwner(this);
     Bind(wxEVT_TIMER,
-         [this](wxTimerEvent &) { update_status(); },
+         [this](wxTimerEvent &) { flashing_ = false; update_status(); },
          flash_timer_.GetId());
 
     // Coalesce log persistence: flush the in-memory log to the DB
@@ -520,7 +520,18 @@ void MainFrame::flash_status(const wxString &msg)
     // user copies several entries in quick succession) each get
     // their full visibility window before reverting.
     SetStatusText(msg);
+    flashing_ = true;
     flash_timer_.StartOnce(2000);
+}
+
+void MainFrame::update_status_background()
+{
+    // Workers wake the UI constantly during a fetch or download, and
+    // a download from a fast server wakes it within milliseconds of
+    // 'd', so an unconditional refresh here erased "Downloading ..."
+    // before it ever painted. The flash timer restores the regular
+    // text when it expires.
+    if (!flashing_) update_status();
 }
 
 void MainFrame::update_status()
@@ -676,7 +687,7 @@ void MainFrame::on_wake(wxThreadEvent &)
     // commit per wake would freeze the UI on a fetch storm. A
     // dedicated 5-second timer handles drain instead; on_close
     // does a final drain so a clean exit doesn't lose entries.
-    update_status();
+    update_status_background();
     download_tick(app_);
     if (pane_shown("log")       && log_)       log_->refresh();
     if (pane_shown("downloads") && downloads_) downloads_->refresh();

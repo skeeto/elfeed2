@@ -67,6 +67,9 @@ private:
     // full-fidelity requery.
     void requery(int default_limit = 0);
     void update_status();
+    // update_status for callers that aren't a user action (UI wakes,
+    // the minute tick): leaves a live flash_status message alone.
+    void update_status_background();
     // Re-count the Feeds panel's Unread column after unread tags
     // change. No-op while the pane is hidden.
     void refresh_feed_counts();
@@ -206,6 +209,10 @@ private:
     // One-shot timer for flash_status: restores the regular status
     // text a couple seconds after a transient confirmation was shown.
     wxTimer flash_timer_;
+    // A flash is on screen. Cleared by flash_timer_'s handler rather
+    // than read from IsRunning(), whose state inside and after a
+    // one-shot's notification isn't something to lean on.
+    bool flashing_ = false;
 
     // Coalesces log_drain_to_db calls. Without it, every UI wake
     // (and there are many during a fetch storm) does its own
