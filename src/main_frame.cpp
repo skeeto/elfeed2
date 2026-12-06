@@ -40,6 +40,10 @@
 #include <wx/statusbr.h>
 #include <wx/utils.h>
 
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -561,6 +565,25 @@ void MainFrame::bind_events()
                 set_zoom(zoom_level_ - 1);
                 return;
             }
+#ifdef __WXMSW__
+            // wxMSW builds the accelerator table from the virtual key
+            // of each accelerator's character and drops the Shift that
+            // VkKeyScan says the character needs. Where '=' is Shift+0
+            // (German, Nordic, Spanish, ...), "Ctrl+=" becomes a second
+            // Ctrl+0 ahead of Actual Size, so Ctrl+0 zoomed in and the
+            // real Ctrl+= (Ctrl+Shift+0) matched nothing. This hook
+            // runs before accelerator translation, so settle both here.
+            if (code == '0' && !e.ShiftDown()) {
+                set_zoom(0);
+                return;
+            }
+            SHORT eq = VkKeyScanW(L'=');
+            if (eq != -1 && (eq >> 8) == 1 && e.ShiftDown() &&
+                e.GetRawKeyCode() == (wxUint32)(eq & 0xff)) {
+                set_zoom(zoom_level_ + 1);
+                return;
+            }
+#endif
         }
         e.Skip();
     });
