@@ -240,7 +240,7 @@ struct Elfeed {
     // Epoch seconds when the last F5 / Fetch-All batch completed.
     // 0 means "never fetched". Persisted to ui_state so the "X
     // minutes ago" display survives restarts. The UI-thread-only
-    // flag fetch_ran_since_status tracks whether a running batch
+    // flag last_fetch_seen_running tracks whether a running batch
     // has transitioned to done since we last observed it, so
     // fetch_process_results can stamp last_fetch exactly once per
     // completed batch.

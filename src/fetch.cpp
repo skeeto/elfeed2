@@ -7,8 +7,10 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <mutex>
@@ -112,6 +114,11 @@ void fetch_all(Elfeed *app)
         elfeed_log(app, LOG_REQUEST, "%s", feed.url.c_str());
 
     app->fetch_running = true;
+    // Also set here, not only when a wake observes fetch_running: a
+    // batch that fails instantly (offline, connection refused) can
+    // finish before the first wake is handled, and then no wake would
+    // ever see it running and last_fetch would never be stamped.
+    app->last_fetch_seen_running = true;
     app->fetches_total = total;
     app->fetches_active = total;
 
@@ -248,6 +255,16 @@ static std::string entry_namespace_host(const std::string &url)
     return url.substr(start, end - start);
 }
 
+// Case-insensitive, as schemes are (RFC 3986 3.1).
+static bool has_scheme(const std::string &url, const char *scheme)
+{
+    size_t n = strlen(scheme);
+    if (url.size() < n + 3 || url.compare(n, 3, "://") != 0) return false;
+    for (size_t i = 0; i < n; i++)
+        if (std::tolower((unsigned char)url[i]) != scheme[i]) return false;
+    return true;
+}
+
 bool fetch_process_results(Elfeed *app)
 {
     std::vector<FetchResult> results;
@@ -349,6 +366,17 @@ bool fetch_process_results(Elfeed *app)
 
         if (!parsed.feed_title.empty())
             feed->title = parsed.feed_title;
+
+        // Entries go in before the new validators are persisted: if
+        // the process dies between the two writes, the next fetch is
+        // a full 200 again rather than a 304 that hides these entries
+        // for good. A feed never written by this path may have no row
+        // yet, and entry.feed_url references it, so write one first
+        // (still with the old validators).
+        if (feed->last_update == 0 && feed->failures == 0)
+            db_update_feed(app, *feed);
+        db_add_entries(app, parsed.entries);
+
         if (!r.etag.empty())
             feed->etag = r.etag;
         if (!r.last_modified.empty())
@@ -363,17 +391,29 @@ bool fetch_process_results(Elfeed *app)
                 // item still in the feed as a new, unread duplicate.
                 bool same_ns = entry_namespace_host(r.url) ==
                                entry_namespace_host(r.final_url);
+                // POSIX follows an https to http redirect (WinHTTP is
+                // told to as well), but recommending the cleartext
+                // URL for the config would be bad advice.
+                bool downgrade = has_scheme(r.url, "https") &&
+                                 has_scheme(r.final_url, "http");
                 elfeed_log(app, LOG_INFO, "%s -> %s%s", r.url.c_str(),
                            r.final_url.c_str(),
-                           same_ns ? " (consider updating config)" : "");
+                           downgrade ? " (redirected to plain HTTP)"
+                           : same_ns ? " (consider updating config)"
+                                     : "");
             }
             feed->canonical_url = r.final_url;
+        } else {
+            // The redirect stopped (it was temporary, or the config
+            // now names the target): drop the stale target so the
+            // Feeds panel marker, Copy URL and Subscribe stop using
+            // it. final_url is empty unless a redirect really
+            // happened, on both backends.
+            feed->canonical_url.clear();
         }
         feed->failures = 0;
         feed->last_update = (double)time(nullptr);
         db_update_feed(app, *feed);
-
-        db_add_entries(app, parsed.entries);
     }
     // A successful fetch may have changed self-declared feed titles
     // (or filled them in for the first time). Refresh the display map
