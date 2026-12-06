@@ -41,7 +41,13 @@ CREATE TABLE IF NOT EXISTS entry (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entry_date ON entry(date DESC, namespace, id);
-CREATE INDEX IF NOT EXISTS idx_entry_feed ON entry(feed_url);
+-- date rides along so the per-feed MAX(date) in
+-- db_feed_newest_entry_dates is a covering scan instead of a table
+-- seek per entry. This replaced idx_entry_feed(feed_url), which
+-- CREATE ... IF NOT EXISTS would never redefine in place, hence the
+-- new name and the DROP.
+CREATE INDEX IF NOT EXISTS idx_entry_feed_date ON entry(feed_url, date);
+DROP INDEX IF EXISTS idx_entry_feed;
 
 CREATE TABLE IF NOT EXISTS entry_tag (
     namespace TEXT NOT NULL,
@@ -89,8 +95,11 @@ CREATE TABLE IF NOT EXISTS image_cache (
     url       TEXT PRIMARY KEY,
     mime_type TEXT NOT NULL,
     bytes     BLOB NOT NULL,
-    size      INTEGER NOT NULL,   -- duplicate of length(bytes) so
-                                  -- SUM() doesn't scan the blobs
+    size      INTEGER NOT NULL,   -- duplicate of length(bytes), but
+                                  -- stored after the blob, so reading
+                                  -- it walks the overflow chain:
+                                  -- SUM(length(bytes)) is the cheap
+                                  -- total (read from the header)
     last_used REAL NOT NULL
 );
 
@@ -196,23 +205,24 @@ void db_open(Elfeed *app)
     // the rows in (same rowid so lookups join cleanly). Subsequent
     // writes keep in sync via triggers, so this runs at most once
     // per DB file.
+    //
+    // Only emptiness matters, so probe with EXISTS: COUNT(*) on an
+    // FTS5 table has no shortcut and reads every stored document,
+    // seconds on a large cold file at every launch.
     {
-        sqlite3_stmt *cnt = nullptr;
-        int64_t fts_rows = 0, entry_rows = 0;
+        sqlite3_stmt *probe = nullptr;
+        bool need_backfill = false;
         if (sqlite3_prepare_v2(app->db,
-                "SELECT (SELECT COUNT(*) FROM entry_fts),"
-                " (SELECT COUNT(*) FROM entry)",
-                -1, &cnt, nullptr) == SQLITE_OK) {
-            if (sqlite3_step(cnt) == SQLITE_ROW) {
-                fts_rows   = sqlite3_column_int64(cnt, 0);
-                entry_rows = sqlite3_column_int64(cnt, 1);
-            }
-            sqlite3_finalize(cnt);
+                "SELECT NOT EXISTS(SELECT 1 FROM entry_fts)"
+                " AND EXISTS(SELECT 1 FROM entry)",
+                -1, &probe, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(probe) == SQLITE_ROW)
+                need_backfill = sqlite3_column_int(probe, 0) != 0;
+            sqlite3_finalize(probe);
         }
-        if (fts_rows == 0 && entry_rows > 0) {
+        if (need_backfill) {
             fprintf(stderr,
-                "elfeed: indexing %lld entries for full-text search…\n",
-                (long long)entry_rows);
+                "elfeed: indexing entries for full-text search…\n");
             char *ferr = nullptr;
             int frc = sqlite3_exec(app->db,
                 "INSERT INTO entry_fts(rowid, title, link, content)"
@@ -983,9 +993,9 @@ void db_feed_newest_entry_dates(
     out.clear();
     if (!app->db) return;
     sqlite3_stmt *stmt;
-    // GROUP BY feed_url with MAX(date) — idx_entry_feed on feed_url
-    // lets SQLite walk one row per distinct feed to find each max,
-    // so this is roughly O(feed_count), not O(entry_count).
+    // A covering scan of idx_entry_feed_date: still one index entry
+    // per entry (SQLite has no skip scan for MAX per group), but no
+    // table seeks, so a few milliseconds at 100k entries.
     if (sqlite3_prepare_v2(app->db,
             "SELECT feed_url, MAX(date) FROM entry GROUP BY feed_url",
             -1, &stmt, nullptr) != SQLITE_OK) return;
