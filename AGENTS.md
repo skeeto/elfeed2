@@ -65,7 +65,9 @@ real publishers for testing.
   paths.
 - **`src/image_cache.{hpp,cpp}`** — preview pane image cache. SQLite
   blob storage + LRU eviction; URLs in entry HTML rewritten to
-  `data:` URIs.
+  `data:` URIs. An image over the per-image or per-page byte and
+  pixel budgets is shown as a link to the original instead, since
+  wx decodes every inlined image on the UI thread.
 - **`src/data_uri_handler.{hpp,cpp}`** — wxFileSystemHandler for
   `data:` URIs (wx 3.2 has none built in).
 - **`src/http.hpp`** + `http_posix.cpp` / `http_win.cpp` — HTTP
@@ -86,18 +88,25 @@ real publishers for testing.
 UI thread owns the database, all wxWidgets state, and `app->log` /
 `app->feeds` / `app->entries` / `app->downloads` / etc. Workers
 push to **inbox vectors** under per-resource mutexes, then call
-`app_wake_ui(app)` which posts a wxThreadEvent. `MainFrame::on_wake`
-drains inboxes (fetch results, image cache results) and triggers
-appropriate refreshes.
+`app_wake_ui(app)`, which queues one CallAfter on wxTheApp that
+delivers a wxThreadEvent to the frame. Wakes coalesce: while one is
+queued (`wake_pending`), further calls do nothing. `MainFrame::on_wake`
+drains inboxes (fetch results, image cache results) and only marks
+the expensive refreshes due; short one-shot timers run the listing
+requery and the preview re-render, so a fetch storm doesn't requery
+per result.
 
 The pattern: workers don't touch DB or UI directly. They produce
 data, the UI thread consumes it.
 
-Notable exception: image-cache writes were per-wake (one BEGIN/INSERT
-/COMMIT per cell update), now coalesced via timer. Log persistence
-is similarly **timer-coalesced (5s) to avoid one-fsync-per-wake**;
-the same pattern is worth applying anywhere you find yourself
-reaching for synchronous DB writes from a high-frequency callback.
+Keep synchronous DB writes out of on_wake. Log persistence is
+**timer-coalesced (5s) to avoid one-fsync-per-wake**, and window /
+pane / column layout is written by a 10 s timer that rolls back
+when nothing changed. Image-cache inserts commit one per landed
+image, but LRU bumps are rate-limited to once an hour per URL and
+batched per render in one savepoint. The same pattern is worth
+applying anywhere you find yourself reaching for synchronous DB
+writes from a high-frequency callback.
 
 ### Database
 
@@ -123,15 +132,20 @@ reaching for synchronous DB writes from a high-frequency callback.
 
 ### Config file
 
-`ssh_config`-style. Keyword value, blank lines cosmetic, comments
-are `#` at line start OR whitespace-`#`-whitespace (so hex colors
-like `#f9f` aren't eaten). URL lines open a stanza; subsequent
+`ssh_config`-style. Keyword value, blank lines cosmetic. A comment
+is a `#` followed by whitespace or end of line, at line start or
+after whitespace (so hex colors like `#f9f` survive). A line
+starting with `#` and no space (e.g. `#https://...`) is not a
+comment: it is warned about and ignored, along with the body of a
+feed commented out that way. URL lines open a stanza; subsequent
 lines apply until the next URL/alias line. `alias NAME TEMPLATE`
 defines macros with `{}` substitution.
 
 Reload-config (Ctrl+Shift+R) rebuilds subscription state in place;
 all config-derived fields are reset to struct defaults first to
-avoid accumulator bugs (notably `ytdlp_args`).
+avoid accumulator bugs (notably `ytdlp_args`). For the same reason
+every variable a `setenv` line has touched is first restored to its
+value at launch (`env_restore`).
 
 ## Conventions
 
@@ -158,9 +172,12 @@ avoid accumulator bugs (notably `ytdlp_args`).
   then loosen via `loosen_pane_min_sizes()` AFTER every
   LoadPerspective call. The dock_size is preserved in the
   perspective string regardless.
-- **Panels reach MainFrame via `wxGetTopLevelParent(this)` +
-  `dynamic_cast<MainFrame *>`.** No back-pointer members. See
-  `flash_status`, `try_preset_key`, `copy_to_clipboard`.
+- **Panels reach MainFrame via `MainFrame::of(this)`**, which walks
+  the parent chain. No back-pointer members. Not
+  `dynamic_cast<MainFrame *>(wxGetTopLevelParent(this))`: a floated
+  AUI pane lives in a wxAuiFloatingFrame, itself top-level, so the
+  cast yields nullptr there (some older call sites still do this).
+  See `flash_status`, `try_preset_key`, `copy_to_clipboard`.
 
 ## wxWidgets gotchas we've hit
 
