@@ -1689,6 +1689,140 @@ int64_t db_reclaim_space(Elfeed *app)
     return before > after ? before - after : 0;
 }
 
+bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out)
+{
+    out = {};
+    if (!app->db) return true;
+    // Same shape as db_apply_autotags: the config's URLs go in a temp
+    // table so the deletes are set-based statements rather than one
+    // round trip per entry, and a failure anywhere rolls the whole
+    // purge back. The error text is captured at the failing call
+    // because the ROLLBACK resets sqlite3_errmsg.
+    auto fail = [app](const char *what, char *err) {
+        elfeed_log(app, LOG_ERROR, "db purge unsubscribed: %s: %s", what,
+                   err ? err : sqlite3_errmsg(app->db));
+        sqlite3_free(err);
+        if (!sqlite3_get_autocommit(app->db))
+            sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return false;
+    };
+    auto exec = [app](const char *sql, char **err) {
+        return sqlite3_exec(app->db, sql, nullptr, nullptr, err)
+               == SQLITE_OK;
+    };
+    auto count = [app](const char *sql, int64_t &n) {
+        sqlite3_stmt *q;
+        if (sqlite3_prepare_v2(app->db, sql, -1, &q, nullptr) != SQLITE_OK)
+            return false;
+        bool ok = sqlite3_step(q) == SQLITE_ROW;
+        if (ok) n = sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+        return ok;
+    };
+
+    char *err = nullptr;
+    if (!exec("BEGIN IMMEDIATE", &err))
+        return fail("begin", err);
+    if (!exec("CREATE TEMP TABLE purge_keep (url TEXT PRIMARY KEY)", &err))
+        return fail("stage", err);
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db,
+            "INSERT OR IGNORE INTO temp.purge_keep VALUES (?)",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return fail("stage", nullptr);
+    bool staged = true;
+    for (auto &f : app->feeds) {
+        sqlite3_bind_text(stmt, 1, f.url.c_str(), -1, SQLITE_TRANSIENT);
+        staged = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_reset(stmt);
+        if (!staged) break;
+    }
+    sqlite3_finalize(stmt);
+    if (!staged)
+        return fail("stage", nullptr);
+
+    // Entries are stored under the configured URL even when it
+    // redirects, so a configured feed's canonical_url names another
+    // feed row. That row's entries are still the same publication's
+    // history: a configured http:// URL redirecting to an https://
+    // one the user once subscribed to directly, or a classic import
+    // made under the target. db_add_entries moves them over as the
+    // feed serves them again, but older ones only sit there, and
+    // deleting them would lose history of a feed the user still
+    // reads. The reverse direction, an unconfigured row redirecting
+    // to a configured feed, needs nothing here: db_reattach_redirected
+    // already moved its entries at startup and Reload Config, and
+    // what stays behind is a second copy, matched by link, of entries
+    // the configured feed has.
+    if (!exec("INSERT OR IGNORE INTO temp.purge_keep"
+              " SELECT canonical_url FROM feed"
+              " WHERE url IN (SELECT url FROM temp.purge_keep)"
+              "  AND canonical_url IS NOT NULL AND canonical_url<>''",
+              &err))
+        return fail("stage", err);
+
+    if (!count("SELECT COUNT(*) FROM entry WHERE feed_url NOT IN"
+               " (SELECT url FROM temp.purge_keep)", out.entries) ||
+        !count("SELECT COUNT(*) FROM feed WHERE url NOT IN"
+               " (SELECT url FROM temp.purge_keep)", out.feeds))
+        return fail("count", nullptr);
+    if (dry_run && out.entries > 0) {
+        if (sqlite3_prepare_v2(app->db,
+                "SELECT feed_url, COUNT(*) FROM entry WHERE feed_url NOT IN"
+                " (SELECT url FROM temp.purge_keep)"
+                " GROUP BY feed_url ORDER BY 2 DESC, 1",
+                -1, &stmt, nullptr) != SQLITE_OK)
+            return fail("count", nullptr);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            auto *u = (const char *)sqlite3_column_text(stmt, 0);
+            out.by_feed.emplace_back(u ? u : "",
+                                     sqlite3_column_int64(stmt, 1));
+        }
+        sqlite3_finalize(stmt);
+    }
+    if (dry_run || (out.entries == 0 && out.feeds == 0)) {
+        // Discards the temp table along with everything else.
+        exec("ROLLBACK", nullptr);
+        return true;
+    }
+
+    // foreign_keys is on and the child tables have no ON DELETE
+    // CASCADE, so the children go first, then entries, then feeds.
+    // The doomed keys are listed once rather than recomputing the
+    // NOT IN for each child table. Deleting entry rows fires
+    // entry_fts_ad, which removes their index documents.
+    static const char *const steps[][2] = {
+        {"list",
+         "CREATE TEMP TABLE purge_entry (namespace TEXT, id TEXT,"
+         " PRIMARY KEY (namespace, id)) WITHOUT ROWID"},
+        {"list",
+         "INSERT INTO temp.purge_entry SELECT namespace, id FROM entry"
+         " WHERE feed_url NOT IN (SELECT url FROM temp.purge_keep)"},
+        {"delete tags",
+         "DELETE FROM entry_tag WHERE (namespace, entry_id) IN"
+         " (SELECT namespace, id FROM temp.purge_entry)"},
+        {"delete authors",
+         "DELETE FROM entry_author WHERE (namespace, entry_id) IN"
+         " (SELECT namespace, id FROM temp.purge_entry)"},
+        {"delete enclosures",
+         "DELETE FROM entry_enclosure WHERE (namespace, entry_id) IN"
+         " (SELECT namespace, id FROM temp.purge_entry)"},
+        {"delete entries",
+         "DELETE FROM entry WHERE feed_url NOT IN"
+         " (SELECT url FROM temp.purge_keep)"},
+        {"delete feeds",
+         "DELETE FROM feed WHERE url NOT IN"
+         " (SELECT url FROM temp.purge_keep)"},
+        {"drop", "DROP TABLE temp.purge_entry"},
+        {"drop", "DROP TABLE temp.purge_keep"},
+        {"commit", "COMMIT"},
+    };
+    for (auto &s : steps)
+        if (!exec(s[1], &err))
+            return fail(s[0], err);
+    return true;
+}
+
 void db_feed_newest_entry_dates(
     Elfeed *app, std::unordered_map<std::string, double> &out)
 {

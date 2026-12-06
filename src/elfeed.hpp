@@ -449,6 +449,21 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 // UI thread while running — VACUUM rebuilds the whole file, so
 // call under a wxBusyInfo for visible feedback.
 int64_t db_reclaim_space(Elfeed *app);
+// Delete the entries (with their tags, authors, enclosures and index
+// documents) and feed rows of every feed the config no longer names,
+// keeping those under a configured feed's canonical_url. One
+// transaction; with `dry_run` the DB is untouched and `out` is what
+// would go. False after logging on failure, with the DB unchanged.
+// Frees pages for reuse without shrinking the file: db_reclaim_space
+// does that. Callers must reload feed titles and requery.
+struct PurgeCounts {
+    int64_t entries = 0;
+    int64_t feeds = 0;
+    // Dry run only: (feed URL, entry count) per feed with entries,
+    // largest first, so the confirmation can name what goes.
+    std::vector<std::pair<std::string, int64_t>> by_feed;
+};
+bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out);
 // The tag writers return false after logging when the write failed,
 // in which case the DB still has the old tags.
 bool db_tag(Elfeed *app, const std::string &ns, const std::string &id,

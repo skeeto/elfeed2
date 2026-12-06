@@ -154,6 +154,18 @@ entry the new URL also serves moves over on its next fetch. If the old
 URL redirected to the new one (the Log's "consider updating config"),
 its whole history moves at the next launch or Reload Config.
 
+Removing a feed from the config deletes nothing: its entries stay in
+the database, searchable and listed by filters as before. Elfeed >
+Purge Unsubscribed Feeds deletes them, along with the feed records,
+for every feed the config no longer names, after a confirmation that
+gives the counts and the largest of those feeds. There is no undo.
+Entries stored under the URL a configured feed redirects to are
+spared, but those left at a replaced URL that never redirected to the
+new one are not, so check the list for a feed you still read. Deleting
+alone doesn't shrink the file; the confirmation's "Reclaim disk space
+afterwards", on by default, runs Reclaim Disk Space too, which also
+empties the preview image cache.
+
 Known limitations, both inherited from how classic Elfeed identifies
 entries (the feed URL's host plus the entry's own id):
 

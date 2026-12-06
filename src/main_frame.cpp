@@ -36,6 +36,7 @@
 #include <wx/textdlg.h>
 #include <wx/msgdlg.h>
 #include <wx/process.h>
+#include <wx/richmsgdlg.h>
 #include <wx/srchctrl.h>
 #include <wx/sizer.h>
 #include <wx/statusbr.h>
@@ -61,6 +62,7 @@ enum {
     ID_Subscribe,
     ID_ApplyAutotags,
     ID_ReclaimSpace,
+    ID_PurgeUnsubscribed,
     ID_DownloadURL,
     ID_ToggleFeeds,
     ID_TogglePreview,
@@ -320,6 +322,8 @@ void MainFrame::build_menus()
     // Drops the image LRU and VACUUMs the DB. Named for what the
     // user gets rather than what SQLite calls it.
     m_elfeed->Append(ID_ReclaimSpace, wxT("Reclaim &Disk Space…"));
+    m_elfeed->Append(ID_PurgeUnsubscribed,
+                     wxT("&Purge Unsubscribed Feeds…"));
     m_elfeed->AppendSeparator();
     m_elfeed->Append(wxID_EXIT, "&Quit\tCtrl+Q");
     mbar->Append(m_elfeed, "&Elfeed");
@@ -650,6 +654,8 @@ void MainFrame::bind_events()
     Bind(wxEVT_MENU, &MainFrame::on_apply_autotags,   this, ID_ApplyAutotags);
     Bind(wxEVT_MENU, &MainFrame::on_import_classic,   this, ID_ImportClassic);
     Bind(wxEVT_MENU, &MainFrame::on_reclaim_space,    this, ID_ReclaimSpace);
+    Bind(wxEVT_MENU, &MainFrame::on_purge_unsubscribed, this,
+         ID_PurgeUnsubscribed);
     Bind(wxEVT_MENU,
          [this](wxCommandEvent &) { action_download_url(); },
          ID_DownloadURL);
@@ -1713,6 +1719,105 @@ void MainFrame::on_reclaim_space(wxCommandEvent &)
     } else {
         flash_status(wxT("Database already compact"));
     }
+}
+
+void MainFrame::on_purge_unsubscribed(wxCommandEvent &)
+{
+    // Unsubscribing never deletes anything, so the history of every
+    // feed ever read stays in the DB. Only feeds absent from the
+    // config are safe targets: nothing will fetch them again, whereas
+    // deleting entries a live feed still serves would bring them
+    // back as new and unread on the next fetch.
+    PurgeCounts n;
+    bool ok;
+    {
+        wxBusyCursor busy;
+        ok = db_purge_unsubscribed(app_, true, n);
+    }
+    if (!ok) {
+        flash_status("Purge failed; see Log");
+        return;
+    }
+    if (n.entries == 0 && n.feeds == 0) {
+        flash_status("Every feed in the database is in the config");
+        return;
+    }
+
+    wxString msg = wxString::Format(
+        "Delete %lld %s and %lld %s no longer in the config?",
+        (long long)n.entries, n.entries == 1 ? "entry" : "entries",
+        (long long)n.feeds, n.feeds == 1 ? "feed" : "feeds");
+    // A feed the user still reads can hide behind an old URL: one
+    // replaced by a URL that never redirected from it keeps whatever
+    // the new URL doesn't serve. Naming the largest lets the user
+    // spot that before it is gone. Only a few, since a classic import
+    // can bring hundreds and the message box doesn't scroll.
+    if (!n.by_feed.empty()) {
+        const size_t shown = 8;
+        msg += wxT("\n\nLargest:");
+        for (size_t i = 0; i < n.by_feed.size() && i < shown; i++) {
+            auto &[url, count] = n.by_feed[i];
+            auto t = app_->feed_titles.find(url);
+            msg += wxString::Format(wxT("\n%lld — "), (long long)count);
+            msg += wxString::FromUTF8(
+                t != app_->feed_titles.end() ? t->second : url);
+        }
+        if (n.by_feed.size() > shown)
+            msg += wxString::Format(wxT("\n… and %lld more"),
+                                    (long long)(n.by_feed.size() - shown));
+    }
+    msg += wxT("\n\nThis cannot be undone.");
+    wxRichMessageDialog dlg(this, msg, wxT("Purge Unsubscribed Feeds"),
+                            wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+    dlg.SetYesNoLabels(wxT("Purge"), wxT("Cancel"));
+    // Deleting rows only parks their pages on SQLite's freelist for
+    // later inserts; the file shrinks only through the VACUUM that
+    // Reclaim Disk Space runs, which is why the user is purging.
+    dlg.ShowCheckBox(wxT("Reclaim disk space afterwards"), true);
+    if (dlg.ShowModal() != wxID_YES)
+        return;
+    bool reclaim = dlg.IsCheckBoxChecked();
+
+    // Drained first for the same reason as on_reclaim_space.
+    log_drain_to_db(app_);
+    int64_t saved = 0;
+    {
+        // Deleting a hundred thousand entries and their index
+        // documents takes seconds, and VACUUM more. See
+        // on_reclaim_space for why the yield is safe.
+        wxBusyInfo busy(wxT("Purging unsubscribed feeds…"), this);
+        wxTheApp->SafeYieldFor(nullptr, wxEVT_CATEGORY_UI);
+        // Recounted rather than reusing n: a fetch drained while the
+        // dialog was up may have moved entries.
+        ok = db_purge_unsubscribed(app_, false, n);
+        if (ok && reclaim)
+            saved = db_reclaim_space(app_);
+    }
+    if (!ok) {
+        // Rolled back, so the entries in memory still match the DB.
+        flash_status("Purge failed; see Log");
+        return;
+    }
+    elfeed_log(app_, LOG_INFO,
+               "Purged %lld entries and %lld feeds no longer in the config",
+               (long long)n.entries, (long long)n.feeds);
+
+    // The listing may hold purged entries, and the preview may show
+    // one; requery drops both.
+    db_load_feed_titles(app_);
+    entries_changed();
+
+    wxString status = wxString::Format(
+        "Purged %lld %s from %lld %s", (long long)n.entries,
+        n.entries == 1 ? "entry" : "entries", (long long)n.feeds,
+        n.feeds == 1 ? "feed" : "feeds");
+    if (saved > 0)
+        status += wxString::Format(
+            ", freed %s",
+            wxFileName::GetHumanReadableSize(wxULongLong(saved)));
+    else if (saved < 0)
+        status += wxT("; could not compact the database, see the Log");
+    flash_status(status);
 }
 
 void MainFrame::on_toggle_feeds(wxCommandEvent &)     { toggle_pane("feeds"); }
