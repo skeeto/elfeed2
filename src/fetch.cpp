@@ -43,6 +43,9 @@ void worker_loop(Elfeed *app, std::string user_agent, int timeout)
         req.user_agent = user_agent;
         req.timeout_seconds = timeout;
         req.active = &app->fetch_running;
+        // Feed URLs come from the user's config, so an intranet feed
+        // keeps working with Windows integrated authentication.
+        req.allow_autologon = true;
         HttpResponse resp;
         try {
             resp = http_fetch(req);

@@ -196,6 +196,66 @@ void allow_downgrade_redirects(HINTERNET session)
                      &policy, sizeof(policy));
 }
 
+// WINHTTP_ACCESS_TYPE_DEFAULT_PROXY reads only the machine-wide
+// netsh proxy, so on a network where Windows Settings configure a
+// proxy (manually, by PAC script or by WPAD), browsers worked and every
+// request here went direct and failed. AUTOMATIC_PROXY follows the
+// user's settings, but only on 8.1 and later; older WinHTTP rejects it.
+HINTERNET open_session(const std::wstring &user_agent)
+{
+    HINTERNET s = WinHttpOpen(user_agent.c_str(),
+                              WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME,
+                              WINHTTP_NO_PROXY_BYPASS, 0);
+    if (s) return s;
+    return WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+}
+
+// At WinHTTP's default MEDIUM level, hosts it deems intranet (with a
+// proxy configured, those it bypasses, which for "<local>" means every
+// dot-less name) get the logged-on user's NTLM/Negotiate credentials
+// without the app seeing a challenge. Image and enclosure URLs come
+// from feed content, so an <img src="http://fileserver/x.png"> could
+// collect a NetNTLM response for whoever answers to that name. HIGH
+// still authenticates to loopback. A failure leaves the default.
+void set_autologon(HINTERNET hreq, bool allow)
+{
+    if (allow) return;
+    DWORD level = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    WinHttpSetOption(hreq, WINHTTP_OPTION_AUTOLOGON_POLICY,
+                     &level, sizeof(level));
+}
+
+// Send and wait for the response headers. Two documented results ask
+// for a retry on the same handle rather than failure: a TLS server
+// requesting a client certificate, even an optional one (nginx
+// ssl_verify_client optional), which curl and browsers just decline;
+// and RESEND_REQUEST. Returns false with the error left in
+// GetLastError().
+bool send_request(HINTERNET hreq, DWORD_PTR context)
+{
+    for (int attempt = 0;; attempt++) {
+        if (WinHttpSendRequest(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, context) &&
+            WinHttpReceiveResponse(hreq, nullptr))
+            return true;
+        DWORD err = GetLastError();
+        if (attempt == 2) break;
+        if (err == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED) {
+            if (!WinHttpSetOption(hreq, WINHTTP_OPTION_CLIENT_CERT_CONTEXT,
+                                  WINHTTP_NO_CLIENT_CERT_CONTEXT, 0)) {
+                SetLastError(err);
+                return false;
+            }
+        } else if (err != ERROR_WINHTTP_RESEND_REQUEST) {
+            SetLastError(err);
+            return false;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void http_abort(const std::atomic<bool> *active)
@@ -217,10 +277,7 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
     auto wua = to_wide(req.user_agent.empty()
                            ? std::string("elfeed2")
                            : req.user_agent);
-    Handle session(WinHttpOpen(wua.c_str(),
-                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                               WINHTTP_NO_PROXY_NAME,
-                               WINHTTP_NO_PROXY_BYPASS, 0));
+    Handle session(open_session(wua));
     if (!session) {
         out.error = "WinHttpOpen: " + win_error(GetLastError());
         return;
@@ -263,6 +320,7 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
         return;
     }
     HINTERNET hreq = live.get();
+    set_autologon(hreq, req.allow_autologon);
 
     auto add_header = [&](const std::string &line) {
         auto wh = to_wide(line);
@@ -283,8 +341,10 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
     DWORD decomp =
         WINHTTP_DECOMPRESSION_FLAG_GZIP |
         WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-    WinHttpSetOption(hreq, WINHTTP_OPTION_DECOMPRESSION,
-                     &decomp, sizeof(decomp));
+    // Before 8.1 this fails, and gzip sent unasked arrives raw.
+    bool decompressing =
+        WinHttpSetOption(hreq, WINHTTP_OPTION_DECOMPRESSION,
+                         &decomp, sizeof(decomp));
 
     // WINHTTP_OPTION_URL is rebuilt from the cracked components, so it
     // never equals some spellings of the configured URL (no path,
@@ -294,10 +354,7 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
     WinHttpSetStatusCallback(hreq, on_redirect,
                              WINHTTP_CALLBACK_FLAG_REDIRECT, 0);
 
-    BOOL ok = WinHttpSendRequest(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                 WINHTTP_NO_REQUEST_DATA, 0, 0,
-                                 (DWORD_PTR)&redirected);
-    if (!ok || !WinHttpReceiveResponse(hreq, nullptr)) {
+    if (!send_request(hreq, (DWORD_PTR)&redirected)) {
         DWORD err = GetLastError();
         out.error = live.ok() ? "WinHttp: " + win_error(err) : "cancelled";
         return;
@@ -377,6 +434,14 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
         return;
     }
 
+    // Otherwise the parser reports "No document element found", which
+    // points nowhere near the cause.
+    if (!decompressing && body.size() >= 2 && (unsigned char)body[0] == 0x1f &&
+        (unsigned char)body[1] == 0x8b) {
+        out.error = "gzip response needs Windows 8.1 or later";
+        return;
+    }
+
     out.status = (int)status;
     out.body = std::move(body);
     out.etag = std::move(etag);
@@ -408,10 +473,7 @@ static void download_impl(const HttpDownloadRequest &req,
 
     auto wua = to_wide(req.user_agent.empty() ? std::string("elfeed2")
                                               : req.user_agent);
-    Handle session(WinHttpOpen(wua.c_str(),
-                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                               WINHTTP_NO_PROXY_NAME,
-                               WINHTTP_NO_PROXY_BYPASS, 0));
+    Handle session(open_session(wua));
     if (!session) {
         out.error = "WinHttpOpen: " + win_error(GetLastError());
         return;
@@ -450,10 +512,9 @@ static void download_impl(const HttpDownloadRequest &req,
         return;
     }
     HINTERNET hreq = live.get();
+    set_autologon(hreq, false);
 
-    if (!WinHttpSendRequest(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(hreq, nullptr)) {
+    if (!send_request(hreq, 0)) {
         DWORD err = GetLastError();
         if (live.ok())
             out.error = "WinHttp: " + win_error(err);

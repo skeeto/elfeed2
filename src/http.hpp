@@ -23,6 +23,10 @@ struct HttpRequest {
     // Optional. Once this reads false the request fails as
     // "cancelled"; http_abort interrupts one already blocked.
     const std::atomic<bool> *active = nullptr;
+    // Windows only: answer NTLM/Negotiate challenges from intranet
+    // hosts with the user's logon credentials, as WinHTTP does by
+    // default. For URLs the user configured; never for feed content.
+    bool allow_autologon = false;
 };
 
 struct HttpResponse {
