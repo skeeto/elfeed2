@@ -54,6 +54,12 @@ static constexpr size_t kMaxConcurrent = 4;
 // immediately; short enough that reopening the entry later does.
 static constexpr int64_t kFailRetrySeconds = 60;
 
+// How stale a cached image's last_used may get before a hit bumps it.
+// Eviction only needs a rough order, and each bump is a write that
+// re-reads the row's whole blob, which a render repeated for every
+// arriving image did for every cached image on the page.
+static constexpr int64_t kBumpIntervalSeconds = 60 * 60;
+
 // 1x1 transparent GIF standing in for images still being fetched.
 // GIF because wxInitAllImageHandlers always includes a decoder for it.
 static constexpr const char *kPlaceholderUri =
@@ -179,6 +185,36 @@ Dims natural_size(const std::string &b)
 
 // ---- DB helpers (UI thread) --------------------------------------
 
+// Groups a render's last_used bumps into one commit. A savepoint
+// rather than BEGIN, so it also nests inside a transaction already
+// open. If a failed write made SQLite roll the transaction back,
+// RELEASE finds no savepoint and does nothing. Not for inserts: a
+// SQLITE_FULL can roll back the whole batch, taking rows cache_put
+// already reported stored, which would then be refetched forever.
+struct CacheBatch {
+    sqlite3 *db;
+    explicit CacheBatch(sqlite3 *db) : db(db)
+    {
+        if (db) sqlite3_exec(db, "SAVEPOINT image_cache", nullptr,
+                             nullptr, nullptr);
+    }
+    ~CacheBatch()
+    {
+        if (db && sqlite3_exec(db, "RELEASE image_cache", nullptr,
+                               nullptr, nullptr) != SQLITE_OK &&
+            !sqlite3_get_autocommit(db)) {
+            // Commit refused: drop the batch rather than leave the
+            // connection inside a transaction.
+            sqlite3_exec(db, "ROLLBACK TO image_cache", nullptr,
+                         nullptr, nullptr);
+            sqlite3_exec(db, "RELEASE image_cache", nullptr,
+                         nullptr, nullptr);
+        }
+    }
+    CacheBatch(const CacheBatch &) = delete;
+    CacheBatch &operator=(const CacheBatch &) = delete;
+};
+
 // Look up `url`. On a hit, *size is the image's byte count, and bytes
 // holds them unless they are over kInlineMaxBytes, in which case the
 // image is only ever shown as a link and its bytes are not wanted.
@@ -226,12 +262,17 @@ bool cache_get(Elfeed *app, const std::string &url,
     // resident, dropping a stale oversize payload on the way. Separate
     // UPDATE so a stray error on the read side still returns cached
     // bytes.
+    int64_t now = time(nullptr);
+    auto [bumped, fresh] = app->image_bumped.try_emplace(url, 0);
+    if (!fresh && !shed && now - bumped->second < kBumpIntervalSeconds)
+        return true;
+    bumped->second = now;
     const char *bump = shed
         ? "UPDATE image_cache SET last_used = ?, bytes = x'' WHERE url = ?"
         : "UPDATE image_cache SET last_used = ? WHERE url = ?";
     sqlite3_stmt *bstmt;
     if (sqlite3_prepare_v2(app->db, bump, -1, &bstmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_double(bstmt, 1, (double)time(nullptr));
+        sqlite3_bind_double(bstmt, 1, (double)now);
         sqlite3_bind_text(bstmt, 2, url.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(bstmt);
         sqlite3_finalize(bstmt);
@@ -266,6 +307,7 @@ bool cache_put(Elfeed *app, const std::string &url,
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return false;
+    app->image_bumped[url] = time(nullptr);
 
     // LRU-evict until we're under the cap. Prepare the two hot
     // statements once outside the loop and rebind each round —
@@ -887,6 +929,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     bool in_link = false;
     int table_depth = 0;
     int list_depth = 0;
+    CacheBatch batch(app->db);
 
     // Whether an image of `size` bytes, `bytes` if we have them, may
     // be inlined, charging it to the page if so. The empty string means

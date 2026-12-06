@@ -281,6 +281,9 @@ struct Elfeed {
     // and retries are rate-limited. Session-only and UI thread only;
     // worker results reach it via image_inbox.
     std::unordered_map<std::string, int64_t> image_failed;
+    // URL -> time(nullptr) this session last wrote its cache row's
+    // last_used, to rate-limit those writes. UI thread only.
+    std::unordered_map<std::string, int64_t> image_bumped;
 
     // Log
     std::mutex log_mutex;
