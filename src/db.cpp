@@ -610,19 +610,33 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // A single "c++ #1w"-style filter thus still works: the `c++`
     // goes in-memory, nothing goes to FTS, everything else
     // (date, tags, limit) is unchanged.
+    //
+    // ASCII ranges rather than std::isalnum: wx sets a UTF-8 LC_CTYPE
+    // on macOS, where isalnum accepts some UTF-8 bytes, so a word like
+    // `fête` went to FTS there and to the substring path everywhere
+    // else. At least one letter or digit is required because unicode61
+    // drops underscores, and `_` alone would be an empty phrase that
+    // matches nothing.
     auto is_fts_simple = [](const std::string &p) {
-        if (p.empty()) return false;
+        bool alnum = false;
         for (char c : p) {
-            if (!(std::isalnum((unsigned char)c) || c == '_'))
-                return false;
+            bool a = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9');
+            if (!a && c != '_') return false;
+            alnum |= a;
         }
-        return true;
+        return alnum;
     };
+    // Empty patterns are skipped: a lone `!`, typed on the way to
+    // `!word`, parses as an empty pattern, which matches every row and
+    // so emptied the list after scanning all of it.
     std::string fts_match;
     std::vector<std::string> regex_matches;
     std::vector<std::string> regex_not_matches;
     for (auto &p : filter.matches) {
-        if (is_fts_simple(p)) {
+        if (p.empty()) {
+            continue;
+        } else if (is_fts_simple(p)) {
             if (!fts_match.empty()) fts_match += " ";
             fts_match += "\"";
             fts_match += p;
@@ -637,7 +651,9 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         // simple !patterns through FTS when we also have an
         // anchor match. Otherwise let them go through in-memory.
         for (auto &p : filter.not_matches) {
-            if (is_fts_simple(p)) {
+            if (p.empty()) {
+                continue;
+            } else if (is_fts_simple(p)) {
                 fts_match += " NOT \"";
                 fts_match += p;
                 fts_match += "\"";
@@ -647,7 +663,7 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         }
     } else {
         for (auto &p : filter.not_matches)
-            regex_not_matches.push_back(p);
+            if (!p.empty()) regex_not_matches.push_back(p);
     }
     bool use_fts = !fts_match.empty();
 
@@ -861,6 +877,12 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // bare word. Each pattern tries regex first, falls back to
     // literal substring if the regex doesn't compile (user typed
     // something like `c++` or an unbalanced bracket).
+    //
+    // A pattern with no regex metacharacter (`self-hosted`, `café`)
+    // skips std::regex entirely. Its icase regex is the same test as
+    // icontains, since std::regex folds case through the global C++
+    // locale and nothing changes that from "C", but regex_search costs
+    // about 50x more per row and is quadratic in title length.
     struct Matcher {
         bool have_regex = false;
         std::regex re;
@@ -873,6 +895,10 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         for (auto &p : pats) {
             Matcher m;
             m.literal = p;
+            if (p.find_first_of("^$\\.*+?()[]{}|") == std::string::npos) {
+                out.push_back(std::move(m));
+                continue;
+            }
             try {
                 m.re = std::regex(p, std::regex_constants::icase);
                 m.have_regex = true;
@@ -930,29 +956,10 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         if (auto *t = (const char *)sqlite3_column_text(stmt, 4))
             e.link = t;
         e.date = sqlite3_column_double(stmt, 5);
-        if (auto *t = (const char *)sqlite3_column_text(stmt, 6))
-            e.content = t;
-        if (auto *t = (const char *)sqlite3_column_text(stmt, 7))
-            e.content_type = t;
-        if (auto *t = (const char *)sqlite3_column_text(stmt, 8)) {
-            // Split on char(1). Sort afterward to match the old
-            // behavior's "ORDER BY tag" stability — the attr /
-            // color-by-tag path picks "first matching tag" as a
-            // priority, so callers rely on a deterministic order.
-            size_t len = (size_t)sqlite3_column_bytes(stmt, 8);
-            size_t start = 0;
-            for (size_t j = 0; j < len; j++) {
-                if (t[j] == '\x01') {
-                    e.tags.emplace_back(t + start, j - start);
-                    start = j + 1;
-                }
-            }
-            if (start < len)
-                e.tags.emplace_back(t + start, len - start);
-            std::sort(e.tags.begin(), e.tags.end());
-        }
 
-        // In-memory regex filtering. Matchers are pre-compiled
+        // In-memory filtering comes before content and tags are
+        // copied, so a broad scan that rejects most rows doesn't pay
+        // for every rejected entry's HTML. Matchers are pre-compiled
         // above the scan loop.
         bool keep = true;
         for (auto &m : match_matchers) {
@@ -1003,15 +1010,35 @@ void db_query_entries(Elfeed *app, const Filter &filter,
                 }
             }
         }
+        if (!keep) continue;
 
-        if (keep) {
-            out.push_back(std::move(e));
-            // Post-filter cap: stop once we've collected enough
-            // passing entries (see post_filter above).
-            if (effective_limit > 0 &&
-                (int)out.size() >= effective_limit)
-                break;
+        if (auto *t = (const char *)sqlite3_column_text(stmt, 6))
+            e.content = t;
+        if (auto *t = (const char *)sqlite3_column_text(stmt, 7))
+            e.content_type = t;
+        if (auto *t = (const char *)sqlite3_column_text(stmt, 8)) {
+            // Split on char(1). Sort afterward to match the old
+            // behavior's "ORDER BY tag" stability — the attr /
+            // color-by-tag path picks "first matching tag" as a
+            // priority, so callers rely on a deterministic order.
+            size_t len = (size_t)sqlite3_column_bytes(stmt, 8);
+            size_t start = 0;
+            for (size_t j = 0; j < len; j++) {
+                if (t[j] == '\x01') {
+                    e.tags.emplace_back(t + start, j - start);
+                    start = j + 1;
+                }
+            }
+            if (start < len)
+                e.tags.emplace_back(t + start, len - start);
+            std::sort(e.tags.begin(), e.tags.end());
         }
+
+        out.push_back(std::move(e));
+        // Post-filter cap: stop once we've collected enough passing
+        // entries (see post_filter above).
+        if (effective_limit > 0 && (int)out.size() >= effective_limit)
+            break;
     }
 
     // A step error (I/O, full disk under the FTS sorter's temp file,
