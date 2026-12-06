@@ -50,7 +50,10 @@ By default, the database lives at the platform's user data directory:
 
 * macOS: `~/Library/Application Support/elfeed2/elfeed.db`
 * Windows: `%APPDATA%\elfeed2\elfeed.db`
-* Linux: `$XDG_DATA_HOME/elfeed2/elfeed.db`
+* Linux: `~/.local/share/elfeed2/elfeed.db`
+
+If `XDG_DATA_HOME` is set, the database is at
+`$XDG_DATA_HOME/elfeed2/elfeed.db` instead, on all systems.
 
 On all systems, configuration is at:
 

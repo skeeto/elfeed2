@@ -39,10 +39,11 @@ bool make_directory(const std::string &path);
 // include the app-specific suffix.
 
 // Per-user data directory for this app (DB and similar app-managed
-// state). Platform-native via wxStandardPaths:
+// state). $XDG_DATA_HOME/<app> on every OS when that variable is
+// set; otherwise platform-native:
 //   macOS:   ~/Library/Application Support/<app>
 //   Windows: %APPDATA%\<app>
-//   Linux:   $XDG_DATA_HOME/<app> (defaults to ~/.local/share/<app>)
+//   Linux:   ~/.local/share/<app>
 std::string user_data_dir();
 
 // Per-user config directory for this app (hand-edited text config).
