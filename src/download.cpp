@@ -95,37 +95,6 @@ static DownloadItem *pick_next(Elfeed *app)
     return best;
 }
 
-// Quote one argument for CreateProcess by the rules the CRT and
-// CommandLineToArgvW use to split it again. wx's own argv flattening
-// doesn't double the backslashes before a closing quote, so an
-// argument like "--ffmpeg-location=C:\Program Files\ffmpeg\" ate
-// every argument after it, and its narrow overload decodes UTF-8 as
-// the ANSI code page. Works on UTF-8 bytes, since no continuation
-// byte can be a quote or backslash; callers convert the joined line
-// with FromUTF8. Compiled everywhere so it stays testable off Windows.
-std::string msw_quote_arg(const std::string &arg)
-{
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos)
-        return arg;
-    std::string out = "\"";
-    size_t backslashes = 0;
-    for (char c : arg) {
-        if (c == '\\') {
-            backslashes++;
-            continue;
-        }
-        // Backslashes are literal except before a quote, where each
-        // one must be doubled and the quote itself escaped.
-        if (c == '"') out.append(2 * backslashes + 1, '\\');
-        else          out.append(backslashes, '\\');
-        out += c;
-        backslashes = 0;
-    }
-    out.append(2 * backslashes, '\\');
-    out += '"';
-    return out;
-}
-
 // ---- Subprocess path (yt-dlp / curl via wxProcess) -------------------
 
 namespace {

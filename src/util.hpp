@@ -31,6 +31,14 @@ std::string elfeed_user_agent();
 // opened. Returns immediately (async).
 void reveal_in_file_manager(const std::string &path);
 
+// Quote one UTF-8 argument for a Windows command line so the CRT's
+// splitting gives it back intact. For building the string handed to
+// wxExecute's wxString overload: wx's argv flattening doesn't double
+// the backslashes before a closing quote, so an argument like
+// "--paths=D:\My Videos\" ate every argument after it, and its
+// narrow overload decodes UTF-8 as the ANSI code page.
+std::string msw_quote_arg(const std::string &arg);
+
 // Create `path` and any missing parent directories. UTF-8 input; safe
 // on Windows (routes through wxFileName::Mkdir so non-ASCII paths work).
 // Returns true on success or if the directory already exists.

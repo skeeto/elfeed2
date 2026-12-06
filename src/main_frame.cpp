@@ -3013,44 +3013,13 @@ const Elfeed::Handler *find_handler(const Elfeed *app, const Entry &e)
 // The link comes from the feed. http(s) only, so it can never begin
 // with '-' and be read as an option, nor aim the program at a local
 // file. web_uri also percent-encodes the ASCII a URL can't legally
-// contain raw, which matters on Windows, where wxExecute flattens argv
-// into one command line with a naive quoting rule that a crafted `\"`
-// in the link could break out of to add arguments. Batch files, where
-// cmd.exe re-parses even legal URL characters like `&`, are refused at
-// config load.
+// contain raw, so the link reaches a Windows command line with no
+// quote or space to escape. Batch files, where cmd.exe re-parses even
+// legal URL characters like `&`, are refused at config load.
 bool handler_uri(const std::string &link, std::string &out)
 {
     return web_uri(link, out, false);
 }
-
-#ifdef __WXMSW__
-// wxMSW flattens an argv into one command line by turning '"' into
-// '\"' and wrapping arguments that contain a space or tab in quotes,
-// but it leaves the backslashes before either alone. The child's
-// parser then reads `C:\My Shots\"` as an escaped quote, and the
-// argument swallows everything after it, the link included. Double
-// each backslash run that will end up in front of a quote, so wx's
-// output parses back to the original. Not for argv[0], which the
-// child parses without backslash escapes.
-static wxString msw_argv_backslashes(const std::string &utf8)
-{
-    wxString in = wxString::FromUTF8(utf8);
-    bool quoted = in.find_first_of(" \t") != wxString::npos;
-    wxString out;
-    size_t run = 0;
-    for (wxUniChar c : in) {
-        if (c == '\\') {
-            run++;
-            continue;
-        }
-        out.append(c == '"' ? 2 * run : run, '\\');
-        run = 0;
-        out += c;
-    }
-    out.append(quoted ? 2 * run : run, '\\');
-    return out;
-}
-#endif
 
 // Launch `h` for `link`. On success `msg` is the program's display
 // name; on failure it's the error, already logged.
@@ -3085,20 +3054,21 @@ bool run_handler(Elfeed *app, const Elfeed::Handler &h,
     }
     if (!placed) args.push_back(uri);
 
-    // Narrow argv on Windows goes through the CRT locale, which would
-    // mangle a non-ASCII program path, so convert from UTF-8 there.
+    // On Windows, quote the command line ourselves: wx's argv
+    // flattening lets an argument like `C:\My Shots\` swallow the
+    // link after it, and its narrow overload goes through the ANSI
+    // code page, which would mangle a non-ASCII program path.
 #ifdef __WXMSW__
-    std::vector<wxString> wide;
-    for (auto &s : args)
-        wide.push_back(wide.empty() ? wxString::FromUTF8(s)
-                                    : msw_argv_backslashes(s));
-    std::vector<const wchar_t *> argv;
-    for (auto &s : wide) argv.push_back(s.wc_str());
+    std::string cmdline;
+    for (auto &s : args) {
+        if (!cmdline.empty()) cmdline += ' ';
+        cmdline += msw_quote_arg(s);
+    }
 #else
     std::vector<const char *> argv;
     for (auto &s : args) argv.push_back(s.c_str());
-#endif
     argv.push_back(nullptr);
+#endif
 
     // No wxEXEC_HIDE_CONSOLE: on Windows it sets SW_HIDE in the
     // STARTUPINFO, which a GUI program like mpv applies to its own
@@ -3110,7 +3080,11 @@ bool run_handler(Elfeed *app, const Elfeed::Handler &h,
         // wx reports a failed CreateProcess with a modal error box;
         // the status bar and log say it instead.
         wxLogNull quiet;
+#ifdef __WXMSW__
+        pid = wxExecute(wxString::FromUTF8(cmdline), wxEXEC_ASYNC, proc);
+#else
         pid = wxExecute(argv.data(), wxEXEC_ASYNC, proc);
+#endif
     }
     if (pid <= 0) {
         delete proc;

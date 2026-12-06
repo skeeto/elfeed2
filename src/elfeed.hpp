@@ -541,11 +541,6 @@ void download_pause(Elfeed *app, int id);
 // item in the queue. Used by the Downloads pane's Retry action.
 void download_retry(Elfeed *app, int id);
 void download_stop(Elfeed *app);
-// Quote one UTF-8 argument for a Windows command line so the CRT's
-// splitting gives it back intact. For building the string handed to
-// wxExecute's wxString overload, whose argv overload mis-quotes
-// arguments ending in a backslash.
-std::string msw_quote_arg(const std::string &arg);
 
 // Fetching
 void fetch_all(Elfeed *app);

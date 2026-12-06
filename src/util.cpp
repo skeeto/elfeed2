@@ -94,6 +94,34 @@ void reveal_in_file_manager(const std::string &path)
 #endif
 }
 
+// Quote one argument for CreateProcess by the rules the CRT and
+// CommandLineToArgvW use to split it again. Works on UTF-8 bytes,
+// since no continuation byte can be a quote or backslash; callers
+// convert the joined line with FromUTF8. Compiled everywhere so it
+// stays testable off Windows.
+std::string msw_quote_arg(const std::string &arg)
+{
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos)
+        return arg;
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            backslashes++;
+            continue;
+        }
+        // Backslashes are literal except before a quote, where each
+        // one must be doubled and the quote itself escaped.
+        if (c == '"') out.append(2 * backslashes + 1, '\\');
+        else          out.append(backslashes, '\\');
+        out += c;
+        backslashes = 0;
+    }
+    out.append(2 * backslashes, '\\');
+    out += '"';
+    return out;
+}
+
 std::string elfeed_user_agent()
 {
     // "Elfeed2/<ver> (+https://github.com/skeeto/elfeed2; feed reader)"
