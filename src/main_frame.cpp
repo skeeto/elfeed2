@@ -72,6 +72,37 @@ static double zoom_scale(int level)
     return 1.0 + level / 10.0;
 }
 
+// Fit `r` to the work area of the display it overlaps most: no larger
+// than that area and not hanging off it, give or take `slack`. The
+// slack leaves alone Windows frames, which legitimately sit a few
+// pixels outside the work area (their invisible resize borders), and
+// negative coordinates are fine on multi-monitor setups. A saved rect
+// from before this check may be far off screen or larger than the
+// display. Returns false if `r` overlaps no display's work area.
+static bool fit_to_display(wxRect &r, int slack)
+{
+    wxRect area;
+    long best = 0;
+    for (unsigned i = 0; i < wxDisplay::GetCount(); i++) {
+        wxRect a = wxDisplay(i).GetClientArea();
+        wxRect overlap = a.Intersect(r);
+        long size = overlap.IsEmpty()
+                        ? 0 : (long)overlap.width * overlap.height;
+        if (size > best) {
+            best = size;
+            area = a;
+        }
+    }
+    if (best == 0) return false;
+    r.width = std::min(r.width, area.width + 2 * slack);
+    r.height = std::min(r.height, area.height + 2 * slack);
+    r.x = std::clamp(r.x, area.x - slack,
+                     area.x + area.width + slack - r.width);
+    r.y = std::clamp(r.y, area.y - slack,
+                     area.y + area.height + slack - r.height);
+    return true;
+}
+
 MainFrame::MainFrame(Elfeed *app)
     : wxFrame(nullptr, wxID_ANY, "Elfeed2",
               wxDefaultPosition, wxDefaultSize)
@@ -81,38 +112,45 @@ MainFrame::MainFrame(Elfeed *app)
 
     // Restore window geometry from the previous run. Format in the DB:
     // "x y w h maximized" (five ints, space-separated). If anything
-    // looks off — unparseable, too small, or no longer intersects any
-    // connected display — fall back to the 1500x900 centered default.
+    // looks off — unparseable, too small, or no longer on any
+    // connected display's work area — fall back to the 1500x900
+    // centered default.
     bool restored = false;
     std::string geom = db_load_ui_state(app_, "geometry");
     if (!geom.empty()) {
         int x = 0, y = 0, w = 0, h = 0, maxi = 0;
-        if (sscanf(geom.c_str(), "%d %d %d %d %d",
-                   &x, &y, &w, &h, &maxi) == 5 &&
-            w >= 400 && h >= 300) {
-            // Only apply the saved rect if some part of it still
-            // lands on a connected display; otherwise we'd spawn the
-            // window on a monitor the user no longer has.
-            bool on_screen = false;
-            wxRect saved(x, y, w, h);
-            for (unsigned i = 0; i < wxDisplay::GetCount(); i++) {
-                if (wxDisplay(i).GetGeometry().Intersects(saved)) {
-                    on_screen = true;
-                    break;
-                }
-            }
-            if (on_screen) {
-                SetSize(saved);
-                if (maxi) Maximize(true);
-                restored = true;
-            }
+        bool ok = sscanf(geom.c_str(), "%d %d %d %d %d",
+                         &x, &y, &w, &h, &maxi) == 5 &&
+                  w >= 400 && h >= 300;
+        wxRect saved(x, y, w, h);
+        if (ok && fit_to_display(saved, FromDIP(16))) {
+            // Moving a window onto a monitor with another DPI makes
+            // Windows rescale it, by the old monitor's DPI over the
+            // new one's, and the rescaled size would be saved and
+            // scaled again next launch. Applying the rect a second
+            // time, now that the window is on its monitor, undoes it,
+            // as wx's own geometry restore does.
+            wxSize dpi = GetDPI();
+            SetSize(saved);
+            if (GetDPI() != dpi) SetSize(saved);
+            // Before Maximize: a hidden frame reports the maximized
+            // rect from then on, and that would be saved at close as
+            // the size to un-maximize to.
+            normal_rect_ = saved;
+            if (maxi) Maximize(true);
+            restored = true;
         }
     }
     if (!restored) {
         SetClientSize(FromDIP(wxSize(1500, 900)));
         Centre();
+        // Centre doesn't shrink a window larger than the work area
+        // (13-inch laptops, 1366x768, high scaling) and pushes its
+        // top-left, title bar included, off the screen.
+        wxRect r = GetRect();
+        if (fit_to_display(r, 0)) SetSize(r);
+        normal_rect_ = GetRect();
     }
-    normal_rect_ = wxRect(GetPosition(), GetSize());
 
     // Title-bar / taskbar icon. wxICON() expands to:
     //   Windows: wxIcon("elfeed2") which loads the named ICON
