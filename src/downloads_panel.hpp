@@ -8,8 +8,9 @@
 class wxButton;
 class DownloadsPanelModel;
 
-// Download queue as a wxAUI-dockable panel. Columns: %, Size, Name,
-// Failures. Pause/Resume/Remove buttons act on the selected row(s).
+// Download queue as a wxAUI-dockable panel. Columns: Progress,
+// Status, Size, Name, Fails. Pause/Resume/Remove buttons act on the
+// selected row(s).
 // Backed by wxDataViewCtrl: column show/hide via right-click header,
 // reorder by drag.
 class DownloadsPanel : public wxPanel {
@@ -34,6 +35,8 @@ public:
         std::string total;
         std::string name;
         int failures;
+
+        bool operator==(const Row &) const = default;
     };
 
 private:
@@ -42,9 +45,9 @@ private:
     void on_sort(wxDataViewEvent &);
     void on_context_menu(wxDataViewEvent &);
 
-    // Sort snapshot_ in place per the current column header state.
-    // Called from refresh() when a non-default sort is active.
-    void apply_sort();
+    // Sort rows in place per the current column header state. No-op
+    // when no header sort is active (insertion order).
+    void apply_sort(std::vector<Row> &rows);
 
     Elfeed *app_;
     wxDataViewCtrl *list_ = nullptr;

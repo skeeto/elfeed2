@@ -158,12 +158,12 @@ static double parse_leading_number(const std::string &s)
     catch (...) { return 0; }
 }
 
-void DownloadsPanel::apply_sort()
+void DownloadsPanel::apply_sort(std::vector<Row> &rows)
 {
     DataViewSort s = dataview_current_sort(list_);
     if (s.col < 0) return;  // insertion order — handled elsewhere
     std::stable_sort(
-        snapshot_.begin(), snapshot_.end(),
+        rows.begin(), rows.end(),
         [col = s.col, asc = s.ascending](const Row &a, const Row &b) {
             int c = 0;
             // Status string for sort col 1 — must match what the
@@ -219,17 +219,50 @@ void DownloadsPanel::refresh()
         new_snap.push_back(std::move(r));
     }
 
-    // If the user has picked a column header sort, the differential
-    // update below doesn't apply (snapshot_ and new_snap don't stay
-    // aligned — rows reorder as progress ticks change their rank).
-    // Fall back to the simple rebuild path in that case. For the
-    // "no sort" (insertion order) default we keep the differential
-    // update so selection and scroll survive frequent refreshes.
+    // This runs on every UI wake, so notify the control only about
+    // rows that actually changed: each notification costs a native
+    // reload, and Reset() drops the selection (generic, GTK) or
+    // scrolls to the top (macOS) under the user's hands.
     DataViewSort sort = dataview_current_sort(list_);
     if (sort.col >= 0) {
+        // Sorted rows can reorder as progress ticks change their
+        // rank, so the differential path below doesn't apply.
+        apply_sort(new_snap);
+        bool same_order = new_snap.size() == snapshot_.size();
+        for (size_t i = 0; same_order && i < new_snap.size(); i++)
+            same_order = new_snap[i].id == snapshot_[i].id;
+        if (same_order) {
+            for (size_t i = 0; i < new_snap.size(); i++) {
+                if (snapshot_[i] == new_snap[i]) continue;
+                snapshot_[i] = std::move(new_snap[i]);
+                model_->RowChanged((unsigned int)i);
+            }
+            return;
+        }
+        // Order really changed: Reset, then put back the selection
+        // and the viewport by id.
+        std::unordered_set<int> sel_ids;
+        wxDataViewItemArray sel;
+        list_->GetSelections(sel);
+        for (auto &item : sel) {
+            unsigned row = model_->GetRow(item);
+            if (item.IsOk() && row < snapshot_.size())
+                sel_ids.insert(snapshot_[row].id);
+        }
+        int anchor_id = -1;
+        wxDataViewItem top = list_->GetTopItem();
+        if (!top.IsOk() && !sel.empty()) top = sel[0];
+        if (top.IsOk() && model_->GetRow(top) < snapshot_.size())
+            anchor_id = snapshot_[model_->GetRow(top)].id;
+
         snapshot_ = std::move(new_snap);
-        apply_sort();
         model_->Reset((unsigned int)snapshot_.size());
+        for (size_t i = 0; i < snapshot_.size(); i++) {
+            if (sel_ids.count(snapshot_[i].id))
+                list_->Select(model_->GetItem((unsigned int)i));
+            if (snapshot_[i].id == anchor_id)
+                list_->EnsureVisible(model_->GetItem((unsigned int)i));
+        }
         return;
     }
 
@@ -257,7 +290,7 @@ void DownloadsPanel::refresh()
         if (i >= snapshot_.size() || snapshot_[i].id != new_snap[i].id) {
             snapshot_.insert(snapshot_.begin() + i, new_snap[i]);
             model_->RowInserted((unsigned int)i);
-        } else {
+        } else if (!(snapshot_[i] == new_snap[i])) {
             snapshot_[i] = new_snap[i];
             model_->RowChanged((unsigned int)i);
         }
@@ -266,7 +299,7 @@ void DownloadsPanel::refresh()
 
 void DownloadsPanel::on_sort(wxDataViewEvent &)
 {
-    apply_sort();
+    apply_sort(snapshot_);
     model_->Reset((unsigned int)snapshot_.size());
     db_save_ui_state(app_, "sort.downloads",
                      dataview_serialize_sort(list_).c_str());
@@ -293,12 +326,32 @@ void DownloadsPanel::on_context_menu(wxDataViewEvent &event)
 
     // Look up the underlying DownloadItem for the right-clicked row
     // — we need URL, output_path, and directory which the row
-    // snapshot doesn't carry.
+    // snapshot doesn't carry. Copy everything used after the popup:
+    // its nested event loop keeps running on_wake, which can erase
+    // items from app->downloads and rebuild snapshot_.
     unsigned idx = model_->GetRow(item);
     if (idx >= snapshot_.size()) return;
     const Row &r = snapshot_[idx];
     const DownloadItem *d = find_item(app_, r.id);
     if (!d) return;
+    const bool clicked_paused = r.paused;
+    const int clicked_failures = r.failures;
+    const std::string url = d->url;
+
+    // Like the toolbar buttons, the queue actions apply to the whole
+    // selection, which the right-click above kept if it included
+    // the clicked row.
+    std::vector<int> ids;
+    {
+        wxDataViewItemArray sel;
+        list_->GetSelections(sel);
+        for (auto &it : sel) {
+            unsigned row = model_->GetRow(it);
+            if (it.IsOk() && row < snapshot_.size())
+                ids.push_back(snapshot_[row].id);
+        }
+        if (ids.empty()) ids.push_back(r.id);
+    }
 
     enum {
         ID_PauseToggle = wxID_HIGHEST + 1,
@@ -317,12 +370,12 @@ void DownloadsPanel::on_context_menu(wxDataViewEvent &event)
     if (dest_path.empty()) dest_path = d->directory;
 
     wxMenu menu;
-    menu.Append(ID_PauseToggle, r.paused ? "&Resume" : "&Pause");
+    menu.Append(ID_PauseToggle, clicked_paused ? "&Resume" : "&Pause");
     // Retry only when there's something to reset — failure counter
     // > 0 covers both "scheduler gave up" rows and merely-flaky
     // ones where the user wants to try again now without waiting
     // for the next download_tick.
-    if (r.failures > 0)
+    if (clicked_failures > 0)
         menu.Append(ID_Retry,   "Re&try");
     menu.Append(ID_Remove,      "Re&move");
     menu.AppendSeparator();
@@ -341,22 +394,32 @@ void DownloadsPanel::on_context_menu(wxDataViewEvent &event)
     int choice = list_->GetPopupMenuSelectionFromUser(menu);
     switch (choice) {
     case ID_PauseToggle:
-        download_pause(app_, r.id);
+        // download_pause toggles; drive every row to the state the
+        // menu label promised instead of inverting a mixed selection.
+        for (int id : ids) {
+            const DownloadItem *it = find_item(app_, id);
+            if (it && it->paused == clicked_paused)
+                download_pause(app_, id);
+        }
+        download_tick(app_);  // a resumed item starts without waiting
         refresh();
         break;
     case ID_Retry:
-        download_retry(app_, r.id);
+        for (int id : ids) {
+            const DownloadItem *it = find_item(app_, id);
+            if (it && it->failures > 0) download_retry(app_, id);
+        }
         download_tick(app_);  // immediate try; no waiting
         refresh();
         break;
     case ID_Remove:
-        download_remove(app_, r.id);
+        for (int id : ids) download_remove(app_, id);
         refresh();
         break;
     case ID_CopyURL:
         if (wxTheClipboard->Open()) {
             wxTheClipboard->SetData(
-                new wxTextDataObject(wxString::FromUTF8(d->url)));
+                new wxTextDataObject(wxString::FromUTF8(url)));
             wxTheClipboard->Close();
         }
         break;
@@ -390,6 +453,9 @@ void DownloadsPanel::on_pause(wxCommandEvent &)
         if (row < snapshot_.size())
             download_pause(app_, snapshot_[row].id);
     }
+    // Nothing else ticks the queue while it is idle, so a resumed
+    // item would sit at "queued" until some unrelated wake.
+    download_tick(app_);
     refresh();
 }
 
