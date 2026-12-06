@@ -13,8 +13,15 @@
 #include <wx/utils.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -37,6 +44,340 @@ public:
         return url.Left(5).Lower() == "data:" ? wxHTML_OPEN : wxHTML_BLOCK;
     }
 };
+
+// ---- Markup limits ------------------------------------------------
+//
+// wxHtml parses and lays out on the UI thread with nothing bounding
+// what the markup can make it do, and the newest entry is rendered
+// before the window is even usable, so one hostile entry could lock
+// the user out at every launch:
+//
+// - Parsing recurses once per enclosing element, so a few thousand
+//   nested tags overflow the stack (a 1 MiB stack on MSVC builds).
+// - wxHtmlListCell lays each row out twice per layout of its parent,
+//   at width 1 and then for real, so a list nested N deep costs 2^N:
+//   24 levels of "<ul><li>x" is a 5 second layout.
+// - A table allocates its full rows x columns grid, 32 bytes a slot,
+//   and lays out in time quadratic in its column count, so a 61-byte
+//   cell with large rowspan and colspan takes 2 GB.
+//
+// bound_html rewrites the page so none of these can get far, dropping
+// the tags past each limit (their content stays). The limits sit far
+// above what real feed content uses, so for everything but hostile or
+// broken markup the page comes back unchanged, apart from script and
+// style elements, which wxHtml never shows anyway. This is a filter in
+// front of the display, not at ingest, so it also covers entries
+// already in the database and -DDEPS=LOCAL builds against system wx.
+
+constexpr int kMaxNesting = 256;      // elements wx recurses into
+constexpr int kMaxListNesting = 8;    // <ul>/<ol> levels
+constexpr int kMaxTableSpan = 256;    // colspan/rowspan
+constexpr int kMaxTableCols = 256;    // grid columns per table
+constexpr long long kMaxTableSlots = 1 << 18;  // grid slots per page
+
+bool html_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\f' || c == '\v';
+}
+
+// Tags whose wx handlers call ParseInner unconditionally (or nearly).
+// For these, even an unclosed tag recurses, through the rest of its
+// parent's content. Others recurse only when wx pairs them with a
+// closing tag. Over-inclusion only means counting a level too many.
+bool parses_inner(const std::string &name)
+{
+    static const char *const names[] = {
+        "A", "ADDRESS", "B", "BIG", "BLOCKQUOTE", "CITE", "CODE", "DEL",
+        "DIV", "DL", "EM", "FONT", "H1", "H2", "H3", "H4", "H5", "H6",
+        "I", "KBD", "MAP", "OL", "PRE", "SAMP", "SMALL", "SPAN",
+        "STRIKE", "STRONG", "SUB", "SUP", "TABLE", "TD", "TH", "TT", "U",
+        "UL",
+    };
+    for (const char *n : names)
+        if (name == n) return true;
+    return false;
+}
+
+// If a comment starts at s[i] ('<'), return the index wxHtmlParser::
+// SkipCommentTag leaves it at: the closing '>', or just past "<!-" if
+// the comment never closes. npos if it's no comment.
+size_t skip_comment(const std::string &s, size_t i)
+{
+    if (s.compare(i, 4, "<!--") != 0) return std::string::npos;
+    int dashes = 0;
+    for (size_t p = i + 4; p < s.size(); p++) {
+        char c = s[p];
+        if (dashes >= 2 && (c == ' ' || c == '\n' || c == '\r' || c == '\t'))
+            continue;
+        if (c == '>' && dashes >= 2) return p;
+        dashes = c == '-' ? dashes + 1 : 0;
+    }
+    return i + 3;
+}
+
+// Locate the first `name` (uppercase) attribute value in s[beg, end),
+// a whole tag, walking the attributes as wxHtmlTag's constructor does.
+// [*vb, *ve) is the value without quotes.
+bool tag_attr(const std::string &s, size_t beg, size_t end,
+              const char *name, size_t *vb, size_t *ve)
+{
+    size_t i = beg + 1;
+    while (i < end && !html_space(s[i]) && s[i] != '>') i++;  // tag name
+    size_t n = std::strlen(name);
+    while (i < end) {
+        while (i < end && html_space(s[i])) i++;
+        size_t nb = i;
+        while (i < end && !html_space(s[i]) && s[i] != '=' && s[i] != '>')
+            i++;
+        size_t ne = i;
+        if (i >= end || s[i] == '>') return false;
+        while (i < end && html_space(s[i])) i++;
+        if (i >= end || s[i] != '=') continue;  // valueless attribute
+        i++;
+        while (i < end && html_space(s[i])) i++;
+        if (i >= end || s[i] == '>') return false;
+        size_t b, e;
+        char q = s[i];
+        if (q == '"' || q == '\'') {
+            b = i + 1;
+            e = s.find(q, b);
+            if (e == std::string::npos || e >= end) return false;
+            i = e + 1;
+        } else {
+            b = i;
+            while (i < end && !html_space(s[i]) && s[i] != '>') i++;
+            e = i;
+        }
+        bool match = ne - nb == n;
+        for (size_t k = 0; match && k < n; k++)
+            match = std::toupper((unsigned char)s[nb + k]) == name[k];
+        if (match) {
+            *vb = b;
+            *ve = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct HtmlTok {
+    size_t beg, end;        // source range, '<' through '>'
+    std::string name;       // uppercase, without a closer's '/'
+    bool closer = false;
+    long pair = -1;         // token wx pairs this with
+    bool drop = false;
+    std::string repl;       // replacement text, if rewritten
+    bool rewritten = false;
+};
+
+std::string bound_html(const std::string &s)
+{
+    // Pass 1: tokenize and pair tags the way wxHtmlTagsCache does. A
+    // closer pairs with the nearest earlier same-name opener not yet
+    // paired, ignoring nesting.
+    std::vector<HtmlTok> toks;
+    std::unordered_map<std::string, std::vector<size_t>> unpaired;
+    // Where a search for </script or </style came up empty: no later
+    // one can succeed, and searching again for every unclosed opener
+    // would be quadratic.
+    size_t no_close[2] = {std::string::npos, std::string::npos};
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != '<') continue;
+        size_t c = skip_comment(s, i);
+        if (c != std::string::npos) {
+            i = c;
+            continue;
+        }
+        HtmlTok t;
+        t.beg = i;
+        size_t j = i + 1;
+        while (j < s.size() && s[j] != '>' && !html_space(s[j]) &&
+               j - i < 255)
+            t.name += (char)std::toupper((unsigned char)s[j++]);
+        size_t gt = s.find('>', j);
+        if (gt == std::string::npos) break;  // no tag can follow either
+        t.end = gt + 1;
+        if (!t.name.empty() && t.name[0] == '/') {
+            t.closer = true;
+            t.name.erase(0, 1);
+            auto it = unpaired.find(t.name);
+            if (it != unpaired.end() && !it->second.empty()) {
+                t.pair = (long)it->second.back();
+                toks[it->second.back()].pair = (long)toks.size();
+                it->second.pop_back();
+            }
+        } else if (t.name == "SCRIPT" || t.name == "STYLE") {
+            // wx shows neither, so drop the whole element. That also
+            // keeps markup-like text inside it away from the parser,
+            // which would otherwise build tags from it.
+            std::string close = "</" + t.name;
+            size_t &none = no_close[t.name == "STYLE"];
+            size_t k = gt + 1 < none ? gt + 1 : s.size();
+            for (; k < s.size(); k++) {
+                size_t m = 0;
+                while (m < close.size() && k + m < s.size() &&
+                       std::toupper((unsigned char)s[k + m]) == close[m])
+                    m++;
+                if (m == close.size()) break;
+            }
+            size_t ce = k < s.size() ? s.find('>', k) : std::string::npos;
+            if (ce != std::string::npos) t.end = ce + 1;
+            else none = std::min(none, gt + 1);
+            t.drop = true;
+            i = t.end - 1;
+            toks.push_back(std::move(t));
+            continue;
+        } else {
+            unpaired[t.name].push_back(toks.size());
+        }
+        toks.push_back(std::move(t));
+        i = gt;
+    }
+
+    // Pass 2: walk the elements wx will recurse into, tracking depth,
+    // list depth and each table's grid, and drop tags past the limits.
+    struct Table {
+        int rows = 0, cols = 0, row = -1, col = -1;
+        std::vector<int> busy;  // per column: rows covered by spans
+    };
+    struct Open {
+        size_t tok;
+        bool list;
+        bool table;
+    };
+    std::vector<Open> stack;
+    std::vector<Table> tables;  // parallel to the Open entries with table
+    std::vector<char> open(toks.size());
+    int lists = 0;
+    long long slots = 0;
+
+    auto pop = [&]() {
+        Open o = stack.back();
+        stack.pop_back();
+        open[o.tok] = 0;
+        lists -= o.list;
+        if (o.table) tables.pop_back();  // its slots stay allocated
+    };
+
+    // wx reads a span with wxString::ToLong and treats anything that
+    // fails to parse, or is below 1, as 1. Values over the limit are
+    // rewritten in place so wx and the slot count agree.
+    auto span = [&](HtmlTok &t, const char *attr) {
+        std::string tag = t.rewritten ? t.repl
+                                      : s.substr(t.beg, t.end - t.beg);
+        size_t vb, ve;
+        if (!tag_attr(tag, 0, tag.size(), attr, &vb, &ve)) return 1;
+        std::string v = tag.substr(vb, ve - vb);
+        int n = 1;
+        std::string repl;
+        char *e;
+        errno = 0;
+        long long x = std::strtoll(v.c_str(), &e, 10);
+        if (e != v.c_str() && *e == 0) {
+            if (x > kMaxTableSpan || errno == ERANGE) {
+                n = kMaxTableSpan;
+                repl = std::to_string(n);
+            } else if (x > 1) {
+                n = (int)x;
+            }
+        } else if (v.find('&') != std::string::npos) {
+            // wx decodes entities in values before parsing; rather
+            // than decode them here too, pin it to the default.
+            repl = "1";
+        }
+        if (!repl.empty()) {
+            tag.replace(vb, ve - vb, repl);
+            t.repl = std::move(tag);
+            t.rewritten = true;
+        }
+        return n;
+    };
+
+    for (size_t k = 0; k < toks.size(); k++) {
+        HtmlTok &t = toks[k];
+        if (t.drop) continue;
+        if (t.closer) {
+            if (t.pair < 0) {
+                // wx skips a closer it can't pair, but only after
+                // searching every earlier tag for a partner.
+                t.drop = true;
+            } else if (toks[t.pair].drop) {
+                t.drop = true;
+            } else if (open[t.pair]) {
+                // Elements opened inside and still open end here too:
+                // wx clamps a child's extent to its parent's.
+                while (stack.back().tok != (size_t)t.pair) pop();
+                pop();
+            }
+            continue;
+        }
+
+        std::string base = t.name.substr(0, t.name.find('/'));
+        bool recurses = t.pair >= 0 || parses_inner(base);
+        bool list = base == "UL" || base == "OL";
+        if (recurses && (int)stack.size() >= kMaxNesting) t.drop = true;
+        if (list && lists >= kMaxListNesting) t.drop = true;
+
+        if (!t.drop && !tables.empty() && (base == "TD" || base == "TH")) {
+            // Replays wxHtmlTableCell::AddCell: a cell after <tr> starts
+            // a new row, and each cell takes the next column not covered
+            // by a span from above.
+            Table &tb = tables.back();
+            int cs = span(t, "COLSPAN");
+            int rs = span(t, "ROWSPAN");
+            int row = tb.col < 0 ? tb.row + 1 : tb.row;
+            int c = tb.col < 0 ? -1 : tb.col;
+            do c++;
+            while (c < tb.cols && tb.busy[c] > row);
+            int rows = std::max(tb.rows, row + rs);
+            int cols = std::max(tb.cols, c + cs);
+            long long grown = slots - (long long)tb.rows * tb.cols +
+                              (long long)rows * cols;
+            if (cols > kMaxTableCols || grown > kMaxTableSlots) {
+                t.drop = true;
+            } else {
+                tb.busy.resize(cols, 0);
+                for (int j = c; j < c + cs; j++)
+                    tb.busy[j] = std::max(tb.busy[j], row + rs);
+                tb.row = row;
+                tb.col = c;
+                tb.rows = rows;
+                tb.cols = cols;
+                slots = grown;
+            }
+        } else if (!t.drop && !tables.empty() && base == "TR") {
+            tables.back().col = -1;
+        }
+
+        if (t.drop) {
+            if (t.pair >= 0) toks[t.pair].drop = true;
+            continue;
+        }
+        if (!recurses) continue;
+        bool table = base == "TABLE";
+        stack.push_back({k, list, table});
+        open[k] = 1;
+        lists += list;
+        if (table) tables.emplace_back();
+    }
+
+    bool changed = false;
+    for (auto &t : toks) changed |= t.drop || t.rewritten;
+    if (!changed) return s;
+
+    std::string out;
+    out.reserve(s.size());
+    size_t at = 0;
+    for (auto &t : toks) {
+        if (!t.drop && !t.rewritten) continue;
+        out.append(s, at, t.beg - at);
+        if (!t.drop) out.append(t.repl);
+        at = t.end;
+    }
+    out.append(s, at, std::string::npos);
+    return out;
+}
 
 } // namespace
 
@@ -402,6 +743,7 @@ void EntryDetail::render()
     // wx's image decoding stalls the UI, running with this off
     // leaves the http(s) src untouched so wxHtmlWindow shows its
     // broken-image placeholder without fetching.
+    body = bound_html(body);
     if (app_->inline_images)
         body = image_cache_inline(app_, body, fit_width_, &fit_);
 
