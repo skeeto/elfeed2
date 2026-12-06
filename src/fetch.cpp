@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 
+#include <wx/log.h>
 #include <wx/regex.h>
 
 namespace {
@@ -141,18 +142,90 @@ void fetch_stop(Elfeed *app)
     app->fetch_workers.clear();
 }
 
+// Entity decoders (ours and pugixml's) turn "&#55357;&#56832;", which
+// old CMS emoji encoders emit, into UTF-8-encoded surrogates. PCRE2
+// rejects those as invalid UTF, so a rule silently failed to match the
+// title. Re-pair them into the real code point, or replace a lone one
+// with U+FFFD, for matching only.
+static std::string fix_surrogates(const std::string &s)
+{
+    if (s.find('\xed') == std::string::npos) return s;
+    auto surrogate = [&](size_t i) -> unsigned {
+        if (i + 2 >= s.size()) return 0;
+        unsigned char b0 = s[i], b1 = s[i + 1], b2 = s[i + 2];
+        if (b0 != 0xED || b1 < 0xA0 || b1 > 0xBF || (b2 & 0xC0) != 0x80)
+            return 0;
+        return 0xD000 | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned hi = surrogate(i);
+        if (!hi) {
+            out += s[i++];
+            continue;
+        }
+        unsigned lo = hi < 0xDC00 ? surrogate(i + 3) : 0;
+        if (lo >= 0xDC00) {
+            unsigned cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            out += char(0xF0 | (cp >> 18));
+            out += char(0x80 | ((cp >> 12) & 0x3F));
+            out += char(0x80 | ((cp >> 6) & 0x3F));
+            out += char(0x80 | (cp & 0x3F));
+            i += 6;
+        } else {
+            out += "\xef\xbf\xbd";
+            i += 3;
+        }
+    }
+    return out;
+}
+
+// wxRegEx reports match-time errors (PCRE2 UTF errors, the match
+// limit) through wxLogError, which on the UI thread means a modal
+// dialog per wake. Capture them so they reach the app log instead.
+class RuleLogCapture : public wxLog {
+public:
+    std::string text;
+    RuleLogCapture() : prev_(wxLog::SetActiveTarget(this)) {}
+    ~RuleLogCapture() override { wxLog::SetActiveTarget(prev_); }
+    RuleLogCapture(const RuleLogCapture &) = delete;
+    RuleLogCapture &operator=(const RuleLogCapture &) = delete;
+protected:
+    // DoLogRecord gets the bare message, without timestamp or prefix.
+    void DoLogRecord(wxLogLevel, const wxString &msg,
+                     const wxLogRecordInfo &) override
+    {
+        if (text.empty()) text = msg.utf8_string();
+    }
+private:
+    wxLog *prev_;
+};
+
+// First error per rule, so a feed logs each broken rule once rather
+// than once per entry.
+using RuleErrors = std::vector<std::pair<const TagRule *, std::string>>;
+
 // Rules run in config order after autotags, so a rule can strip a tag
 // an earlier rule or `tag` added (`-unread` marks junk read on
 // arrival). Only first sight matters: the DB upsert ignores tags for
 // entries it already has, the same as for autotags.
-static void apply_tag_rules(Entry &entry, const std::vector<TagRule> &rules)
+static void apply_tag_rules(Entry &entry, const std::vector<TagRule> &rules,
+                            RuleLogCapture &capture, RuleErrors &errors)
 {
     if (rules.empty()) return;
-    wxString title = wxString::FromUTF8(entry.title);
-    wxString link = wxString::FromUTF8(entry.link);
+    wxString title = wxString::FromUTF8(fix_surrogates(entry.title));
+    wxString link = wxString::FromUTF8(fix_surrogates(entry.link));
     for (auto &rule : rules) {
         const wxString &text = rule.field == TagRule::TITLE ? title : link;
-        if (!rule.pattern->Matches(text)) continue;
+        capture.text.clear();
+        bool match = rule.pattern->Matches(text);
+        if (!capture.text.empty()) {
+            bool seen = false;
+            for (auto &e : errors) seen = seen || e.first == &rule;
+            if (!seen) errors.emplace_back(&rule, capture.text);
+        }
+        if (!match) continue;
         if (rule.remove)
             entry.tags.erase(std::remove(entry.tags.begin(), entry.tags.end(),
                                          rule.tag),
@@ -252,17 +325,27 @@ bool fetch_process_results(Elfeed *app)
                    r.url.c_str(), parsed.feed_title.c_str(),
                    parsed.entries.size());
 
-        for (auto &entry : parsed.entries) {
-            entry.tags.push_back("unread");
-            for (auto &tag : feed->autotags)
-                entry.tags.push_back(tag);
-            apply_tag_rules(entry, app->tag_rules);
-            apply_tag_rules(entry, feed->tag_rules);
-            std::sort(entry.tags.begin(), entry.tags.end());
-            entry.tags.erase(std::unique(entry.tags.begin(),
-                                          entry.tags.end()),
-                              entry.tags.end());
+        RuleErrors rule_errors;
+        {
+            RuleLogCapture capture;
+            for (auto &entry : parsed.entries) {
+                entry.tags.push_back("unread");
+                for (auto &tag : feed->autotags)
+                    entry.tags.push_back(tag);
+                apply_tag_rules(entry, app->tag_rules, capture, rule_errors);
+                apply_tag_rules(entry, feed->tag_rules, capture, rule_errors);
+                std::sort(entry.tags.begin(), entry.tags.end());
+                entry.tags.erase(std::unique(entry.tags.begin(),
+                                              entry.tags.end()),
+                                  entry.tags.end());
+            }
         }
+        for (auto &[rule, msg] : rule_errors)
+            elfeed_log(app, LOG_ERROR, "%s: %s rule for tag \"%s\": %s",
+                       r.url.c_str(),
+                       rule->field == TagRule::TITLE ? "tag-title"
+                                                     : "tag-link",
+                       rule->tag.c_str(), msg.c_str());
 
         if (!parsed.feed_title.empty())
             feed->title = parsed.feed_title;
