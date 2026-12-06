@@ -1,9 +1,11 @@
 # Elfeed2 configuration — seeded on first launch.
 #
 # Format: ssh_config-style. `keyword value`, blank lines are
-# cosmetic, comments start with `#` at the start of a line OR
-# preceded by whitespace AND followed by whitespace (so #-prefixed
-# values like hex colors aren't eaten as comments).
+# cosmetic. A comment is a `#` followed by a space (or the end of
+# the line), at the start of a line or after whitespace, so
+# #-prefixed values like hex colors aren't eaten as comments. A
+# line like `#https://...` is not a comment: it is ignored with a
+# warning in the log.
 #
 # Edit anything below, then Elfeed → Reload Config (Ctrl+Shift+R).
 
@@ -74,8 +76,9 @@ inline-images        yes
 # the same way a Terminal launch does. Use `setenv` here for any
 # additional locations or non-default Homebrew prefixes.
 #
-# Removing a setenv line and reloading the config does NOT
-# unset the variable — restart Elfeed2 if you need that.
+# Reloading the config first restores every variable a setenv
+# line touched to its value at launch, so removing a line undoes
+# it, and `setenv PATH /x:$PATH` doesn't stack up on each reload.
 
 # setenv PATH /opt/local/bin:$PATH
 # setenv REQUESTS_CA_BUNDLE /Users/me/extra-cas.pem
@@ -107,7 +110,9 @@ preset h             @1-month +unread
 # `handler TAG PROGRAM ARGS...` makes `b` run PROGRAM instead of the
 # browser for entries tagged TAG. `{}` stands for the link (appended
 # last if absent). First match wins. Run directly, not via a shell;
-# double quotes group a path with spaces.
+# double quotes group a path with spaces. Don't make PROGRAM a shell
+# (cmd, powershell, sh -c): it would re-parse the link, and a link
+# containing `&` could run a command.
 
 # tag-link youtube\.com video
 # handler video       mpv {}

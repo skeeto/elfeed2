@@ -68,10 +68,12 @@ scratch instance alongside your real one — the single-instance guard is
 per-DB, so multiple instances against different databases don't conflict.
 
 The configuration is a line-oriented format similar to `ssh_config`.
-Directives are `keyword value`, blank lines are cosmetic, and comments
-start with `#` at the start of a line or preceded by whitespace and
-followed by whitespace (so `#`-prefixed values like `#f9f` aren't mistaken
-for comments).
+Directives are `keyword value` and blank lines are cosmetic. A comment
+is a `#` followed by whitespace or the end of the line, at the start of
+a line or after whitespace, so `#`-prefixed values like `#f9f` aren't
+mistaken for comments. A line such as `#https://...`, with no space
+after the `#`, is not a comment: Elfeed2 ignores it (and the body of a
+feed commented out that way) and logs a warning.
 
 **Nothing in the configuration is entered into the database.** The
 database only contains run-time data, such as fetched feed data and UI
@@ -180,8 +182,12 @@ links matching a pattern to a program:
     handler  video mpv {}
 
 The program is run directly, not through a shell, so shell syntax like
-pipes or `$VAR` doesn't apply, and the link can't inject commands.
-Double quotes group a path containing spaces:
+pipes or `$VAR` doesn't apply, and the link arrives as one argument.
+That protection is lost if the program is itself a shell or command
+interpreter, such as `cmd /c start`, `powershell -Command` or `sh -c`:
+it re-parses the link, and a link containing `&` or `;` can run a
+command of the feed's choosing. Avoid such handlers. Double quotes
+group a path containing spaces:
 
     handler video "C:\Program Files\mpv\mpv.exe" --fs {}
 
@@ -211,8 +217,12 @@ On macOS the Homebrew bin matching the host architecture
 is prepended to `PATH` automatically at startup, so Spotlight-
 launched instances find tools the same way a Terminal launch does.
 Use `setenv` for additional locations or non-default Homebrew
-prefixes. Removing a `setenv` line and reloading does *not* unset
-the variable — restart Elfeed2 if you need that.
+prefixes.
+
+A reload starts from the environment Elfeed2 was launched with: each
+variable a `setenv` line touched is restored first, so removing a line
+undoes it, and `setenv PATH /x:$PATH` doesn't prepend again on every
+reload.
 
 ### Filter presets
 
