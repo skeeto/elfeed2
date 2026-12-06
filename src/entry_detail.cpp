@@ -16,6 +16,30 @@
 #include <cmath>
 #include <cstdio>
 
+namespace {
+
+// wxHtmlWindow opens every <img src> and background= in the page
+// through wxFileSystem, and the feed picks those URLs. Its local file
+// handler takes any file: URL, which on Windows includes UNC paths:
+// merely displaying an entry would make the app connect to a host of
+// the feed's choosing over SMB. The only images the pane is meant to
+// show are the data: URIs image_cache_inline produces (or feeds embed),
+// so allow those and nothing else. Allowlisted rather than denying
+// file:, because the URL seen here is wxURI-normalized while the file
+// system opens the original string.
+class PreviewHtmlWindow : public wxHtmlWindow {
+public:
+    using wxHtmlWindow::wxHtmlWindow;
+
+    wxHtmlOpeningStatus OnOpeningURL(wxHtmlURLType, const wxString &url,
+                                     wxString *) const override
+    {
+        return url.Left(5).Lower() == "data:" ? wxHTML_OPEN : wxHTML_BLOCK;
+    }
+};
+
+} // namespace
+
 EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     : wxPanel(parent, wxID_ANY)
     , app_(app)
@@ -63,8 +87,8 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     link_->SetMinSize(kShrinkable);
     link_->Hide();
 
-    body_ = new wxHtmlWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                             wxHW_SCROLLBAR_AUTO);
+    body_ = new PreviewHtmlWindow(this, wxID_ANY, wxDefaultPosition,
+                                  wxDefaultSize, wxHW_SCROLLBAR_AUTO);
     // wxHtmlWindow's default link behavior is to navigate (load the
     // URL as a new HTML page in this same control), which fails for
     // http(s) since we don't register an internet FS handler — and
