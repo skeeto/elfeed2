@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
 
 // Config grammar, ssh_config-style:
@@ -198,6 +199,47 @@ bool set_env(const std::string &name, const std::string &value)
 #else
     return ::setenv(name.c_str(), value.c_str(), 1) == 0;
 #endif
+}
+
+// Value of each variable a setenv line has touched, as it was before
+// the first such line ran (nullopt: it was unset). Taken after
+// augment_macos_path, so the Homebrew prefix counts as original.
+std::unordered_map<std::string, std::optional<std::string>> env_originals;
+
+// Remember NAME's pre-config value the first time a setenv line
+// touches it.
+void env_remember(const std::string &name)
+{
+    if (env_originals.count(name)) return;
+#ifdef _WIN32
+    wxString v;
+    if (wxGetEnv(wxString::FromUTF8(name), &v))
+        env_originals[name] = v.utf8_string();
+    else
+        env_originals[name] = std::nullopt;
+#else
+    const char *v = ::getenv(name.c_str());
+    env_originals[name] = v ? std::optional<std::string>(v) : std::nullopt;
+#endif
+}
+
+// Put back every variable a previous load set, so a reload starts from
+// the environment Elfeed2 was launched with. Otherwise
+// `setenv PATH /x:$PATH` would prepend once more on every reload, and
+// a deleted setenv line would leave its value behind.
+void env_restore()
+{
+    for (auto &[name, orig] : env_originals) {
+        if (orig) {
+            set_env(name, *orig);
+        } else {
+#ifdef _WIN32
+            wxUnsetEnv(wxString::FromUTF8(name));
+#else
+            ::unsetenv(name.c_str());
+#endif
+        }
+    }
 }
 
 std::string expand_env(const std::string &val)
@@ -400,6 +442,7 @@ void config_load(Elfeed *app)
                    app->config_path.c_str());
         return;
     }
+    env_restore();
 
     // Aliases defined so far. Value is the raw template string (may
     // include "{}" for arg substitution). Lookups at invocation time
@@ -590,9 +633,9 @@ void config_load(Elfeed *app)
             // OnInit. Multiple lines compose left-to-right (later
             // lines see earlier ones' effects in the env).
             //
-            // Removing a setenv line then reloading does NOT unset
-            // the variable — the previous value persists in the
-            // process environment. Restart Elfeed2 if you need that.
+            // Each load starts from the launch environment (see
+            // env_restore), so reloading neither stacks a
+            // self-referential value nor keeps a removed line's.
             //
             // set_env uses SetEnvironmentVariableW on Windows (via
             // wxSetEnv) and setenv(3) with the raw bytes elsewhere;
@@ -603,6 +646,7 @@ void config_load(Elfeed *app)
             }
             std::string name  = tokens[1];
             std::string value = expand_env(value_after_tokens(line, 2));
+            env_remember(name);
             if (!set_env(name, value))
                 warn("setenv: could not set " + name, ln);
             continue;
