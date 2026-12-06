@@ -381,6 +381,24 @@ std::string bound_html(const std::string &s)
     return out;
 }
 
+// For plain strings spliced into the page, in text or in a
+// double-quoted attribute.
+std::string html_escape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '&': out += "&amp;";  break;
+        case '<': out += "&lt;";   break;
+        case '>': out += "&gt;";   break;
+        case '"': out += "&quot;"; break;
+        default:  out += c;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
@@ -638,7 +656,7 @@ void EntryDetail::show_entry(Entry *e)
     // read) so the subtitle and enclosure strip render properly.
     db_entry_load_details(app_, *e);
 
-    title_->SetLabel(wxString::FromUTF8(e->title));
+    title_->SetLabelText(wxString::FromUTF8(e->title));
 
     std::string feed_title;
     auto fit = app_->feed_titles.find(e->feed_url);
@@ -657,7 +675,7 @@ void EntryDetail::show_entry(Entry *e)
 
     if (!e->link.empty()) {
         link_url_ = e->link;
-        link_->SetLabel(wxString::FromUTF8(e->link));
+        link_->SetLabelText(wxString::FromUTF8(e->link));
         link_->Show();
     } else {
         link_url_.clear();
@@ -684,7 +702,7 @@ void EntryDetail::set_subtitle(const Entry &e)
     }
     std::string sub = subtitle_head_;
     if (!tags.empty()) sub += "  (" + tags + ")";
-    subtitle_->SetLabel(wxString::FromUTF8(sub));
+    subtitle_->SetLabelText(wxString::FromUTF8(sub));
 }
 
 void EntryDetail::refresh_tags(const Entry &e)
@@ -722,10 +740,13 @@ void EntryDetail::render()
             const Enclosure &enc = e->enclosures[i];
             if (i > 0) body += "<br>";
             body += "<b>Enclosure:</b> ";
-            body += "<a href=\"" + enc.url + "\">" + enc.url + "</a>";
+            // pugixml already decoded these; wxHtml decodes entities
+            // again, even without the semicolon (&lang, &copy).
+            std::string url = html_escape(enc.url);
+            body += "<a href=\"" + url + "\">" + url + "</a>";
             if (!enc.type.empty() || enc.length > 0) {
                 body += " <i>(";
-                if (!enc.type.empty()) body += enc.type;
+                if (!enc.type.empty()) body += html_escape(enc.type);
                 if (enc.length > 0) {
                     if (!enc.type.empty()) body += ", ";
                     body += std::to_string(enc.length) + " bytes";
