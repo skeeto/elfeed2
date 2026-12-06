@@ -214,9 +214,8 @@ void elfeed_init(Elfeed *app)
     load_bool("log.auto_scroll",   app->log_auto_scroll);
 
     // Restore log history from the previous session, then purge
-    // anything older than the retention window. Done in this order
-    // so the user sees the in-memory log immediately even if the
-    // purge takes a moment on a very large table.
+    // anything older than the retention window. log_drain_to_db
+    // repeats the purge during long sessions.
     double now = (double)::time(nullptr);
     double cutoff = now - (double)app->log_retention_days * 86400.0;
     {
@@ -269,6 +268,16 @@ void elfeed_init(Elfeed *app)
 
 void log_drain_to_db(Elfeed *app)
 {
+    // A session left open for weeks would otherwise keep every row
+    // until the next launch. Hourly is plenty for a window measured
+    // in days, and the DELETE is a range scan on idx_log_entry_time.
+    static double last_purge = (double)::time(nullptr);
+    double now = (double)::time(nullptr);
+    if (now - last_purge >= 3600.0) {
+        last_purge = now;
+        db_log_purge(app, now - (double)app->log_retention_days * 86400.0);
+    }
+
     // Copy out the new range under the mutex (cheap) so worker
     // threads aren't blocked on the DB write that follows. Tracks
     // log_db_committed as the high-water mark of "already persisted"
