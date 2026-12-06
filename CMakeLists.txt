@@ -248,6 +248,13 @@ if(WIN32)
     OBJECT_DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/src/elfeed2.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/elfeed2.ico;${elfeed2_rc_in}"
   )
+  if(MSVC)
+    # The .rc already embeds elfeed2.manifest as resource 1. Left on,
+    # the MSVC link also generates one under the same ID: a duplicate
+    # resource error, or the DPI-aware manifest replaced by the
+    # generic one.
+    target_link_options(elfeed2 PRIVATE /MANIFEST:NO)
+  endif()
 endif()
 
 target_link_libraries(elfeed2 PRIVATE
