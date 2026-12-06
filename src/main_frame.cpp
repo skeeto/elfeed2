@@ -1497,7 +1497,11 @@ void MainFrame::set_zoom(int level)
         // focused, so after Cmd+= every key but a menu accelerator
         // went nowhere, j/k included, until the user clicked.
         wxWindow *focus = wxWindow::FindFocus();
+        // The rebuild reselects the same rows; on macOS that echoes
+        // as a selection change, which would end visual mode.
+        restoring_selection_ = true;
         list_->set_zoom(scale);
+        restoring_selection_ = false;
         detail_->set_zoom(scale);
         if (focus && wxWindow::FindFocus() != focus) focus->SetFocus();
         db_save_ui_state(app_, "zoom", std::to_string(level).c_str());
@@ -1692,6 +1696,12 @@ void MainFrame::on_pane_close(wxAuiManagerEvent &e)
 void MainFrame::on_list_selected(wxDataViewEvent &)
 {
     if (restoring_selection_) return;
+    // A click, Shift+click or native paging key collapsed or replaced
+    // the visual range on screen. Leaving the anchor set would make
+    // the next j/k select everything from that old anchor, so the
+    // mode ends here. Our own range updates set restoring_selection_
+    // so macOS's echo of each programmatic Select doesn't count.
+    visual_anchor_ = -1;
     // wxDataViewCtrl's SELECTION_CHANGED event fires natively when
     // the user clicks a row or moves with arrow keys — also (by
     // accident, really) when programmatic Select() runs on macOS.
@@ -1791,6 +1801,7 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
     // wxEVT_DATAVIEW_SELECTION_CHANGED, so on_list_selected won't
     // run for us.
     if (!list_->IsSelected(item)) {
+        visual_anchor_ = -1;
         list_->UnselectAll();
         list_->Select(item);
         list_->SetCurrentItem(item);
@@ -1943,6 +1954,7 @@ void MainFrame::on_list_key(wxKeyEvent &e)
     // bind both so cross-platform muscle memory works.
     if (code == 'A' && (e.RawControlDown() || e.ControlDown()) &&
         !e.AltDown()) {
+        visual_anchor_ = -1;
         list_->SelectAll();
         return;
     }
@@ -2052,8 +2064,8 @@ void MainFrame::on_list_key(wxKeyEvent &e)
             } else {
                 long p = list_->primary();
                 if (p >= 0) {
-                    visual_anchor_ = p;
                     list_->select_only(p);
+                    visual_anchor_ = p;
                     flash_status("Visual selection");
                 }
             }
@@ -2224,6 +2236,7 @@ void MainFrame::move_selection(long delta)
         target = std::clamp(p + delta, 0L, n - 1);
         if (target == p) return;
     }
+    restoring_selection_ = true;
     if (visual_anchor_ >= 0) {
         long lo = std::min(visual_anchor_, target);
         long hi = std::max(visual_anchor_, target);
@@ -2231,6 +2244,7 @@ void MainFrame::move_selection(long delta)
     } else {
         list_->select_only(target);
     }
+    restoring_selection_ = false;
     list_->ensure_visible_row(target);
     sync_preview();
 }
@@ -2239,6 +2253,7 @@ void MainFrame::go_to(long row)
 {
     long n = (long)app_->entries.size();
     if (row < 0 || row >= n) return;
+    restoring_selection_ = true;
     if (visual_anchor_ >= 0) {
         long lo = std::min(visual_anchor_, row);
         long hi = std::max(visual_anchor_, row);
@@ -2246,6 +2261,7 @@ void MainFrame::go_to(long row)
     } else {
         list_->select_only(row);
     }
+    restoring_selection_ = false;
     list_->ensure_visible_row(row);
     sync_preview();
 }

@@ -235,9 +235,11 @@ private:
     // Whether the frame's last child focus went into the reader. See
     // fetch_refresh.
     bool reader_focused_ = false;
-    // Set while requery restores a selection, during which macOS fires
-    // SELECTION_CHANGED for each programmatic change; requery renders
-    // the final primary row itself.
+    // Set while we change the selection programmatically (requery's
+    // restore, j/k/g/G, zoom), during which macOS fires
+    // SELECTION_CHANGED for each Select; the caller renders the final
+    // primary row itself, and on_list_selected must not take the echo
+    // for a user click that ends visual mode.
     bool restoring_selection_ = false;
 
     // Coalesces preview re-renders for image arrivals. Each image is
@@ -256,8 +258,10 @@ private:
     // was focused when the user pressed `v`: subsequent j/k/g/G
     // keep extending the list selection between this anchor and the
     // new cursor position. Cleared by Escape, by any row-acting
-    // action (mark read/unread/open/copy/download), and by requery
-    // (which invalidates row indices).
+    // action (mark read/unread/open/copy/download), by requery
+    // (which invalidates row indices), and by any selection change
+    // we didn't make ourselves: mouse clicks, native paging keys,
+    // Ctrl+A, a context-menu reselect.
     long visual_anchor_ = -1;
 
     // Count prefix typed so far, 0 when none. Shared by the list
