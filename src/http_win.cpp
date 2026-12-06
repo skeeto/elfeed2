@@ -184,6 +184,18 @@ void CALLBACK on_redirect(HINTERNET, DWORD_PTR context, DWORD status,
         *(bool *)context = true;
 }
 
+// WinHTTP's default policy refuses https to http redirects, which
+// the POSIX backend follows (as browsers and curl -L do), so a podcast
+// enclosure behind an https tracking prefix that hands off to an http
+// CDN failed only on Windows. fetch.cpp keeps such a redirect out of
+// its "consider updating config" advice.
+void allow_downgrade_redirects(HINTERNET session)
+{
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY,
+                     &policy, sizeof(policy));
+}
+
 } // namespace
 
 void http_abort(const std::atomic<bool> *active)
@@ -229,6 +241,7 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
     DWORD max_redirs = (DWORD)req.max_redirects;
     WinHttpSetOption(session.h, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
                      &max_redirs, sizeof(max_redirs));
+    allow_downgrade_redirects(session.h);
 
     Handle conn(WinHttpConnect(session.h, t.host.c_str(), t.port, 0));
     if (!conn) {
@@ -415,6 +428,7 @@ static void download_impl(const HttpDownloadRequest &req,
     DWORD max_redirs = (DWORD)req.max_redirects;
     WinHttpSetOption(session.h, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
                      &max_redirs, sizeof(max_redirs));
+    allow_downgrade_redirects(session.h);
 
     Handle conn(WinHttpConnect(session.h, t.host.c_str(), t.port, 0));
     if (!conn) {
