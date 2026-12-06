@@ -1544,7 +1544,14 @@ void MainFrame::on_apply_autotags(wxCommandEvent &)
     // An explicit command rather than part of Reload Config: applying
     // on every reload would put back tags the user deliberately
     // removed with `-`.
-    int64_t n = db_apply_autotags(app_, true);
+    //
+    // Each pass joins every configured feed's entries, which takes a
+    // noticeable moment on a large DB, so show the busy cursor.
+    int64_t n;
+    {
+        wxBusyCursor busy;
+        n = db_apply_autotags(app_, true);
+    }
     if (n < 0) {
         flash_status("Apply Feed Tags failed; see Log");
         return;
@@ -1564,7 +1571,10 @@ void MainFrame::on_apply_autotags(wxCommandEvent &)
 
     // Recounted rather than reusing n: a fetch drained while the
     // dialog was up may have added or tagged entries.
-    n = db_apply_autotags(app_, false);
+    {
+        wxBusyCursor busy;
+        n = db_apply_autotags(app_, false);
+    }
     if (n < 0) {
         // Rolled back, so the entries in memory still match the DB.
         flash_status("Apply Feed Tags failed; see Log");
