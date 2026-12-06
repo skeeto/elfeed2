@@ -266,6 +266,7 @@ EntryList::EntryList(wxWindow *parent, Elfeed *app, double zoom)
     , zoom_(zoom)
 {
     AssociateModel(model_.get());
+    dataview_disable_type_ahead(this);
 
     // Zoom before any column exists: Cocoa copies the control's font
     // into each column's cell when the column is created. Saved

@@ -114,6 +114,7 @@ LogPanel::LogPanel(wxWindow *parent, Elfeed *app)
                                wxDV_VERT_RULES);
     model_ = new LogListModel(this);
     list_->AssociateModel(model_.get());
+    dataview_disable_type_ahead(list_);
 
     default_order_ = {"Time", "Type", "URL", "Result"};
     std::string saved_cols = db_load_ui_state(app_, "cols.log");

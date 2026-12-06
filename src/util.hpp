@@ -75,6 +75,14 @@ std::string user_home_dir();
 // comes from feeds or subprocesses unvalidated: titles, log lines.
 wxString lossy_utf8(std::string_view s);
 
+// ---- wxDataViewCtrl behaviour ----
+
+// Turn off GtkTreeView's type-ahead search on GTK; a no-op elsewhere.
+// Our key handlers skip the printable keys they don't bind, and GTK
+// would open its search popup on each, matching against the first
+// column. Persists across model Resets.
+void dataview_disable_type_ahead(wxDataViewCtrl *ctrl);
+
 // ---- wxDataViewCtrl column persistence ----
 
 // wxDataViewCtrl::ClearColumns, minus a stale sort. On macOS the wx

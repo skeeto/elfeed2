@@ -136,6 +136,7 @@ DownloadsPanel::DownloadsPanel(wxWindow *parent, Elfeed *app)
                                wxDV_VERT_RULES);
     model_ = new DownloadsPanelModel(this);
     list_->AssociateModel(model_.get());
+    dataview_disable_type_ahead(list_);
 
     default_order_ = {"Progress", "Status", "Size", "Name", "Fails"};
     std::string saved_cols = db_load_ui_state(app_, "cols.downloads");

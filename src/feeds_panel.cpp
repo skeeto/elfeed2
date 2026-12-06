@@ -116,6 +116,7 @@ FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
                                wxDV_SINGLE | wxDV_ROW_LINES);
     model_ = new FeedsPanelModel(this);
     list_->AssociateModel(model_.get());
+    dataview_disable_type_ahead(list_);
 
     default_order_ = {"Title", "Unread", "Updated", "Canonical URL"};
 

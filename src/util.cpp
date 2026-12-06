@@ -24,6 +24,9 @@
 #ifdef __WXMSW__
 #include <wx/msw/wrapwin.h>
 #endif
+#ifdef __WXGTK__
+#include <wx/dynlib.h>
+#endif
 
 // Upper bound for any epoch we store or format: 9999-12-31T23:59:59Z
 // plus one second. wxDateTime and strftime are unreliable past it, and
@@ -786,6 +789,21 @@ wxString lossy_utf8(std::string_view s)
         }
     }
     return wxString::FromUTF8(out);
+}
+
+void dataview_disable_type_ahead([[maybe_unused]] wxDataViewCtrl *ctrl)
+{
+#ifdef __WXGTK__
+    // Looked up at run time: a distro wx (DEPS=LOCAL, wx-config)
+    // provides neither GTK's headers nor -lgtk-3, though wx itself has
+    // already loaded the library into the process.
+    using SetEnableSearch = void (*)(void *, int);
+    static auto set_enable_search =
+        (SetEnableSearch)wxDynamicLibrary::RawGetSymbol(
+            wxDynamicLibrary::GetProgramHandle(),
+            "gtk_tree_view_set_enable_search");
+    if (set_enable_search) set_enable_search(ctrl->GtkGetTreeView(), 0);
+#endif
 }
 
 void dataview_clear_columns(wxDataViewCtrl *ctrl)
