@@ -331,6 +331,10 @@ void db_entry_dates_since(Elfeed *app, double since,
 // coincidence. Feeds with zero entries are absent from the map.
 void db_feed_newest_entry_dates(
     Elfeed *app, std::unordered_map<std::string, double> &out);
+// Count of entries tagged `unread` per feed_url, for the Feeds
+// panel's Unread column. Feeds with no unread entries are absent.
+void db_feed_unread_counts(
+    Elfeed *app, std::unordered_map<std::string, int64_t> &out);
 // Empty the image cache and VACUUM the DB. Returns approximate
 // bytes freed (file-size delta before → after). Blocks on the
 // UI thread while running — VACUUM rebuilds the whole file, so

@@ -19,7 +19,15 @@ public:
                std::function<void(const std::string &)> on_activate);
 
     // Re-snapshot from app->feeds and repopulate. UI-thread only.
+    // Keeps the selected feed selected across the rebuild.
     void refresh();
+
+    // Re-query only the Unread column into the existing rows. Cheap
+    // enough for every r/u keypress: rows whose count changed are
+    // repainted in place, and the full Reset (which drops selection
+    // and can scroll to the top) happens only when sorted by Unread
+    // and the order actually moved.
+    void refresh_counts();
 
     // Persist current column widths/visibility into the DB.
     void save_columns();
@@ -38,6 +46,8 @@ public:
         // a redirect to a different URL. Empty means "no redirect".
         std::string canonical_url;
         double updated;
+        // Unread entries under url plus canonical_url.
+        int64_t unread;
     };
 
 private:
@@ -58,6 +68,11 @@ private:
     // Return the currently-selected row (if any). Used by the
     // right-click menu and keystroke handlers.
     const Row *selected_row() const;
+
+    // Select and scroll to the row for `url`, if present. Rows are
+    // addressed by index, so after a Reset the URL is the only
+    // stable handle on what the user had selected.
+    void select_url(const std::string &url);
 
     Elfeed *app_;
     std::function<void(const std::string &)> on_activate_;

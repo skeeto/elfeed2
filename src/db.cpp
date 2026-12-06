@@ -971,6 +971,27 @@ void db_feed_newest_entry_dates(
     sqlite3_finalize(stmt);
 }
 
+void db_feed_unread_counts(
+    Elfeed *app, std::unordered_map<std::string, int64_t> &out)
+{
+    out.clear();
+    if (!app->db) return;
+    sqlite3_stmt *stmt;
+    // Drive from idx_tag so the cost scales with the number of
+    // unread entries rather than the whole entry table; each tag
+    // row then joins to its entry by primary key for the feed_url.
+    if (sqlite3_prepare_v2(app->db,
+            "SELECT e.feed_url, COUNT(*) FROM entry_tag t"
+            " JOIN entry e ON e.namespace=t.namespace AND e.id=t.entry_id"
+            " WHERE t.tag='unread' GROUP BY e.feed_url",
+            -1, &stmt, nullptr) != SQLITE_OK) return;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        auto *u = (const char *)sqlite3_column_text(stmt, 0);
+        if (u) out[u] = sqlite3_column_int64(stmt, 1);
+    }
+    sqlite3_finalize(stmt);
+}
+
 void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag)
 {

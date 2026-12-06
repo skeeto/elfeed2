@@ -16,7 +16,7 @@ class FeedsPanelModel : public wxDataViewVirtualListModel {
 public:
     FeedsPanelModel(FeedsPanel *owner) : owner_(owner) {}
 
-    unsigned int GetColumnCount() const override { return 3; }
+    unsigned int GetColumnCount() const override { return 4; }
     wxString GetColumnType(unsigned int) const override { return "string"; }
 
     void GetValueByRow(wxVariant &value,
@@ -37,6 +37,13 @@ public:
             value = wxString::FromUTF8(format_date(r.updated));
         } else if (col == 2) {
             value = wxString::FromUTF8(r.canonical_url);
+        } else if (col == 3) {
+            // Blank rather than "0": most feeds are read through most
+            // of the time, and a column of zeros buries the few rows
+            // that actually have something new.
+            value = r.unread > 0
+                ? wxString::Format("%lld", (long long)r.unread)
+                : wxString();
         } else {
             value = wxString();
         }
@@ -73,7 +80,7 @@ FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
     model_ = new FeedsPanelModel(this);
     list_->AssociateModel(model_.get());
 
-    default_order_ = {"Title", "Updated", "Canonical URL"};
+    default_order_ = {"Title", "Unread", "Updated", "Canonical URL"};
 
     // Build columns in the saved display order (if any), then apply
     // saved widths / hidden / sort on top. First-run: no saved data,
@@ -141,6 +148,12 @@ void FeedsPanel::apply_sort()
                       break;
                   case 2: c = ci_compare(a.canonical_url, b.canonical_url);
                           break;
+                  case 3:
+                      if (a.unread != b.unread)
+                          c = a.unread < b.unread ? -1 : 1;
+                      else
+                          c = ci_compare(a.title, b.title);
+                      break;
                   default: c = 0;
                   }
                   return asc ? c < 0 : c > 0;
@@ -281,6 +294,12 @@ void FeedsPanel::append_column(const wxString &title)
     if (title == "Title") {
         list_->AppendTextColumn("Title", 0, wxDATAVIEW_CELL_INERT,
                                 FromDIP(200), wxALIGN_LEFT, flags);
+    } else if (title == "Unread") {
+        // Model column 3, not 1: sort state persists by model column
+        // index, so existing indices must stay put for saved
+        // "sort.feeds" values to keep meaning the same column.
+        list_->AppendTextColumn("Unread", 3, wxDATAVIEW_CELL_INERT,
+                                FromDIP(60), wxALIGN_RIGHT, flags);
     } else if (title == "Updated") {
         list_->AppendTextColumn("Updated", 1, wxDATAVIEW_CELL_INERT,
                                 FromDIP(90), wxALIGN_LEFT, flags);
@@ -315,8 +334,82 @@ void FeedsPanel::reset_layout()
     refresh();
 }
 
+// Unlike Updated, sum both keys instead of falling back: entries
+// fetched before the redirect still sit under the configured URL,
+// and they're just as unread as the ones stored under canonical_url
+// since.
+static int64_t unread_for(
+    const std::unordered_map<std::string, int64_t> &unread,
+    const FeedsPanel::Row &r)
+{
+    int64_t n = 0;
+    auto it = unread.find(r.url);
+    if (it != unread.end()) n += it->second;
+    if (!r.canonical_url.empty()) {
+        it = unread.find(r.canonical_url);
+        if (it != unread.end()) n += it->second;
+    }
+    return n;
+}
+
+void FeedsPanel::select_url(const std::string &url)
+{
+    if (url.empty()) return;
+    for (size_t i = 0; i < rows_.size(); i++) {
+        if (rows_[i].url == url) {
+            wxDataViewItem item = model_->GetItem((unsigned int)i);
+            list_->Select(item);
+            list_->EnsureVisible(item);
+            return;
+        }
+    }
+}
+
+void FeedsPanel::refresh_counts()
+{
+    std::unordered_map<std::string, int64_t> unread;
+    db_feed_unread_counts(app_, unread);
+
+    std::vector<unsigned> changed;
+    for (size_t i = 0; i < rows_.size(); i++) {
+        int64_t n = unread_for(unread, rows_[i]);
+        if (n != rows_[i].unread) {
+            rows_[i].unread = n;
+            changed.push_back((unsigned)i);
+        }
+    }
+    if (changed.empty()) return;
+
+    if (dataview_current_sort(list_).col == 3) {
+        std::vector<std::string> before;
+        before.reserve(rows_.size());
+        for (auto &r : rows_) before.push_back(r.url);
+        apply_sort();
+        bool moved = false;
+        for (size_t i = 0; i < rows_.size() && !moved; i++)
+            moved = rows_[i].url != before[i];
+        if (moved) {
+            // Selection is by index, so read it against the old
+            // order (still what the view shows) before Reset.
+            std::string sel;
+            wxDataViewItem item = list_->GetSelection();
+            if (item.IsOk()) {
+                unsigned row = model_->GetRow(item);
+                if (row < before.size()) sel = before[row];
+            }
+            model_->Reset((unsigned int)rows_.size());
+            select_url(sel);
+            return;
+        }
+    }
+    for (unsigned i : changed) model_->RowValueChanged(i, 3);
+}
+
 void FeedsPanel::refresh()
 {
+    std::string sel;
+    if (const Row *r = selected_row()) sel = r->url;
+
     // Snapshot (url, display title) pairs in display order. Display
     // title comes from the DB-backed map (which honors user_title
     // overrides), with a fallback to the raw URL for feeds that
@@ -327,6 +420,8 @@ void FeedsPanel::refresh()
     // differently under the two interpretations.
     std::unordered_map<std::string, double> newest;
     db_feed_newest_entry_dates(app_, newest);
+    std::unordered_map<std::string, int64_t> unread;
+    db_feed_unread_counts(app_, unread);
 
     rows_.clear();
     rows_.reserve(app_->feeds.size());
@@ -345,11 +440,13 @@ void FeedsPanel::refresh()
         if (nit == newest.end() && !f.canonical_url.empty())
             nit = newest.find(f.canonical_url);
         r.updated = (nit != newest.end()) ? nit->second : 0.0;
+        r.unread = unread_for(unread, r);
         rows_.push_back(std::move(r));
     }
 
     apply_sort();
     model_->Reset((unsigned int)rows_.size());
+    select_url(sel);
 }
 
 void FeedsPanel::on_activated(wxDataViewEvent &e)

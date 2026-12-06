@@ -62,6 +62,9 @@ private:
     // full-fidelity requery.
     void requery(int default_limit = 0);
     void update_status();
+    // Re-count the Feeds panel's Unread column after unread tags
+    // change. No-op while the pane is hidden.
+    void refresh_feed_counts();
     void update_menu_checks();
 
     // Apply `text` to the filter bar, re-run the query, and persist

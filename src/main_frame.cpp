@@ -1395,6 +1395,13 @@ static void add_unread(Entry &e, Elfeed *app)
     }
 }
 
+void MainFrame::refresh_feed_counts()
+{
+    // The Unread column is a grouped DB query, so skip it while the
+    // pane is hidden; toggle_pane refreshes it on the next show.
+    if (pane_shown("feeds") && feeds_) feeds_->refresh_counts();
+}
+
 void MainFrame::action_mark_read()
 {
     auto sel = list_->selection();
@@ -1407,6 +1414,7 @@ void MainFrame::action_mark_read()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
+    refresh_feed_counts();
 }
 
 void MainFrame::action_mark_unread()
@@ -1421,6 +1429,7 @@ void MainFrame::action_mark_unread()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
+    refresh_feed_counts();
 }
 
 void MainFrame::action_open_in_browser()
@@ -1440,6 +1449,7 @@ void MainFrame::action_open_in_browser()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
+    refresh_feed_counts();
 }
 
 void MainFrame::action_copy_link()
@@ -1530,6 +1540,7 @@ void MainFrame::action_download()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
+    refresh_feed_counts();
     // After update_status, which would otherwise overwrite the flash.
     if (queued == 1)
         flash_status(what);
