@@ -129,13 +129,18 @@ private:
     // selection-changed chain that j/k relies on isn't guaranteed).
     void step_entry(long delta);
 
+    // try_preset_key with the event's command_char already in hand.
+    bool apply_preset(int ch);
+
     // ---- Count prefix ----
-    // Vim-style `5j`: plain digits typed into the list or reader
-    // accumulate in pending_count_. feed_count returns true if `e`
+    // Vim-style `5j`: digits typed into the list or reader (the
+    // character, so Shift+digit on AZERTY and the keypad count too)
+    // accumulate in pending_count_. feed_count returns true if `ch`
     // was consumed as a digit; take_count returns the pending count
     // (0 if none) and clears it, so every non-digit key consumes it
     // whether or not it uses it.
-    bool feed_count(wxKeyEvent &e);
+    // `ch` is the event's command_char.
+    bool feed_count(int ch);
     long take_count();
 
     // ---- Pane helpers ----

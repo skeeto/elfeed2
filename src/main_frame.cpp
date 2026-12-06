@@ -5,6 +5,7 @@
 #include "elfeed_import.hpp"
 #include "entry_detail.hpp"
 #include "image_cache.hpp"
+#include "keys.hpp"
 #include "util.hpp"
 #include "entry_list.hpp"
 #include "events.hpp"
@@ -2234,44 +2235,18 @@ static bool is_modifier_key(int code)
            code == WXK_WINDOWS_RIGHT || code == WXK_CAPITAL;
 }
 
-// '+' or '-' when `e` is a tag-editing key, else 0. CHAR_HOOK reports
-// the key rather than the character it types: depending on the port,
-// a US '+' arrives as '+' or as Shift with '=', and layouts with a
-// dedicated + key report it directly. Accept every spelling plus the
-// keypad. Ctrl/Cmd combinations stay free for the zoom accelerators.
-static int tag_edit_key(const wxKeyEvent &e)
+bool MainFrame::feed_count(int ch)
 {
-    if (e.ControlDown() || e.RawControlDown() || e.AltDown() ||
-        e.MetaDown())
-        return 0;
-    int code = e.GetKeyCode();
-    wxChar uc = e.GetUnicodeKey();
-    if (code == WXK_ADD || code == WXK_NUMPAD_ADD ||
-        code == '+' || uc == '+' || (code == '=' && e.ShiftDown()))
-        return '+';
-    if (code == WXK_SUBTRACT || code == WXK_NUMPAD_SUBTRACT)
-        return '-';
-    // Shift with '-' is '_' on most layouts, and some ports report
-    // it with the unshifted code.
-    if ((code == '-' || uc == '-') && !e.ShiftDown())
-        return '-';
-    return 0;
-}
-
-bool MainFrame::feed_count(wxKeyEvent &e)
-{
-    if (e.HasAnyModifiers()) return false;
-    int code = e.GetKeyCode();
-    if (code < '0' || code > '9') return false;
+    if (ch < '0' || ch > '9') return false;
     // A leading 0 isn't a count in vi either; leave it to fall
     // through like any other key.
-    if (code == '0' && pending_count_ == 0) return false;
+    if (ch == '0' && pending_count_ == 0) return false;
     // A `preset 5 ...` binding wins over counting, matching how
-    // presets beat every other built-in. try_preset_key then
+    // presets beat every other built-in. apply_preset then
     // handles the key at its usual place in the caller.
-    if (app_->presets.count((char)code)) return false;
+    if (app_->presets.count((char)ch)) return false;
     const long max_count = 9999;
-    pending_count_ = std::min(pending_count_ * 10 + (code - '0'),
+    pending_count_ = std::min(pending_count_ * 10 + (ch - '0'),
                               max_count);
     // A flash revert would otherwise land mid-count; update_status
     // shows the count itself. The timer's handler is what clears
@@ -2297,13 +2272,16 @@ void MainFrame::on_list_key(wxKeyEvent &e)
 {
     int code = e.GetKeyCode();
     bool plain = !e.HasAnyModifiers();
-    bool shift_only = e.GetModifiers() == wxMOD_SHIFT;
     if (is_modifier_key(code)) { e.Skip(); return; }
     if (!sticky_status_.empty()) {
         sticky_status_.clear();
         update_status();
     }
-    if (feed_count(e)) return;
+    // Printable commands go by the character typed, so they follow
+    // the layout (see keys.hpp); Ctrl chords and named keys stay on
+    // the key code. ch is 0 whenever Ctrl/Cmd/Alt is held.
+    int ch = command_char(e);
+    if (feed_count(ch)) return;
     long count = take_count();
     long step = std::max(count, 1L);
     // Ctrl+A / Cmd+A: select every entry. ControlDown maps to Cmd
@@ -2350,16 +2328,14 @@ void MainFrame::on_list_key(wxKeyEvent &e)
     // User `preset` bindings beat our built-ins. Rationale: once
     // a user's config puts `preset r some-filter` in their file,
     // that has to win, or adding a future built-in on `r` would
-    // silently stomp their rebind. try_preset_key bails on any
-    // held modifier and on non-printable codes, so the Ctrl+L
-    // and Escape handlers above still get through untouched.
-    if (try_preset_key(e)) return;
-    if (int c = tag_edit_key(e)) {
-        // try_preset_key only sees the raw code, which for a US '+'
-        // may be '=', so look up `preset +` / `preset -` here too.
-        auto it = app_->presets.find((char)c);
-        if (it != app_->presets.end()) apply_filter(it->second);
-        else                           action_edit_tags(c == '+');
+    // silently stomp their rebind. Presets only take printable
+    // characters typed without Ctrl/Cmd/Alt, so the Ctrl+L and
+    // Escape handlers above still get through untouched.
+    if (apply_preset(ch)) return;
+    // Whatever types them: Shift+= on US, a + key on German, the
+    // keypad anywhere.
+    if (ch == '+' || ch == '-') {
+        action_edit_tags(ch == '+');
         return;
     }
     // Arrow keys while visual-selection mode is active: route
@@ -2371,73 +2347,60 @@ void MainFrame::on_list_key(wxKeyEvent &e)
         if (code == WXK_DOWN) { move_selection(+1); return; }
         if (code == WXK_UP)   { move_selection(-1); return; }
     }
-    switch (code) {
-    case 'J': if (plain) { move_selection(+step); return; } break;
-    case 'K': if (plain) { move_selection(-step); return; } break;
+    switch (ch) {
+    case 'j': move_selection(+step); return;
+    case 'k': move_selection(-step); return;
+    case 'g':
     case 'G': {
         // With a count both g and G jump to that 1-based row, like
         // vi's `5G` and `5gg` (our g stands in for vi's gg).
         long n = (long)app_->entries.size();
-        if (count > 0 && (plain || shift_only))
-            go_to(std::min(count, n) - 1);
-        else if (shift_only)
-            go_to(n - 1);
-        else if (plain)
-            go_to(0);
-        else break;
+        if (count > 0)     go_to(std::min(count, n) - 1);
+        else if (ch == 'G') go_to(n - 1);
+        else               go_to(0);
         return;
     }
-    case 'U': if (plain) { action_mark_unread();      return; } break;
-    case 'R': if (plain) { action_mark_read();        return; } break;
-    case 'B': if (plain) { action_open_in_browser();  return; } break;
-    case 'Y': if (plain) { action_copy_link();        return; } break;
-    case 'P': if (plain) { action_download_url();     return; } break;
-    case 'D':
-        // Lowercase d: download the selected entries (per-entry
-        // path chosen in action_download). Capital D (Shift+D):
-        // toggle the Downloads panel so the user can watch
-        // progress. Pairs with 'd' mnemonically.
-        // Shift alone, so Ctrl+Shift+D reaches the Download URL
-        // accelerator: on Windows and GTK this hook runs first.
-        if (shift_only) { toggle_pane("downloads"); return; }
-        if (plain)      { action_download();        return; }
-        break;
-    case 'L':
-        // Lowercase l: toggle the Log panel. Vim's `l` (move one
-        // character right) has no analog in our row-oriented list,
-        // so the key is free. Capital L is reserved for future use.
-        if (plain) { toggle_pane("log"); return; }
-        break;
-    case 'F': if (plain) { fetch_all(app_); update_status(); return; } break;
-    case 'V':
+    case 'u': action_mark_unread();      return;
+    case 'r': action_mark_read();        return;
+    case 'b': action_open_in_browser();  return;
+    case 'y': action_copy_link();        return;
+    case 'p': action_download_url();     return;
+    // Lowercase d: download the selected entries (per-entry path
+    // chosen in action_download). Capital D (Shift+D): toggle the
+    // Downloads panel so the user can watch progress. Pairs with
+    // 'd' mnemonically. ch is 0 under Ctrl, so Ctrl+Shift+D still
+    // reaches the Download URL accelerator: on Windows and GTK this
+    // hook runs first.
+    case 'D': toggle_pane("downloads"); return;
+    case 'd': action_download();        return;
+    // Lowercase l: toggle the Log panel. Vim's `l` (move one
+    // character right) has no analog in our row-oriented list, so
+    // the key is free. Capital L is reserved for future use.
+    case 'l': toggle_pane("log"); return;
+    case 'f': fetch_all(app_); update_status(); return;
+    case 'v':
         // Visual-selection mode. Entering anchors at the focused
         // row so subsequent j/k/g/G extend the selection as a
         // contiguous range; exiting (v again, Escape, or any row
         // action) clears the anchor. Starts fresh on entry — any
         // prior multi-selection collapses to just the anchor row.
-        if (plain) {
-            if (visual_anchor_ >= 0) {
-                visual_anchor_ = -1;
-                flash_status("Visual selection off");
-            } else {
-                long p = list_->primary();
-                if (p >= 0) {
-                    list_->select_only(p);
-                    visual_anchor_ = p;
-                    flash_status("Visual selection");
-                }
+        if (visual_anchor_ >= 0) {
+            visual_anchor_ = -1;
+            flash_status("Visual selection off");
+        } else {
+            long p = list_->primary();
+            if (p >= 0) {
+                list_->select_only(p);
+                visual_anchor_ = p;
+                flash_status("Visual selection");
             }
-            return;
         }
-        break;
-    case 'S':
+        return;
+    case 's':
     case '/':
-        if (plain) {
-            filter_->SetFocus();
-            filter_->SetInsertionPointEnd();
-            return;
-        }
-        break;
+        filter_->SetFocus();
+        filter_->SetInsertionPointEnd();
+        return;
     }
 
     e.Skip();
@@ -2445,22 +2408,20 @@ void MainFrame::on_list_key(wxKeyEvent &e)
 
 bool MainFrame::try_preset_key(wxKeyEvent &e)
 {
-    // User-defined filter presets bound to single letters via the
-    // `preset` config directive. Skip when modifiers are held —
-    // those are reserved for native shortcuts (Ctrl+W, Cmd+Q, …).
-    // Shift counts as "case modifier" for letters: `preset H` and
-    // `preset h` are independently bindable. On macOS ControlDown
-    // is Cmd and the physical Control key is RawControlDown only, so
-    // without it Ctrl+C in the Feeds panel applied `preset c`.
-    if (e.ControlDown() || e.RawControlDown() || e.AltDown() ||
-        e.MetaDown())
-        return false;
-    int code = e.GetKeyCode();
-    if (code < 0x20 || code >= 0x7F) return false;
-    char c = (char)code;
-    if (!e.ShiftDown() && c >= 'A' && c <= 'Z')
-        c = (char)(c - 'A' + 'a');
-    auto it = app_->presets.find(c);
+    return apply_preset(command_char(e));
+}
+
+bool MainFrame::apply_preset(int ch)
+{
+    // User-defined filter presets bound to single keys via the
+    // `preset` config directive. command_char gives 0 when Ctrl,
+    // Cmd or Alt is held, keeping those for native shortcuts
+    // (Ctrl+W, Cmd+Q, and Ctrl+C in the Feeds panel). Shift picks
+    // the case of letters, so `preset H` and `preset h` are
+    // independently bindable, and the symbol on other keys:
+    // Shift+1 on US is `preset !`, never `preset 1`.
+    if (!ch) return false;
+    auto it = app_->presets.find((char)ch);
     if (it == app_->presets.end()) return false;
     apply_filter(it->second);
     return true;
@@ -2475,53 +2436,51 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
     int code = e.GetKeyCode();
     bool plain = !e.HasAnyModifiers();
     if (is_modifier_key(code)) { e.Skip(); return; }
-    if (feed_count(e)) return;
+    int ch = command_char(e);  // see on_list_key
+    if (feed_count(ch)) return;
     long count = take_count();
     long step = std::max(count, 1L);
     // User presets beat reader-mode built-ins too — see the
-    // on_list_key comment. try_preset_key bails on non-printable
-    // codes (WXK_ESCAPE is 0x1B, below the 0x20 floor), so
+    // on_list_key comment. Escape types no command character, so
     // "Escape exits reader mode" is still always available.
-    if (try_preset_key(e)) return;
+    if (apply_preset(ch)) return;
     struct ReaderKey {
         bool &flag;
         ~ReaderKey() { flag = false; }
     } reader_key{in_reader_key_ = true};
-    if (int c = tag_edit_key(e)) {
-        auto it = app_->presets.find((char)c);
-        if (it != app_->presets.end()) apply_filter(it->second);
-        else                           action_edit_tags(c == '+');
+    if (ch == '+' || ch == '-') {
+        action_edit_tags(ch == '+');
         return;
     }
-    if (plain) {
-        switch (code) {
-        case WXK_ESCAPE:
-            // Same as the listing: Escape first cancels a count.
-            if (count > 0) return;
-            [[fallthrough]];
-        case 'Q':
-            // Return focus to the listing. The detail pane stays
-            // visible; it's just no longer the keyboard target.
-            list_->SetFocus();
-            return;
-        case 'N': step_entry(+step);        return;
-        case 'P': step_entry(-step);        return;
-        case 'B': action_open_in_browser(); return;
-        case 'Y': action_copy_link();       return;
-        case 'D': action_download();        return;
-        case 'U': action_mark_unread();     return;
-        case 'R': action_mark_read();       return;
-        case 'J':
-            // j/k scroll the body by a line. n/p are the "navigate
-            // between entries" keys in reader mode, so j/k are free
-            // to mean what they do in any vi-ish pager: move the
-            // viewport, not the entry.
-            if (detail_) detail_->scroll_lines((int)+step);
-            return;
-        case 'K':
-            if (detail_) detail_->scroll_lines((int)-step);
-            return;
-        }
+    if (code == WXK_ESCAPE && plain) {
+        // Same as the listing: Escape first cancels a count.
+        if (count > 0) return;
+        list_->SetFocus();
+        return;
+    }
+    switch (ch) {
+    case 'q':
+        // Return focus to the listing. The detail pane stays
+        // visible; it's just no longer the keyboard target.
+        list_->SetFocus();
+        return;
+    case 'n': step_entry(+step);        return;
+    case 'p': step_entry(-step);        return;
+    case 'b': action_open_in_browser(); return;
+    case 'y': action_copy_link();       return;
+    case 'd': action_download();        return;
+    case 'u': action_mark_unread();     return;
+    case 'r': action_mark_read();       return;
+    case 'j':
+        // j/k scroll the body by a line. n/p are the "navigate
+        // between entries" keys in reader mode, so j/k are free
+        // to mean what they do in any vi-ish pager: move the
+        // viewport, not the entry.
+        if (detail_) detail_->scroll_lines((int)+step);
+        return;
+    case 'k':
+        if (detail_) detail_->scroll_lines((int)-step);
+        return;
     }
     e.Skip();
 }

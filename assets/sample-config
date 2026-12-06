@@ -101,8 +101,9 @@ inline-images        yes
 # yours to replace. (This also means new built-ins in future
 # releases can't silently stomp your config.) Modifier keys are
 # reserved for native shortcuts (Ctrl+W, Cmd+Q, …) and can't be
-# preset targets. Shift counts as a case modifier for letters, so
-# `preset h` and `preset H` are independent.
+# preset targets. The key is the character typed on your layout, so
+# `preset h` and `preset H` are independent, and `preset !` is
+# Shift+1 on a US keyboard. It must be an ASCII character.
 
 preset h             @1-month +unread
 

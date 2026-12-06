@@ -266,6 +266,13 @@ key jumps the filter bar (and the listing) to that filter. User presets
 take precedence over built-in keys, so a rebind replaces the built-in
 of the same letter.
 
+The key is the character typed, whatever the keyboard layout, so
+`preset !` fires on Shift+1 on a US keyboard and on the `!` key on a
+French one. Letters are case-sensitive and follow Shift, not Caps
+Lock. Keys typed with AltGr (or Option on macOS) work too, but keys
+held with Ctrl, Cmd or Alt never trigger a preset, and the key must
+be an ASCII character.
+
     preset h @1-month +unread
     preset t @1-month +youtube
     preset T @1-month -youtube
@@ -355,7 +362,12 @@ A number typed before `j` or `k` moves that many rows (`5j`), and
 before `g` or `G` jumps to that row (`20G`). The pending count shows in
 the status bar; `Escape` cancels it. In the entry detail pane, counts
 apply to `j`, `k`, `n`, and `p`. A `preset` bound to a digit takes
-that digit away from counting.
+that digit away from counting. Keypad digits count too.
+
+Single-key commands follow the character typed, so on a German
+keyboard `/` is Shift+7 and on AZERTY the digits need Shift. On
+Cyrillic, Greek and other non-Latin layouts, letter commands stay on
+the Latin letter of each key.
 
 ### Filter editing keys
 

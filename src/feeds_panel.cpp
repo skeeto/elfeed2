@@ -1,4 +1,5 @@
 #include "feeds_panel.hpp"
+#include "keys.hpp"
 #include "main_frame.hpp"
 #include "util.hpp"
 
@@ -501,8 +502,13 @@ void FeedsPanel::on_key(wxKeyEvent &e)
     // covers the OS-standard expectation. Both copy the canonical URL
     // when known, otherwise the feed URL — the URL the user most
     // likely wants is always the most-up-to-date one.
-    bool is_y = (code == 'Y' || code == 'y') &&
-                !e.RawControlDown() && !e.AltDown() && !e.MetaDown();
+    // The typed y, as in the entry list (see keys.hpp). Cmd+Y has
+    // copied on macOS too, where only the physical Control key was
+    // ruled out; it stays on the key code like any Cmd chord.
+    int ch = command_char(e);
+    bool is_y = ch == 'y' || ch == 'Y' ||
+                (code == 'Y' && e.ControlDown() && !e.RawControlDown() &&
+                 !e.AltDown());
     bool is_copy = (code == 'C' || code == 'c') &&
                    (e.RawControlDown() || e.ControlDown()) &&
                    !e.AltDown();

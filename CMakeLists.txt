@@ -154,6 +154,7 @@ set(elfeed_sources
   src/download.cpp
   src/image_cache.cpp
   src/data_uri_handler.cpp
+  src/keys.cpp
   src/util.cpp
   src/elfeed_import.cpp
 )
@@ -186,6 +187,10 @@ else()
 endif()
 
 if(APPLE)
+  # Key translation calls Carbon's UCKeyTranslate. OBJCXX takes CXX_STANDARD when it has
+  # no standard of its own.
+  enable_language(OBJCXX)
+  list(APPEND elfeed_sources src/keys_mac.mm)
   # The .icns file ships inside the bundle's Resources directory and
   # is referenced via CFBundleIconFile. Mark it as a resource on the
   # target so CMake places it at the right path.
@@ -277,7 +282,16 @@ else()
   # on DEPS) AND the right CPPHTTPLIB_*_SUPPORT compile define on
   # its INTERFACE properties — see cmake/FetchTLS.cmake.
   target_link_libraries(elfeed2 PRIVATE tls cpp-httplib)
+  if(NOT APPLE)
+    # src/keys.cpp calls GTK directly (keyvals, AltGr state). wxGTK already requires it, but
+    # neither wx-config nor the static wx targets export its headers.
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+    target_link_libraries(elfeed2 PRIVATE PkgConfig::GTK3)
+  endif()
   if(APPLE)
+    target_link_libraries(elfeed2 PRIVATE
+      "-framework AppKit" "-framework Carbon")
     # Newer cpp-httplib versions (v0.43.1+ as packaged by Homebrew)
     # added native keychain CA enumeration that calls into Security
     # framework. Link defensively — both frameworks are part of
