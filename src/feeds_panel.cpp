@@ -26,7 +26,11 @@ public:
     {
         if (row >= owner_->rows_.size()) { value = wxString(); return; }
         const FeedsPanel::Row &r = owner_->rows_[row];
-        if (col == 0) {
+        if (r.all && col != 3) {
+            // No single date or URL describes every feed; leave
+            // those cells blank rather than invent one.
+            value = col == 0 ? wxString("(all feeds)") : wxString();
+        } else if (col == 0) {
             // Title, with a small trailing arrow if the feed's fetch
             // URL resolved through a redirect. Users who want to see
             // the redirect target can enable the Canonical URL
@@ -55,6 +59,17 @@ public:
         return false;
     }
 
+    // Italic so the pseudo-row doesn't read as a feed that happens
+    // to be titled "(all feeds)".
+    bool GetAttrByRow(unsigned int row, unsigned int,
+                      wxDataViewItemAttr &attr) const override
+    {
+        if (row >= owner_->rows_.size() || !owner_->rows_[row].all)
+            return false;
+        attr.SetItalic(true);
+        return true;
+    }
+
     // See EntryListModel::Compare — we sort owner_->rows_ ourselves,
     // so the backend's native sort must be a no-op.
     int Compare(const wxDataViewItem &, const wxDataViewItem &,
@@ -67,8 +82,19 @@ private:
     FeedsPanel *owner_;
 };
 
+// Scoped FeedsPanel::quiet_ increment; nests, so helpers that are
+// also called from inside other quiet sections can take their own.
+namespace {
+struct Quiet {
+    int &n;
+    explicit Quiet(int &n) : n(n) { n++; }
+    ~Quiet() { n--; }
+};
+}
+
 FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
-                       std::function<void(const std::string &)> on_activate)
+                       std::function<void(const std::string &, bool)>
+                           on_activate)
     : wxPanel(parent, wxID_ANY)
     , app_(app)
     , on_activate_(std::move(on_activate))
@@ -95,6 +121,17 @@ FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
 
     list_->Bind(wxEVT_DATAVIEW_ITEM_ACTIVATED,
                 &FeedsPanel::on_activated, this);
+    list_->Bind(wxEVT_DATAVIEW_SELECTION_CHANGED,
+                &FeedsPanel::on_selection_changed, this);
+    select_timer_.SetOwner(this);
+    Bind(wxEVT_TIMER,
+         [this](wxTimerEvent &) {
+             if (select_pending_) {
+                 select_pending_ = false;
+                 emit_selection(false);
+             }
+         },
+         select_timer_.GetId());
     list_->Bind(wxEVT_DATAVIEW_COLUMN_HEADER_RIGHT_CLICK,
                 [this](wxDataViewEvent &) {
                     dataview_show_column_menu(list_,
@@ -107,6 +144,7 @@ FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
                 &FeedsPanel::on_sort, this);
 
     refresh();
+    sync_selection();
 }
 
 // Lowercase compare so "apple" sorts next to "Apple" rather than
@@ -134,7 +172,10 @@ void FeedsPanel::apply_sort()
     int col = s.col < 0 ? 0 : s.col;
     bool asc = s.col < 0 ? true : s.ascending;
 
-    std::sort(rows_.begin(), rows_.end(),
+    // "(all feeds)" stays pinned on top under every sort.
+    auto first = rows_.begin();
+    if (first != rows_.end() && first->all) ++first;
+    std::sort(first, rows_.end(),
               [col, asc](const Row &a, const Row &b) {
                   int c = 0;
                   switch (col) {
@@ -163,8 +204,12 @@ void FeedsPanel::apply_sort()
 
 void FeedsPanel::on_sort(wxDataViewEvent &)
 {
+    Quiet q(quiet_);
     apply_sort();
     model_->Reset((unsigned int)rows_.size());
+    // Selection is by index, so after the reorder it is either gone
+    // or on some other feed; put it back on the filter's.
+    sync_selection();
     db_save_ui_state(app_, "sort.feeds",
                      dataview_serialize_sort(list_).c_str());
 }
@@ -201,19 +246,14 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
     unsigned idx = model_->GetRow(item);
     if (idx >= rows_.size()) return;
     const Row &r = rows_[idx];
+    // Every item acts on one feed, so the pseudo-row has no menu.
+    // Clear any highlight GTK / generic moved to it on right-click.
+    if (r.all) { sync_selection(); return; }
 
-    // Shortcut hints in the labels are cosmetic (the actual keystroke
-    // handling lives in on_key). Using \t so the hint right-aligns
-    // native-style; using platform-appropriate modifier spelling so
-    // macOS users see ⌘ rather than "Ctrl". The y/Ctrl+C keystrokes
-    // always prefer the canonical URL when one exists, so the hint
-    // is attached to whichever item actually receives those presses.
-#ifdef __WXOSX__
-    const char *kCopyHint = "y, \u2318C";  // U+2318 PLACE OF INTEREST SIGN
-#else
-    const char *kCopyHint = "y, Ctrl+C";
-#endif
-
+    // No y / Ctrl+C hints here, unlike the entry list's menu: those
+    // keys copy the selected feed, and sync_selection() moves the
+    // highlight back to the filter's feed when the menu closes, so a
+    // hint would name a row the keystroke doesn't act on.
     enum { ID_CopyFeed = wxID_HIGHEST + 1,
            ID_CopyCanonical,
            ID_OpenBrowser,
@@ -224,11 +264,9 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
     // case (most feeds don't redirect).
     if (!r.canonical_url.empty()) {
         menu.Append(ID_CopyFeed, "Copy Feed &URL");
-        menu.Append(ID_CopyCanonical,
-                    wxString("Copy &Canonical URL\t") + kCopyHint);
+        menu.Append(ID_CopyCanonical, "Copy &Canonical URL");
     } else {
-        menu.Append(ID_CopyFeed,
-                    wxString("Copy Feed &URL\t") + kCopyHint);
+        menu.Append(ID_CopyFeed, "Copy Feed &URL");
     }
     menu.AppendSeparator();
     menu.Append(ID_OpenBrowser, "Open in &Browser");
@@ -236,11 +274,17 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
     menu.Append(ID_MarkAllRead, "Mark All as &Read");
 
     // The row doesn't auto-select on right-click (macOS especially);
-    // select it so the keystroke bindings below act on the same row
-    // the user clicked.
-    list_->Select(item);
+    // select it so the user can see which feed the menu acts on.
+    {
+        Quiet q(quiet_);
+        list_->Select(item);
+    }
 
     int choice = list_->GetPopupMenuSelectionFromUser(menu);
+    // The right-clicked row usually isn't the filter's feed, and
+    // leaving it highlighted would make a later left-click on it a
+    // no-op, since the selection wouldn't change.
+    sync_selection();
     if (choice == ID_CopyFeed)          copy_to_clipboard(r.url);
     else if (choice == ID_CopyCanonical) copy_to_clipboard(r.canonical_url);
     else if (choice == ID_OpenBrowser) {
@@ -304,7 +348,8 @@ void FeedsPanel::on_key(wxKeyEvent &e)
                    (e.RawControlDown() || e.ControlDown()) &&
                    !e.AltDown();
     if (is_y || is_copy) {
-        if (const Row *r = selected_row()) {
+        const Row *r = selected_row();
+        if (r && !r->all) {
             const std::string &target =
                 r->canonical_url.empty() ? r->url : r->canonical_url;
             copy_to_clipboard(target);
@@ -350,6 +395,7 @@ void FeedsPanel::append_column(const wxString &title)
 
 void FeedsPanel::build_columns(const std::vector<std::string> &order)
 {
+    Quiet q(quiet_);
     list_->ClearColumns();
     for (const auto &t :
          dataview_merge_column_order(order, default_order_)) {
@@ -388,7 +434,7 @@ static int64_t unread_for(
 
 void FeedsPanel::select_url(const std::string &url)
 {
-    if (url.empty()) return;
+    Quiet q(quiet_);
     for (size_t i = 0; i < rows_.size(); i++) {
         if (rows_[i].url == url) {
             wxDataViewItem item = model_->GetItem((unsigned int)i);
@@ -401,16 +447,24 @@ void FeedsPanel::select_url(const std::string &url)
 
 void FeedsPanel::refresh_counts()
 {
+    Quiet q(quiet_);
     std::unordered_map<std::string, int64_t> unread;
     db_feed_unread_counts(app_, unread);
 
     std::vector<unsigned> changed;
+    int64_t total = 0;
     for (size_t i = 0; i < rows_.size(); i++) {
+        if (rows_[i].all) continue;
         int64_t n = unread_for(unread, rows_[i]);
+        total += n;
         if (n != rows_[i].unread) {
             rows_[i].unread = n;
             changed.push_back((unsigned)i);
         }
+    }
+    if (!rows_.empty() && rows_[0].all && rows_[0].unread != total) {
+        rows_[0].unread = total;
+        changed.push_back(0);
     }
     if (changed.empty()) return;
 
@@ -425,14 +479,18 @@ void FeedsPanel::refresh_counts()
         if (moved) {
             // Selection is by index, so read it against the old
             // order (still what the view shows) before Reset.
+            bool had_sel = false;
             std::string sel;
             wxDataViewItem item = list_->GetSelection();
             if (item.IsOk()) {
                 unsigned row = model_->GetRow(item);
-                if (row < before.size()) sel = before[row];
+                if (row < before.size()) {
+                    had_sel = true;
+                    sel = before[row];
+                }
             }
             model_->Reset((unsigned int)rows_.size());
-            select_url(sel);
+            if (had_sel) select_url(sel);
             return;
         }
     }
@@ -441,8 +499,15 @@ void FeedsPanel::refresh_counts()
 
 void FeedsPanel::refresh()
 {
+    Quiet q(quiet_);
+    // Tracked separately because the "(all feeds)" row's url is
+    // empty too, so an empty `sel` alone can't mean "nothing".
+    bool had_sel = false;
     std::string sel;
-    if (const Row *r = selected_row()) sel = r->url;
+    if (const Row *r = selected_row()) {
+        had_sel = true;
+        sel = r->url;
+    }
 
     // Snapshot (url, display title) pairs in display order. Display
     // title comes from the DB-backed map (which honors user_title
@@ -458,7 +523,10 @@ void FeedsPanel::refresh()
     db_feed_unread_counts(app_, unread);
 
     rows_.clear();
-    rows_.reserve(app_->feeds.size());
+    rows_.reserve(app_->feeds.size() + 1);
+    Row all{};
+    all.all = true;
+    rows_.push_back(std::move(all));
     for (auto &f : app_->feeds) {
         Row r;
         r.url = f.url;
@@ -475,12 +543,13 @@ void FeedsPanel::refresh()
             nit = newest.find(f.canonical_url);
         r.updated = (nit != newest.end()) ? nit->second : 0.0;
         r.unread = unread_for(unread, r);
+        rows_[0].unread += r.unread;
         rows_.push_back(std::move(r));
     }
 
     apply_sort();
     model_->Reset((unsigned int)rows_.size());
-    select_url(sel);
+    if (had_sel) select_url(sel);
 }
 
 void FeedsPanel::on_activated(wxDataViewEvent &e)
@@ -488,6 +557,68 @@ void FeedsPanel::on_activated(wxDataViewEvent &e)
     wxDataViewItem item = e.GetItem();
     if (!item.IsOk()) return;
     unsigned row = model_->GetRow(item);
+    // The click that started a double-click already filtered via
+    // on_selection_changed; a pending coalesced change is superseded.
+    select_pending_ = false;
     if (row < rows_.size() && on_activate_)
-        on_activate_(rows_[row].url);
+        on_activate_(rows_[row].url, true);
+}
+
+void FeedsPanel::emit_selection(bool activated)
+{
+    const Row *r = selected_row();
+    if (r && on_activate_) on_activate_(r->url, activated);
+}
+
+void FeedsPanel::on_selection_changed(wxDataViewEvent &)
+{
+    if (quiet_) return;
+    // GTK and the generic control (Windows) select the row under a
+    // right-click natively, before the context menu event. That's
+    // not a request to filter; on_context_menu re-syncs afterwards.
+    if (wxGetMouseState().RightIsDown()) return;
+    // Each change requeries the entry list. A click should feel
+    // instant, so the first change applies immediately; holding an
+    // arrow key then auto-repeats faster than requery+repaint, so
+    // further changes inside the window collapse into one applied
+    // when it closes, against whatever is selected by then.
+    if (select_timer_.IsRunning()) {
+        select_pending_ = true;
+    } else {
+        select_pending_ = false;
+        emit_selection(false);
+    }
+    select_timer_.StartOnce(150);
+}
+
+void FeedsPanel::sync_selection()
+{
+    Quiet q(quiet_);
+    const std::vector<std::string> &terms = app_->current_filter.feeds;
+    long target = -1;
+    if (terms.empty()) {
+        if (!rows_.empty() && rows_[0].all) target = 0;
+    } else if (terms.size() == 1) {
+        for (size_t i = 0; i < rows_.size(); i++) {
+            if (!rows_[i].all &&
+                ci_compare(filter_feed_term(rows_[i].url), terms[0]) == 0) {
+                target = (long)i;
+                break;
+            }
+        }
+    }
+
+    // Leave an already-correct selection alone: re-selecting would
+    // EnsureVisible and yank the list back to a row the user may
+    // have scrolled away from, on every keystroke in the filter bar.
+    wxDataViewItem cur = list_->GetSelection();
+    long cur_row = cur.IsOk() ? (long)model_->GetRow(cur) : -1;
+    if (cur_row == target) return;
+    if (target < 0) {
+        list_->UnselectAll();
+        return;
+    }
+    wxDataViewItem item = model_->GetItem((unsigned int)target);
+    list_->Select(item);
+    list_->EnsureVisible(item);
 }

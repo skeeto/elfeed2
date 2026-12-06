@@ -3,24 +3,34 @@
 
 #include <wx/dataview.h>
 #include <wx/panel.h>
+#include <wx/timer.h>
 #include <functional>
 #include "elfeed.hpp"
 
 class FeedsPanelModel;
 
-// wxAUI-dockable panel listing all configured feeds. Double-click a
-// feed to set the filter to `=<feed_url>` (show only that feed).
+// wxAUI-dockable panel listing all configured feeds under a pinned
+// "(all feeds)" row. Selecting a feed swaps the filter's `=` term
+// for that feed; selecting "(all feeds)" removes it.
 class FeedsPanel : public wxPanel {
 public:
-    // `on_activate` is invoked with the selected feed's URL when the
-    // user double-clicks a row. MainFrame uses it to set the filter
-    // bar text.
+    // `on_activate` is invoked with the feed's URL (empty for the
+    // "(all feeds)" row) when the user selects a row, with
+    // `activated` true for a double-click / Enter. MainFrame uses it
+    // to rewrite the filter bar text.
     FeedsPanel(wxWindow *parent, Elfeed *app,
-               std::function<void(const std::string &)> on_activate);
+               std::function<void(const std::string &, bool activated)>
+                   on_activate);
 
     // Re-snapshot from app->feeds and repopulate. UI-thread only.
     // Keeps the selected feed selected across the rebuild.
     void refresh();
+
+    // Highlight the row matching app->current_filter's `=` terms:
+    // "(all feeds)" for none, the feed whose URL minus scheme equals
+    // a lone term, otherwise nothing. Never calls on_activate. Call
+    // after every filter change so the highlight can't go stale.
+    void sync_selection();
 
     // Re-query only the Unread column into the existing rows. Cheap
     // enough for every r/u keypress: rows whose count changed are
@@ -48,10 +58,16 @@ public:
         double updated;
         // Unread entries under url plus canonical_url.
         int64_t unread;
+        // The "(all feeds)" pseudo-row, always rows_[0]. Its url is
+        // empty and unread is the sum over the real rows.
+        bool all = false;
     };
 
 private:
     void on_activated(wxDataViewEvent &);
+    void on_selection_changed(wxDataViewEvent &);
+    // Hand the current selection to on_activate_, if any.
+    void emit_selection(bool activated);
     void on_context_menu(wxDataViewEvent &);
     void on_key(wxKeyEvent &);
     void on_sort(wxDataViewEvent &);
@@ -75,13 +91,24 @@ private:
 
     // Select and scroll to the row for `url`, if present. Rows are
     // addressed by index, so after a Reset the URL is the only
-    // stable handle on what the user had selected.
+    // stable handle on what the user had selected. An empty `url`
+    // is the "(all feeds)" row.
     void select_url(const std::string &url);
 
     Elfeed *app_;
-    std::function<void(const std::string &)> on_activate_;
+    std::function<void(const std::string &, bool)> on_activate_;
     wxDataViewCtrl *list_ = nullptr;
     wxObjectDataPtr<FeedsPanelModel> model_;
+
+    // Nonzero while we change the selection ourselves. macOS reports
+    // programmatic Select and Reset as SELECTION_CHANGED, and none of
+    // those may rewrite the filter.
+    int quiet_ = 0;
+    // Coalesces selection changes from arrow-key repeat: the first
+    // change applies at once, later ones within the window apply
+    // once at its end. See on_selection_changed.
+    wxTimer select_timer_;
+    bool select_pending_ = false;
 
     // Append one column at construction-time defaults, by title. Used
     // both on first build and on reset_layout. Encapsulates the

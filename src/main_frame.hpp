@@ -77,7 +77,7 @@ private:
     void update_menu_checks();
 
     // Apply `text` to the filter bar, re-run the query, and persist
-    // the filter to the DB. Used by preset keys, feed-row double-click,
+    // the filter to the DB. Used by preset keys, feed-row selection,
     // and on-blur.
     void apply_filter(const std::string &text);
 

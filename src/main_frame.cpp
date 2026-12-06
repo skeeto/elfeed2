@@ -257,8 +257,13 @@ void MainFrame::build_widgets()
     list_      = new EntryList(aui_host, app_);
     detail_    = new EntryDetail(aui_host, app_);
     feeds_     = new FeedsPanel(aui_host, app_,
-                                [this](const std::string &url) {
+                                [this](const std::string &url,
+                                       bool activated) {
                                     set_filter_to_feed(url);
+                                    // Selecting already filtered, so a
+                                    // double-click / Enter means "go
+                                    // read": hand the keys to the list.
+                                    if (activated) list_->SetFocus();
                                 });
     log_       = new LogPanel(aui_host, app_);
     downloads_ = new DownloadsPanel(aui_host, app_);
@@ -639,6 +644,7 @@ void MainFrame::apply_filter(const std::string &text)
     app_->current_filter = filter_parse(text);
     requery();
     update_status();
+    if (feeds_) feeds_->sync_selection();
     // The filter didn't get focus (we're driving it programmatically),
     // so the KILL_FOCUS handler won't fire — persist explicitly here.
     db_save_ui_state(app_, "filter", text.c_str());
@@ -653,8 +659,12 @@ void MainFrame::set_filter_to_feed(const std::string &feed_url)
     // empty, i.e. every entry: that is literally what the user's
     // filter minus its feed restriction asks for.
     std::string term = feed_url.empty() ? "" : filter_feed_term(feed_url);
-    apply_filter(filter_replace_feeds(filter_->GetValue().utf8_string(),
-                                      term));
+    std::string cur = filter_->GetValue().utf8_string();
+    std::string text = filter_replace_feeds(cur, term);
+    // A double-click selects and then activates the same row; the
+    // second pass would requery for nothing.
+    if (text == cur) return;
+    apply_filter(text);
 }
 
 // ---- Event handlers ------------------------------------------------
@@ -706,6 +716,7 @@ void MainFrame::commit_filter(bool capped)
     app_->current_filter = filter_parse(text);
     requery(capped ? list_->desired_row_count() : 0);
     update_status();
+    if (feeds_) feeds_->sync_selection();
 }
 
 void MainFrame::on_fetch_all(wxCommandEvent &)
