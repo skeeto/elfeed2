@@ -305,6 +305,28 @@ struct Elfeed {
     // True while a wake is queued and not yet delivered, so a burst of
     // log lines or download chunks runs on_wake once, not once each.
     std::atomic<bool> wake_pending{false};
+
+    // Image fetch threads are detached, since joining one at quit could
+    // wait out a 30 s timeout, so they may outlive this struct. They
+    // reach it only through `app` while holding `mutex`, and the
+    // destructor nulls it. Keep this the last member: it must go before
+    // anything a worker touches, event_sink included.
+    struct ImageWorkerLink {
+        std::mutex mutex;
+        Elfeed *app;
+    };
+    struct ImageWorkerLinkOwner {
+        std::shared_ptr<ImageWorkerLink> link;
+        explicit ImageWorkerLinkOwner(Elfeed *app)
+            : link(std::make_shared<ImageWorkerLink>())
+        { link->app = app; }
+        ~ImageWorkerLinkOwner()
+        {
+            std::lock_guard<std::mutex> g(link->mutex);
+            link->app = nullptr;
+        }
+    };
+    ImageWorkerLinkOwner image_link{this};
 };
 
 // Lifecycle

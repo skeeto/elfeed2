@@ -325,11 +325,17 @@ bool cache_put(Elfeed *app, const std::string &url,
 // Fetch queued URLs until the queue is empty, then exit. The result
 // stays in image_in_flight until image_cache_process_results has
 // stored it, so a render in between doesn't queue it again.
-void fetch_worker(Elfeed *app)
+//
+// Elfeed may be destroyed while a fetch is in progress (quit), so it
+// is reached only through the link, under its lock: see ImageWorkerLink.
+void fetch_worker(std::shared_ptr<Elfeed::ImageWorkerLink> link)
 {
     for (;;) {
         std::string url;
         {
+            std::lock_guard<std::mutex> lg(link->mutex);
+            Elfeed *app = link->app;
+            if (!app) return;
             std::lock_guard<std::mutex> g(app->image_mutex);
             if (app->image_queue.empty()) {
                 app->image_workers--;
@@ -371,6 +377,9 @@ void fetch_worker(Elfeed *app)
             if (!item.mime.empty()) item.bytes = std::move(body);
         }
 
+        std::lock_guard<std::mutex> lg(link->mutex);
+        Elfeed *app = link->app;
+        if (!app) return;
         {
             std::lock_guard<std::mutex> g(app->image_mutex);
             app->image_inbox.push_back(std::move(item));
@@ -407,7 +416,7 @@ void prefetch(Elfeed *app, const std::vector<std::string> &urls)
     while (app->image_workers < (int)kMaxConcurrent &&
            (size_t)app->image_workers < app->image_queue.size()) {
         try {
-            std::thread(fetch_worker, app).detach();
+            std::thread(fetch_worker, app->image_link.link).detach();
         } catch (const std::system_error &) {
             break;
         }
