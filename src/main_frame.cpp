@@ -1446,6 +1446,10 @@ void MainFrame::on_reclaim_space(wxCommandEvent &)
         flash_status(wxString::Format(
             "Freed %s of disk space",
             wxFileName::GetHumanReadableSize(wxULongLong(saved))));
+    } else if (saved < 0) {
+        // VACUUM failed, typically SQLITE_FULL on the very disk the
+        // user is trying to free; db_reclaim_space logs the reason.
+        flash_status(wxT("Could not compact the database; see the Log"));
     } else {
         flash_status(wxT("Database already compact"));
     }
