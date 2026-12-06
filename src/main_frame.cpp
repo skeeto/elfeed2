@@ -766,6 +766,13 @@ void MainFrame::requery(int default_limit, bool keep_view)
     }
 }
 
+MainFrame *MainFrame::of(wxWindow *w)
+{
+    for (; w; w = w->GetParent())
+        if (auto *frame = dynamic_cast<MainFrame *>(w)) return frame;
+    return nullptr;
+}
+
 void MainFrame::flash_status(const wxString &msg)
 {
     // Restart the timer on each call so consecutive flashes (e.g.

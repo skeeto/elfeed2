@@ -33,9 +33,14 @@ public:
     // Show a transient confirmation message in the status bar (e.g.
     // "Copied to clipboard"). Restored to the normal status text
     // after a short delay so the feedback registers but doesn't
-    // linger. Safe to call from any panel via dynamic_cast on
-    // wxGetTopLevelParent.
+    // linger. Panels should reach it through MainFrame::of.
     void flash_status(const wxString &msg);
+
+    // The MainFrame that `w` is inside, or nullptr. For panels, in
+    // place of dynamic_cast on wxGetTopLevelParent, which stops at
+    // the wxAuiFloatingFrame of a floated pane: that is a top-level
+    // window of its own, but its parent chain still reaches here.
+    static MainFrame *of(wxWindow *w);
 
     // Try to dispatch `e` as a single-letter filter preset (from
     // the `preset` config directive). Returns true if matched and
