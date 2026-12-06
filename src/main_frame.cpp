@@ -3180,7 +3180,9 @@ void MainFrame::action_copy_link()
 // character; the download would then fail on every retry. 200 bytes,
 // cut on a character boundary, leaves room for " (NNN)" and the
 // extension. Windows also limits the whole path to MAX_PATH, as the
-// manifest doesn't declare longPathAware.
+// manifest doesn't declare longPathAware. The budget counts the
+// ".part" suffix the direct-download worker writes to until the file
+// is complete, or a name that fits would still fail to open.
 //
 // disambiguate_path only sees files on disk, but a queued download's
 // file doesn't exist until its turn comes, so items queued together
@@ -3194,7 +3196,8 @@ static std::string download_path(const Elfeed *app, const std::string &dir,
 #ifdef __WXMSW__
     // In UTF-16 units, which a UTF-8 byte count never undercounts.
     size_t fixed = wxString::FromUTF8(dir).length() + 1 +
-                   std::string(" (999).").size() + ext.size();
+                   std::string(" (999).").size() + ext.size() +
+                   std::string(".part").size();
     budget = std::min(budget, fixed + 16 < 259 ? 259 - fixed : 16);
 #endif
     if (base.size() > budget) {
