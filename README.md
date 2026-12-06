@@ -150,9 +150,13 @@ flat list; a config without tags is always flat.
 
 An entry belongs to the feed that first fetched it, and stays with it
 while that feed is in the config. When you replace a feed's URL, an
-entry the new URL also serves moves over on its next fetch. If the old
-URL redirected to the new one (the Log's "consider updating config"),
-its whole history moves at the next launch or Reload Config.
+entry the new URL also serves moves over on its next fetch, and the
+rest of the old URL's history follows at the next launch or Reload
+Config, given evidence that the two are one feed: the old URL
+redirected to the new one (the Log's "consider updating config"), the
+new one served an entry stored under the old, or both name the same
+YouTube channel, as when a channel or `user=` feed gives way to that
+channel's uploads playlist.
 
 Removing a feed from the config deletes nothing: its entries stay in
 the database, searchable and listed by filters as before. Elfeed >
