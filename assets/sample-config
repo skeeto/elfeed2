@@ -33,9 +33,8 @@ yt-dlp-arg           --embed-metadata
 #           link or content
 #   text    any other bare term: case-insensitive regex over
 #           title and link
-#   !text   must NOT match: whole word over title, link and
-#           content when there's also a plain word, otherwise a
-#           case-insensitive regex over title and link
+#   !text   must NOT match: case-insensitive regex (for a plain
+#           word, a substring) over title and link
 #   #N      cap result count to N
 # = and ~ ignore case and match substrings, not regexes.
 default-filter       @6-months-ago +unread

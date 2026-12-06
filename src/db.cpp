@@ -917,7 +917,7 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     if (!app->db) return;
     out.clear();
 
-    // Classify bare/! patterns: simple alnum+underscore words go
+    // Classify bare patterns: simple alnum+underscore words go
     // through FTS5 (fast, index-backed, also searches content);
     // patterns with regex metacharacters fall through to the
     // in-memory regex path (same behavior as before FTS landed).
@@ -959,26 +959,14 @@ void db_query_entries(Elfeed *app, const Filter &filter,
             regex_matches.push_back(p);
         }
     }
-    if (!fts_match.empty()) {
-        // FTS5 rejects a bare-NOT expression (there has to be at
-        // least one positive match to exclude from), so only push
-        // simple !patterns through FTS when we also have an
-        // anchor match. Otherwise let them go through in-memory.
-        for (auto &p : filter.not_matches) {
-            if (p.empty()) {
-                continue;
-            } else if (is_fts_simple(p)) {
-                fts_match += " NOT \"";
-                fts_match += p;
-                fts_match += "\"";
-            } else {
-                regex_not_matches.push_back(p);
-            }
-        }
-    } else {
-        for (auto &p : filter.not_matches)
-            if (!p.empty()) regex_not_matches.push_back(p);
-    }
+    // `!` terms never go to FTS, even alongside a plain word that
+    // could anchor a NOT there: FTS would hide whole-token matches in
+    // the body too, so `linux !sponsor` would keep "Sponsored: ..."
+    // titles and drop entries that mention a sponsor in passing,
+    // while `!sponsor` alone hides those titles. One meaning,
+    // substring over title and link, whatever else the filter holds.
+    for (auto &p : filter.not_matches)
+        if (!p.empty()) regex_not_matches.push_back(p);
     bool use_fts = !fts_match.empty();
 
     // Resolve = patterns to feed URLs up front, with the same

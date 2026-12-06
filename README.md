@@ -304,10 +304,9 @@ expressions, since feed URLs are full of regex metacharacters. A bare
 term that is a plain word (letters, digits and `_`) matches a whole
 word in the entry's title, link or content. Any other bare term is a
 case-insensitive regular expression over the title and link. A `!`
-term hides what it matches: alongside a plain bare word, a plain
-`!word` is a whole-word match over title, link and content; otherwise
-a `!` term is a case-insensitive regular expression over title and
-link.
+term hides entries whose title or link it matches, ignoring case: a
+substring for a plain word (`!sponsor` also hides "Sponsored"), a
+regular expression otherwise. It never looks at the content.
 
 Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
 `min`, `sec`/`s`. Suffixes like `-ago` and `-old` are ignored.
