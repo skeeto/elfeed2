@@ -141,6 +141,12 @@ private:
     // load and Reset Layout), since the perspective string carries
     // MinSize and re-applying it would put the floors back.
     void loosen_pane_min_sizes();
+    // Window geometry, AUI perspective and column layouts. write_
+    // stores them as they are; save_ commits them from layout_save_
+    // timer_ only when something changed, so a crash, kill or a
+    // logout that skips on_close loses at most a few seconds.
+    void write_layout_state();
+    void save_layout_state();
 
     // ---- Events ----
     void on_wake(wxThreadEvent &);
@@ -314,6 +320,10 @@ private:
     // bounded; final drain happens at on_close so we don't lose
     // recent entries on a clean exit.
     wxTimer log_drain_timer_;
+
+    // Periodic save_layout_state. No portable event reports a column
+    // width drag, so polling and comparing is the reliable trigger.
+    wxTimer layout_save_timer_;
 
     // Debounces the filter bar's text-changed event so requery's
     // DB scan (potentially thousands of rows × 3 sub-queries for

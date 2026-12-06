@@ -224,6 +224,17 @@ MainFrame::MainFrame(Elfeed *app)
          log_drain_timer_.GetId());
     log_drain_timer_.Start(5 * 1000);
 
+    layout_save_timer_.SetOwner(this);
+    // Not while minimized: MSW's IsMaximized is false for a minimized
+    // window, so a tick would store a maximized window as normal. The
+    // first tick after restore catches up.
+    Bind(wxEVT_TIMER,
+         [this](wxTimerEvent &) {
+             if (!IsIconized()) save_layout_state();
+         },
+         layout_save_timer_.GetId());
+    layout_save_timer_.Start(10 * 1000);
+
     // One-shot debounce for filter-bar typing. on_filter_text starts
     // it; when the user pauses for ~180 ms, this fires the actual
     // requery with the viewport cap applied (live-typing mode).
@@ -1818,6 +1829,92 @@ void MainFrame::on_frame_move_size(wxEvent &e)
     e.Skip();
 }
 
+void MainFrame::write_layout_state()
+{
+    // Save the AUI perspective (covers pane positions).
+    wxString persp = mgr_.SavePerspective();
+    db_save_ui_state(app_, "layout", persp.utf8_string().c_str());
+
+    // Save the outer-frame geometry. When maximized we still record
+    // the last non-maximized rect (tracked by on_frame_move_size) so
+    // un-maximize next run gives the user the same window they had.
+    bool maxi = IsMaximized();
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d %d %d %d %d",
+             normal_rect_.x, normal_rect_.y,
+             normal_rect_.width, normal_rect_.height,
+             maxi ? 1 : 0);
+    db_save_ui_state(app_, "geometry", buf);
+}
+
+// The ui_state rows save_layout_state may write, as one comparable
+// string.
+static std::string layout_snapshot(sqlite3 *db)
+{
+    std::string out;
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT key, value FROM ui_state"
+                           " WHERE key IN ('layout', 'geometry')"
+                           " OR key LIKE 'cols.%' ORDER BY key",
+                           -1, &stmt, nullptr) != SQLITE_OK)
+        return out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        for (int i = 0; i < 2; i++) {
+            auto *t = (const char *)sqlite3_column_text(stmt, i);
+            out += t ? t : "";
+            out += '\0';
+        }
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+void MainFrame::save_layout_state()
+{
+    sqlite3 *db = app_->db;
+    // A modal loop (an import's wxYield, a dialog) can run this timer
+    // while the UI thread has a transaction open; joining it would
+    // end someone else's work. The next tick catches up.
+    if (!db || !sqlite3_get_autocommit(db)) return;
+
+    // Write everything in a transaction, compare, and roll back when
+    // nothing changed: the upserts would otherwise commit (and fsync)
+    // every tick. Hidden panes' columns can't have been dragged, and
+    // on GTK a never-shown column reports width 0, so leave those to
+    // on_close.
+    std::string before = layout_snapshot(db);
+    if (sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return;
+    std::vector<const char *> keys;
+    if (list_) {
+        list_->save_columns();
+        keys.push_back("cols.entry_list");
+    }
+    if (feeds_ && pane_shown("feeds")) {
+        feeds_->save_columns();
+        keys.push_back("cols.feeds");
+    }
+    if (log_ && pane_shown("log")) {
+        log_->save_columns();
+        keys.push_back("cols.log");
+    }
+    if (downloads_ && pane_shown("downloads")) {
+        downloads_->save_columns();
+        keys.push_back("cols.downloads");
+    }
+    write_layout_state();
+    // A visible column at width 0 is a GTK column rebuilt (zoom,
+    // Reset Layout) and not yet allocated, never a user's choice.
+    bool settled = true;
+    for (const char *k : keys)
+        settled &= db_load_ui_state(app_, k).find("=0:0") ==
+                   std::string::npos;
+    bool changed = settled && layout_snapshot(db) != before;
+    sqlite3_exec(db, changed ? "COMMIT" : "ROLLBACK", nullptr, nullptr,
+                 nullptr);
+}
+
 void MainFrame::on_close(wxCloseEvent &)
 {
     // Persist per-panel column widths/visibility before the panels die.
@@ -1833,20 +1930,7 @@ void MainFrame::on_close(wxCloseEvent &)
                          filter_->GetValue().utf8_string().c_str());
     }
 
-    // Save the AUI perspective (covers pane positions).
-    wxString persp = mgr_.SavePerspective();
-    db_save_ui_state(app_, "layout", persp.utf8_string().c_str());
-
-    // Save the outer-frame geometry. When maximized we still record
-    // the last non-maximized rect (tracked by on_frame_move_size) so
-    // un-maximize next run gives the user the same window they had.
-    bool maxi = IsMaximized();
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%d %d %d %d %d",
-             normal_rect_.x, normal_rect_.y,
-             normal_rect_.width, normal_rect_.height,
-             maxi ? 1 : 0);
-    db_save_ui_state(app_, "geometry", buf);
+    write_layout_state();
 
     // Final log drain so any unsaved entries from this session
     // make it to the DB. The 5-second drain timer can lag the
@@ -1857,6 +1941,7 @@ void MainFrame::on_close(wxCloseEvent &)
     // requeries and renders on a frame that is going away.
     image_relayout_timer_.Stop();
     fetch_refresh_timer_.Stop();
+    layout_save_timer_.Stop();
 
     mgr_.UnInit();
     Destroy();
