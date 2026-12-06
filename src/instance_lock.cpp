@@ -20,6 +20,9 @@
 #  include <fcntl.h>
 #  include <sys/file.h>
 #  include <unistd.h>
+#  ifndef __APPLE__
+#    include <wx/string.h>
+#  endif
 #endif
 
 InstanceLock::InstanceLock() = default;
@@ -90,8 +93,18 @@ bool InstanceLock::try_acquire(const std::string &db_path)
     // implemented atop fcntl — a whole-file flock can shadow
     // SQLite's locks. A separate sidecar sidesteps the question.
     std::string lock_path = db_path + ".lock";
-    int fd = ::open(lock_path.c_str(),
-                    O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+#ifdef __APPLE__
+    const char *open_path = lock_path.c_str();
+#else
+    // The same bytes db_open gives sqlite3_open, for the same reason:
+    // wx made the directory with its name in the locale charset,
+    // which under a legacy locale is not the UTF-8 db_path. Identity
+    // under a UTF-8 or C locale.
+    wxCharBuffer native = wxString::FromUTF8(lock_path).fn_str();
+    const char *open_path = native.length() ? native.data()
+                                            : lock_path.c_str();
+#endif
+    int fd = ::open(open_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) {
         // Can't even create: permit run.
         warning_ = "cannot create " + lock_path + ": " +
