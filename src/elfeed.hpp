@@ -370,7 +370,8 @@ int64_t db_tag_mark_read(Elfeed *app, const std::string &tag);
 // only the DB: callers must requery app->entries.
 int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 // Empty the image cache and VACUUM the DB. Returns approximate
-// bytes freed (file-size delta before → after). Blocks on the
+// bytes freed (file-size delta before → after), or -1 after logging
+// if VACUUM failed (the image cache is gone either way). Blocks on the
 // UI thread while running — VACUUM rebuilds the whole file, so
 // call under a wxBusyInfo for visible feedback.
 int64_t db_reclaim_space(Elfeed *app);

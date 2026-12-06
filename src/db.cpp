@@ -171,6 +171,17 @@ void db_open(Elfeed *app)
     }
 
     sqlite3_exec(app->db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
+    // The bundled SQLite defaults to NORMAL in WAL mode
+    // (SQLITE_DEFAULT_WAL_SYNCHRONOUS=1), but a DEPS=LOCAL system
+    // library defaults to FULL and fsyncs on every commit, which
+    // makes per-entry tag writes crawl. NORMAL in WAL mode can lose
+    // the last commits on power loss but never corrupts.
+    sqlite3_exec(app->db, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
+    // SQLite never shrinks the WAL on its own, so after a VACUUM or a
+    // classic import it would otherwise stay as large as the biggest
+    // transaction until exit.
+    sqlite3_exec(app->db, "PRAGMA journal_size_limit=67108864",
+                 nullptr, nullptr, nullptr);
     sqlite3_exec(app->db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
 
     char *err = nullptr;
@@ -946,7 +957,21 @@ int64_t db_reclaim_space(Elfeed *app)
     // recomputes indexes, and truncates the trailing freelist.
     // Holds a write lock for the duration. Caller must not have
     // any in-flight prepared statements on the connection.
-    sqlite3_exec(app->db, "VACUUM", nullptr, nullptr, nullptr);
+    char *err = nullptr;
+    if (sqlite3_exec(app->db, "VACUUM", nullptr, nullptr, &err)
+        != SQLITE_OK) {
+        // Most likely SQLITE_FULL: VACUUM needs room for a temporary
+        // copy of the whole database.
+        elfeed_log(app, LOG_ERROR, "Reclaim space: %s",
+                   err ? err : sqlite3_errmsg(app->db));
+        sqlite3_free(err);
+        return -1;
+    }
+    // In WAL mode VACUUM writes every page through the WAL, and the
+    // checkpoint copies them back without shrinking the WAL, which
+    // would leave a -wal file as large as the database until exit.
+    sqlite3_exec(app->db, "PRAGMA wal_checkpoint(TRUNCATE)",
+                 nullptr, nullptr, nullptr);
 
     int64_t after = db_size();
     return before > after ? before - after : 0;
