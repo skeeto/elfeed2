@@ -71,10 +71,11 @@ public:
         // a redirect to a different URL. Empty means "no redirect".
         std::string canonical_url;
         double updated;
-        // Unread entries under url plus canonical_url.
+        // Unread entries stored under url.
         int64_t unread;
         // The "(all feeds)" pseudo-row, always rows_[0]. Its url is
-        // empty and unread is the sum over the real rows.
+        // empty and unread counts every unread entry, subscribed or
+        // not.
         bool all = false;
         // A category header pseudo-row: url is empty, title is the
         // tag, and unread counts unread entries carrying the tag.

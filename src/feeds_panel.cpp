@@ -356,9 +356,46 @@ void FeedsPanel::toggle_grouped()
     refresh();
 }
 
+// Entries are stored under the configured URL only (parse_feed gets
+// the subscription URL, and refetches never rewrite feed_url), so a
+// redirect's canonical_url keys nothing of this feed's. If another
+// subscription is configured at that URL, the entries there are its.
+static int64_t unread_for(
+    const std::unordered_map<std::string, int64_t> &unread,
+    const FeedsPanel::Row &r)
+{
+    auto it = unread.find(r.url);
+    return it != unread.end() ? it->second : 0;
+}
+
+// Unread total for "(all feeds)": every unread entry, including those
+// of feeds no longer (or never) in the config, such as the welcome
+// entry and classic-import feeds. Picking the row lists those too,
+// so a sum over the visible rows would undercount.
+static int64_t total_unread(
+    const std::unordered_map<std::string, int64_t> &unread)
+{
+    int64_t n = 0;
+    for (auto &kv : unread) n += kv.second;
+    return n;
+}
+
 void FeedsPanel::mark_all_read(Row r)
 {
     auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    // Recount rather than trust r.unread: it was copied before the
+    // popup menu, and wakes during the menu can store new entries
+    // that the gate and the confirmation should both see.
+    if (r.header) {
+        std::unordered_map<std::string, int64_t> tag_unread;
+        db_tag_unread_counts(app_, tag_unread);
+        auto it = tag_unread.find(r.category);
+        r.unread = it != tag_unread.end() ? it->second : 0;
+    } else {
+        std::unordered_map<std::string, int64_t> unread;
+        db_feed_unread_counts(app_, unread);
+        r.unread = unread_for(unread, r);
+    }
     if (r.unread <= 0) {
         if (frame) frame->flash_status("No unread entries");
         return;
@@ -376,7 +413,7 @@ void FeedsPanel::mark_all_read(Row r)
         return;
 
     int64_t n = r.header ? db_tag_mark_read(app_, r.category)
-                         : db_feed_mark_read(app_, r.url, r.canonical_url);
+                         : db_feed_mark_read(app_, r.url, std::string());
     if (frame) {
         frame->entries_changed();
         frame->flash_status(wxString::Format(
@@ -472,24 +509,6 @@ void FeedsPanel::reset_layout()
     refresh();
 }
 
-// Unlike Updated, sum both keys instead of falling back: entries
-// fetched before the redirect still sit under the configured URL,
-// and they're just as unread as the ones stored under canonical_url
-// since.
-static int64_t unread_for(
-    const std::unordered_map<std::string, int64_t> &unread,
-    const FeedsPanel::Row &r)
-{
-    int64_t n = 0;
-    auto it = unread.find(r.url);
-    if (it != unread.end()) n += it->second;
-    if (!r.canonical_url.empty()) {
-        it = unread.find(r.canonical_url);
-        if (it != unread.end()) n += it->second;
-    }
-    return n;
-}
-
 // Whether two rows are the same feed, header, or pseudo-row, across
 // rebuilds. A feed is its URL alone, so it stays selected even when
 // a config reload moves it to another category.
@@ -540,11 +559,10 @@ void FeedsPanel::refresh_counts()
     if (headers()) db_tag_unread_counts(app_, tag_unread);
 
     std::vector<unsigned> changed;
-    int64_t total = 0;
+    int64_t total = total_unread(unread);
     for (size_t i = 0; i < rows_.size(); i++) {
         if (rows_[i].all || rows_[i].header) continue;
         int64_t n = unread_for(unread, rows_[i]);
-        total += n;
         if (n != rows_[i].unread) {
             rows_[i].unread = n;
             changed.push_back((unsigned)i);
@@ -648,19 +666,14 @@ void FeedsPanel::refresh()
         r.title = (it != app_->feed_titles.end()) ? it->second : f.url;
         if (!f.canonical_url.empty() && f.canonical_url != f.url)
             r.canonical_url = f.canonical_url;
-        // Prefer the newest-entry date at the configured URL. Fall
-        // back to the canonical URL — after a feed redirects we save
-        // new entries keyed by canonical_url, so a recently-migrated
-        // feed's entries aren't findable at the configured URL.
+        // Keyed by the configured URL only; see unread_for.
         auto nit = newest.find(f.url);
-        if (nit == newest.end() && !f.canonical_url.empty())
-            nit = newest.find(f.canonical_url);
         r.updated = (nit != newest.end()) ? nit->second : 0.0;
         r.unread = unread_for(unread, r);
         if (grouping && !f.autotags.empty()) r.category = f.autotags[0];
-        rows_[0].unread += r.unread;
         rows_.push_back(std::move(r));
     }
+    rows_[0].unread = total_unread(unread);
 
     // When no feed has a tag, there is nothing to group by, and a
     // lone "(untagged)" header would only push every feed down.
@@ -685,6 +698,7 @@ void FeedsPanel::refresh()
     }
 
     apply_sort();
+
     model_->Reset((unsigned int)rows_.size());
     // New categories, or headers appearing or vanishing, change which
     // row the filter's `+tag` terms name, so the old selection can't
