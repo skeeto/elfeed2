@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <thread>
 #include <vector>
@@ -34,6 +36,17 @@ static constexpr size_t kInlineMaxBytes = 1 * 1024 * 1024;
 // Per-batch worker concurrency. 4 matches our fetch workers; beyond
 // that the benefit tapers off and publishers' CDNs dislike it.
 static constexpr size_t kMaxConcurrent = 4;
+
+// Seconds before a render re-queues an image whose fetch failed.
+// Long enough that the re-render showing the failure doesn't retry
+// immediately; short enough that reopening the entry later does.
+static constexpr int64_t kFailRetrySeconds = 60;
+
+// 1x1 transparent GIF standing in for images still being fetched.
+// GIF because wxInitAllImageHandlers always includes a decoder for it.
+static constexpr const char *kPlaceholderUri =
+    "data:image/gif;base64,"
+    "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 namespace {
 
@@ -271,40 +284,56 @@ size_t find_img(const std::string &s, size_t from)
     return std::string::npos;
 }
 
-// Extract the src="..." (or src='...') value from a complete <img>
-// tag. Returns empty string if not present.
-std::string extract_src(const std::string &tag)
+// Locate attribute `name` (lowercase, case-insensitive match) in a
+// complete tag, quoted or not. On success [*beg, *end) spans the value
+// without its quotes. A malformed first match (no value, unterminated
+// quote) counts as absent rather than scanning on.
+bool find_attr(const std::string &tag, const char *name,
+               size_t *beg, size_t *end)
 {
-    // Look for `src` as an attribute name. Scan char by char.
-    for (size_t i = 0; i + 3 < tag.size(); i++) {
-        if (!iequals_at(tag, i, "src", 3)) continue;
+    size_t n = std::strlen(name);
+    for (size_t i = 0; i + n < tag.size(); i++) {
+        if (!iequals_at(tag, i, name, n)) continue;
         // Must be preceded by whitespace / tag start and followed by
         // '=' or whitespace.
         if (i > 0) {
             char p = tag[i - 1];
-            if (!(std::isspace((unsigned char)p) || p == '<' || p == ' '))
+            if (!(std::isspace((unsigned char)p) || p == '<'))
                 continue;
         }
-        size_t j = i + 3;
+        size_t j = i + n;
         while (j < tag.size() && std::isspace((unsigned char)tag[j])) j++;
         if (j >= tag.size() || tag[j] != '=') continue;
         j++;
         while (j < tag.size() && std::isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size()) return {};
+        if (j >= tag.size()) return false;
         char q = tag[j];
         if (q == '"' || q == '\'') {
-            size_t end = tag.find(q, j + 1);
-            if (end == std::string::npos) return {};
-            return tag.substr(j + 1, end - (j + 1));
+            size_t e = tag.find(q, j + 1);
+            if (e == std::string::npos) return false;
+            *beg = j + 1;
+            *end = e;
+            return true;
         }
         // Unquoted attribute value — reads until whitespace or '>'.
-        size_t end = j;
-        while (end < tag.size() &&
-               !std::isspace((unsigned char)tag[end]) &&
-               tag[end] != '>') end++;
-        return tag.substr(j, end - j);
+        size_t e = j;
+        while (e < tag.size() &&
+               !std::isspace((unsigned char)tag[e]) &&
+               tag[e] != '>') e++;
+        *beg = j;
+        *end = e;
+        return true;
     }
-    return {};
+    return false;
+}
+
+// Extract the src value from a complete <img> tag. Returns empty
+// string if not present.
+std::string extract_src(const std::string &tag)
+{
+    size_t beg, end;
+    if (!find_attr(tag, "src", &beg, &end)) return {};
+    return tag.substr(beg, end - beg);
 }
 
 bool is_http_url(const std::string &s)
@@ -343,45 +372,44 @@ std::string format_bytes(size_t n)
     return buf;
 }
 
-// Replace the src="..." (or src='...') value in `tag` with `new_src`,
-// keeping the rest of the tag intact.
+// Replace the src value in `tag` with `new_src`, keeping the rest of
+// the tag intact.
 std::string replace_src(const std::string &tag, const std::string &new_src)
 {
-    // Same scan as extract_src; when we find the value, we splice.
-    for (size_t i = 0; i + 3 < tag.size(); i++) {
-        if (!iequals_at(tag, i, "src", 3)) continue;
-        if (i > 0) {
-            char p = tag[i - 1];
-            if (!(std::isspace((unsigned char)p) || p == '<' || p == ' '))
-                continue;
+    size_t beg, end;
+    if (!find_attr(tag, "src", &beg, &end)) return tag;
+    std::string out;
+    out.reserve(tag.size() + new_src.size());
+    out.append(tag, 0, beg);
+    out.append(new_src);
+    out.append(tag, end, std::string::npos);
+    return out;
+}
+
+// Build the stand-in tag for an image still being fetched.
+std::string placeholder_tag(const std::string &tag)
+{
+    std::string out = replace_src(tag, kPlaceholderUri);
+    // wxHtmlImageCell derives a percent width's height from the
+    // bitmap's aspect ratio unless HEIGHT parses as an integer, so a
+    // 1x1 pixel at width="100%" would reserve a blank square as tall
+    // as the pane is wide, then collapse when the real image lands.
+    // Pin it to one pixel. Inserted first so it shadows an unusable
+    // HEIGHT (e.g. "auto"), since wx takes the first duplicate.
+    size_t wb, we, hb, he;
+    if (find_attr(out, "width", &wb, &we) &&
+        out.find('%', wb) < we) {
+        bool int_height = false;
+        if (find_attr(out, "height", &hb, &he) && he > hb) {
+            std::string h = out.substr(hb, he - hb);
+            char *e;
+            std::strtol(h.c_str(), &e, 10);
+            int_height = e != h.c_str() && *e == 0;
         }
-        size_t j = i + 3;
-        while (j < tag.size() && std::isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size() || tag[j] != '=') continue;
-        j++;
-        while (j < tag.size() && std::isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size()) return tag;
-        char q = tag[j];
-        size_t val_start, val_end;
-        if (q == '"' || q == '\'') {
-            val_start = j + 1;
-            val_end = tag.find(q, val_start);
-            if (val_end == std::string::npos) return tag;
-        } else {
-            val_start = j;
-            val_end = val_start;
-            while (val_end < tag.size() &&
-                   !std::isspace((unsigned char)tag[val_end]) &&
-                   tag[val_end] != '>') val_end++;
-        }
-        std::string out;
-        out.reserve(tag.size() + new_src.size());
-        out.append(tag, 0, val_start);
-        out.append(new_src);
-        out.append(tag, val_end, std::string::npos);
-        return out;
+        if (!int_height)
+            out.insert(4, " height=\"1\"");  // after "<img"
     }
-    return tag;
+    return out;
 }
 
 } // namespace
@@ -393,6 +421,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html)
     std::string out;
     out.reserve(html.size());
     std::vector<std::string> to_fetch;
+    int64_t now = time(nullptr);
 
     size_t i = 0;
     while (i < html.size()) {
@@ -431,10 +460,26 @@ std::string image_cache_inline(Elfeed *app, const std::string &html)
                     out.append(replace_src(tag,
                         make_data_uri(mime, bytes)));
                 }
+            } else if (auto f = app->image_failed.find(src);
+                       f != app->image_failed.end()) {
+                // A blank placeholder would hide this image for good,
+                // so say what happened and link the original. Retry
+                // once the failure is a little stale, so a transient
+                // error doesn't stick for the session, but not from
+                // the re-render the failure itself triggered, which
+                // would fetch every failing URL twice back to back.
+                out.append("<a href=\"");
+                out.append(src);
+                out.append("\">[Image unavailable]</a>");
+                if (now - f->second >= kFailRetrySeconds)
+                    to_fetch.push_back(src);
             } else {
-                // Miss: leave the original tag (renders broken) and
-                // queue a fetch; the UI will re-render on landing.
-                out.append(tag);
+                // Miss: wxHtmlWindow can't load http(s) itself and
+                // would draw its red-X broken-image icon, which reads
+                // as an error while the fetch is merely pending. A
+                // transparent pixel keeps any width/height attributes
+                // reserving layout space until the re-render lands.
+                out.append(placeholder_tag(tag));
                 to_fetch.push_back(src);
             }
         } else {
@@ -458,9 +503,19 @@ bool image_cache_process_results(Elfeed *app)
         drained.swap(app->image_inbox);
     }
     bool any = false;
+    int64_t now = time(nullptr);
     for (auto &item : drained) {
-        if (item.mime.empty() || item.bytes.empty())
-            continue;  // fetch failed; don't cache the miss
+        if (item.mime.empty() || item.bytes.empty()) {
+            // Don't cache the miss, but re-render the first time it
+            // fails so the placeholder becomes a visible link. A
+            // failed retry only refreshes the timestamp: the link is
+            // already showing.
+            auto [it, fresh] = app->image_failed.try_emplace(item.url, now);
+            it->second = now;
+            if (fresh) any = true;
+            continue;
+        }
+        app->image_failed.erase(item.url);
         cache_put(app, item.url, item.mime, item.bytes);
         any = true;
     }

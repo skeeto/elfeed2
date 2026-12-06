@@ -633,7 +633,7 @@ void MainFrame::on_wake(wxThreadEvent &)
     // Drain the inline-image inbox: worker threads push downloaded
     // bytes, we write them to the cache table, and if anything
     // landed, re-render the preview pane so the new data: URIs
-    // replace the broken <img> boxes. Skip the re-render when
+    // replace the placeholders. Skip the re-render when
     // the pane is hidden; reopening it does a fresh render from
     // scratch (toggle_pane path) that naturally picks up
     // whatever's in the cache by then.

@@ -259,6 +259,11 @@ struct Elfeed {
     // URLs with an in-flight worker; dedupes concurrent fetch requests
     // so opening two entries that share an image doesn't double-fetch.
     std::unordered_set<std::string> image_in_flight;
+    // URL -> time(nullptr) of its latest failed fetch, so the preview
+    // pane shows a link rather than an invisible placeholder forever,
+    // and retries are rate-limited. Session-only and UI thread only;
+    // worker results reach it via image_inbox.
+    std::unordered_map<std::string, int64_t> image_failed;
 
     // Log
     std::mutex log_mutex;
