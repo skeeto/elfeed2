@@ -16,10 +16,12 @@
 #include <wx/clipbrd.h>
 #include <wx/dialog.h>
 #include <wx/display.h>
+#include <wx/file.h>
 #include <wx/filedlg.h>
 #include <wx/filename.h>
 #include <wx/hyperlink.h>
 #include <wx/icon.h>
+#include <wx/log.h>
 #include <wx/menu.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
@@ -40,6 +42,7 @@ enum {
     ID_ReloadConfig,
     ID_EditConfig,
     ID_ShowConfig,
+    ID_Subscribe,
     ID_ReclaimSpace,
     ID_DownloadURL,
     ID_ToggleFeeds,
@@ -210,6 +213,8 @@ void MainFrame::build_menus()
     m_elfeed->Append(ID_ReloadConfig, "&Reload Config\tCtrl+Shift+R");
     m_elfeed->Append(ID_EditConfig, wxT("&Edit Config…"));
     m_elfeed->Append(ID_ShowConfig, "&Show Config File");
+    // &S is Show Config File's, so B for the mnemonic.
+    m_elfeed->Append(ID_Subscribe, wxT("Su&bscribe to Feed…"));
     // Download &URL... — `U` mnemonic so we don't collide with the
     // `D` that's already in "Reclaim &Disk Space…" below. The
     // menu accelerator is Ctrl+Shift+D; the bare `p` key also
@@ -411,6 +416,7 @@ void MainFrame::bind_events()
     Bind(wxEVT_MENU, &MainFrame::on_reload_config,    this, ID_ReloadConfig);
     Bind(wxEVT_MENU, &MainFrame::on_edit_config,      this, ID_EditConfig);
     Bind(wxEVT_MENU, &MainFrame::on_show_config,      this, ID_ShowConfig);
+    Bind(wxEVT_MENU, &MainFrame::on_subscribe,        this, ID_Subscribe);
     Bind(wxEVT_MENU, &MainFrame::on_import_classic,   this, ID_ImportClassic);
     Bind(wxEVT_MENU, &MainFrame::on_reclaim_space,    this, ID_ReclaimSpace);
     Bind(wxEVT_MENU,
@@ -862,6 +868,161 @@ void MainFrame::on_show_config(wxCommandEvent &)
         return;
     }
     reveal_in_file_manager(app_->config_path);
+}
+
+// Why `url` can't be subscribed as typed, or nullptr if it can. The
+// URL becomes a line of a line-oriented config file, so anything the
+// parser would split or reinterpret must be refused: whitespace ends
+// the token, a newline would start a new directive, and the
+// tokenizer's per-byte isspace makes non-ASCII bytes locale-
+// dependent. Pasted URLs are percent-encoded anyway.
+static const char *subscribe_url_error(const std::string &url)
+{
+    for (unsigned char c : url)
+        if (c <= ' ' || c >= 0x7f)
+            return "The URL must not contain spaces, control characters, "
+                   "or non-ASCII characters (percent-encode them).";
+    std::string scheme = url.substr(0, url.find("://"));
+    for (auto &c : scheme) c = (char)std::tolower((unsigned char)c);
+    if (url.find("://") == std::string::npos ||
+        (scheme != "http" && scheme != "https"))
+        return "The URL must start with http:// or https://.";
+    return nullptr;
+}
+
+void MainFrame::on_subscribe(wxCommandEvent &)
+{
+    // Unlike Download URL, only prefill a URL we'd accept: a wrong
+    // guess here becomes a config line if the user just hits Enter.
+    wxString initial;
+    if (wxTheClipboard->Open()) {
+        if (wxTheClipboard->IsSupported(wxDF_UNICODETEXT) ||
+            wxTheClipboard->IsSupported(wxDF_TEXT)) {
+            wxTextDataObject data;
+            if (wxTheClipboard->GetData(data)) {
+                wxString cb = data.GetText();
+                cb.Trim(true).Trim(false);
+                if (!subscribe_url_error(cb.utf8_string())) initial = cb;
+            }
+        }
+        wxTheClipboard->Close();
+    }
+
+    wxTextEntryDialog dlg(
+        this,
+        wxT("Feed URL to append to the config file:"),
+        wxT("Subscribe to Feed"),
+        initial,
+        wxOK | wxCANCEL);
+    dlg.SetSize(FromDIP(wxSize(560, -1)));
+    dlg.CentreOnParent();
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    wxString wurl = dlg.GetValue();
+    wurl.Trim(true).Trim(false);
+    if (wurl.empty()) return;
+    std::string url = wurl.utf8_string();
+    if (const char *err = subscribe_url_error(url)) {
+        wxMessageBox(err, wxT("Subscribe to Feed"),
+                     wxOK | wxICON_WARNING, this);
+        return;
+    }
+    // httplib only parses lower-case schemes; "HTTPS://host" would be
+    // taken as a bare hostname and never fetch on POSIX. Lower case is
+    // the canonical form anyway, which also makes the duplicate check
+    // below catch "HTTPS://x" against an existing "https://x".
+    for (size_t i = 0, n = url.find("://"); i < n; i++)
+        url[i] = (char)std::tolower((unsigned char)url[i]);
+    wurl = wxString::FromUTF8(url);
+
+    // canonical_url too: subscribing to the old address of a feed
+    // that has since redirected would fetch the same entries twice.
+    for (auto &f : app_->feeds) {
+        if (f.url == url || f.canonical_url == url) {
+            flash_status(wxString::Format(
+                "Already subscribed to %s", wxString::FromUTF8(f.url)));
+            return;
+        }
+    }
+
+    wxString p = wxString::FromUTF8(app_->config_path);
+    if (!wxFileName::FileExists(p)) {
+        wxFileName::Mkdir(wxFileName(p).GetPath(), wxS_DIR_DEFAULT,
+                          wxPATH_MKDIR_FULL);
+        if (!config_write_sample(app_->config_path)) {
+            wxMessageBox(wxString::Format("Could not create %s", p),
+                         wxT("Subscribe to Feed"),
+                         wxOK | wxICON_ERROR, this);
+            return;
+        }
+    }
+
+    // Append only, never rewrite: the file is hand-maintained, and a
+    // read-modify-write would race the user's editor and could lose
+    // their formatting or unsaved-elsewhere edits. A URL line opens a
+    // fresh stanza in config_load, so whatever stanza ends the file
+    // keeps its directives. The new line must not be glued onto a
+    // final line lacking its newline, and it copies the file's CRLF
+    // convention so Notepad users don't end up with mixed endings.
+    bool appended;
+    {
+        wxLogNull no_log;  // wxFile reports failures as popups otherwise
+        std::string prefix;
+        std::string eol = "\n";
+        wxFile in(p, wxFile::read);
+        wxFileOffset len = in.IsOpened() ? in.Length() : 0;
+        if (len > 0) {
+            char tail[2] = {0, 0};
+            int n = len >= 2 ? 2 : 1;
+            in.Seek(-n, wxFromEnd);
+            if (in.Read(tail + 2 - n, n) == (ssize_t)n) {
+                if (tail[0] == '\r' && tail[1] == '\n') eol = "\r\n";
+                if (tail[1] != '\n') prefix = eol;
+            }
+            prefix += eol;  // blank separator line for readability
+        }
+        in.Close();
+        std::string text = prefix + url + eol;
+        wxFile out(p, wxFile::write_append);
+        appended = out.IsOpened() &&
+                   out.Write(text.data(), text.size()) == text.size() &&
+                   out.Close();
+    }
+    if (!appended) {
+        wxMessageBox(wxString::Format("Could not append to %s", p),
+                     wxT("Subscribe to Feed"), wxOK | wxICON_ERROR, this);
+        return;
+    }
+
+    wxCommandEvent reload;
+    on_reload_config(reload);
+
+    bool found = false;
+    for (auto &f : app_->feeds) found = found || f.url == url;
+    if (!found) {
+        // Written but not parsed back, e.g. the file is unreadable
+        // or an encoding problem made wxTextFile drop it.
+        wxMessageBox(wxString::Format(
+                         "Appended %s to %s, but the reloaded config "
+                         "does not list it.", wurl, p),
+                     wxT("Subscribe to Feed"), wxOK | wxICON_WARNING, this);
+        return;
+    }
+
+    // fetch_all rather than a single-feed fetch: there is no per-feed
+    // entry point, and a partial batch would stamp last_fetch as if
+    // every feed had been checked. Unchanged feeds cost a conditional
+    // request each. A batch already in flight was queued before this
+    // feed existed, so it waits for the next fetch.
+    if (!app_->fetch_running.load()) {
+        fetch_all(app_);
+        update_status();
+        flash_status(wxString::Format("Subscribed to %s", wurl));
+    } else {
+        flash_status(wxString::Format(
+            "Subscribed to %s; it will be fetched on the next Fetch All",
+            wurl));
+    }
 }
 
 void MainFrame::on_import_classic(wxCommandEvent &)

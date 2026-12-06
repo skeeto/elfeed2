@@ -13,7 +13,8 @@ hand-written configuration file. On the first run without a configuration,
 Elfeed2 installs a sample configuration to get you started. Update it with
 your favorite text editor: Elfeed > Edit Config opens it in your text
 editor, Show Config File reveals it in the file manager, and Reload Config
-applies your changes without restarting.
+applies your changes without restarting. Subscribe to Feed appends a feed
+URL to the end of the configuration, reloads it, and fetches.
 
 [Input and ideas are welcome][discussion] as the UI takes shape.
 

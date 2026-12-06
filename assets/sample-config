@@ -110,6 +110,9 @@ alias reddit         https://old.reddit.com/r/{}/.rss
 #   `tag TAG ...`  applies one or more tags to every entry from
 #                  this feed (repeatable)
 #
+# Elfeed → Subscribe to Feed… appends a bare URL line to the end of
+# this file; add a title or tags beneath it afterward if you like.
+#
 # A few examples to get you started; replace with your own feeds:
 
 https://nullprogram.com/feed/
