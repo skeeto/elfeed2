@@ -595,6 +595,70 @@ static bool icontains(const std::string &hay, const std::string &needle)
 // the in-memory path.
 static const size_t max_feed_in = 4;
 
+// Picks the must_have tag to drive db_query_entries' scan through
+// idx_tag, or nullptr to keep walking the date index. Costs are rows
+// touched: the date walk visits every entry in the date range, or
+// with a cap and matches spread evenly through it, about
+// cap * range / tagged; the tag drive visits each tagged entry, at
+// several times the price per row (two index seeks, a table read and
+// a sort). Both counts are LIMITed, so the probes stay well under a
+// millisecond or two even at 300k entries.
+static const std::string *pick_drive_tag(Elfeed *app, const Filter &filter,
+                                         int limit)
+{
+    const int64_t max_tagged = 5000;  // above this, sorting them all loses
+    const int64_t tag_row_cost = 4;
+    const int64_t max_range_probe = 100000;
+
+    auto count = [app](const char *sql, const std::vector<double> &nums,
+                       const std::string *text, int64_t cap) -> int64_t {
+        Stmt s;
+        if (sqlite3_prepare_v2(app->db, sql, -1, &s.p, nullptr) != SQLITE_OK)
+            return -1;
+        int i = 1;
+        if (text)
+            sqlite3_bind_text(s, i++, text->c_str(), -1, SQLITE_TRANSIENT);
+        for (double d : nums) sqlite3_bind_double(s, i++, d);
+        sqlite3_bind_int64(s, i, cap);
+        return sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : -1;
+    };
+
+    const std::string *best = nullptr;
+    int64_t tagged = max_tagged + 1;
+    for (auto &tag : filter.must_have) {
+        int64_t n = count("SELECT count(*) FROM (SELECT 1 FROM entry_tag"
+                          " WHERE tag=? LIMIT ?)", {}, &tag, max_tagged + 1);
+        if (n >= 0 && n < tagged) {
+            best = &tag;
+            tagged = n;
+        }
+    }
+    if (!best) return nullptr;
+    if (tagged == 0) return best;  // nothing matches; skip the date walk
+
+    // The date walk costs more than the tag drive once the range holds
+    // more than `need` entries.
+    double frac = (limit > 0 && limit < tagged) ? (double)limit / tagged : 1;
+    double need = (double)(tag_row_cost * tagged) / frac;
+    if (need >= (double)max_range_probe) return nullptr;
+
+    std::string sql = "SELECT count(*) FROM (SELECT 1 FROM entry e";
+    std::vector<double> nums;
+    time_t now = time(nullptr);
+    if (filter.after > 0) {
+        sql += " WHERE e.date >= ?";
+        nums.push_back((double)now - filter.after);
+    }
+    if (filter.before > 0) {
+        sql += nums.empty() ? " WHERE" : " AND";
+        sql += " e.date <= ?";
+        nums.push_back((double)now - filter.before);
+    }
+    sql += " LIMIT ?)";
+    int64_t range = count(sql.c_str(), nums, nullptr, (int64_t)need + 1);
+    return range > (int64_t)need ? best : nullptr;
+}
+
 void db_query_entries(Elfeed *app, const Filter &filter,
                       std::vector<Entry> &out,
                       int default_limit,
@@ -750,6 +814,11 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     std::vector<std::string> where;
     std::vector<Bind> binds;
 
+    // Explicit `#N` in the filter wins; otherwise fall back to
+    // the caller's viewport-derived default (0 = unlimited).
+    int effective_limit =
+        filter.limit > 0 ? filter.limit : default_limit;
+
     // FTS MATCH goes first in the WHERE so the planner uses the
     // full-text index as the driving table. Bare table name is
     // required on the LHS — see the comment on the JOIN above
@@ -785,7 +854,28 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // in a tag would otherwise break the prepared statement
     // (e.g. an autotag like `o'connor`) and a `' OR '1'='1`-shape
     // input would change the WHERE's logical structure.
+    //
+    // A must_have tag can instead drive the scan through idx_tag. The
+    // EXISTS form walks the date index and probes entry_tag once per
+    // entry in the date range, however few carry the tag, so `+unread`
+    // with no @age probes every entry. Driving from the tag reads only
+    // the tagged entries but must sort them all before the first row,
+    // which loses badly when a cap would stop the date walk early. So
+    // count the sparsest tag's rows and the date range's entries (both
+    // cheap covering-index probes, each bounded) and pick by estimated
+    // rows touched. Skipped for FTS and a feed list, whose own index
+    // already narrows the scan, and CROSS JOIN pins the join order.
+    const std::string *drive_tag = nullptr;
+    if (!filter.must_have.empty() && !use_fts && !feeds_in_sql)
+        drive_tag = pick_drive_tag(app, filter, effective_limit);
+    if (drive_tag) {
+        sql = " FROM entry_tag t0 CROSS JOIN entry e"
+              " ON e.namespace=t0.namespace AND e.id=t0.entry_id";
+        where.insert(where.begin(), "t0.tag=?");
+        binds.insert(binds.begin(), Bind{true, 0, *drive_tag});
+    }
     for (auto &tag : filter.must_have) {
+        if (&tag == drive_tag) continue;
         where.push_back(
             "EXISTS (SELECT 1 FROM entry_tag t WHERE"
             " t.namespace=e.namespace AND t.entry_id=e.id AND"
@@ -812,18 +902,13 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // feed idx_entry_feed_date, drives the scan and rows stream in
     // display order. ASC is a reverse scan, which yields the
     // tiebreak columns descending, so SQLite adds a sorter for each
-    // run of equal dates; rows still stream. The FTS path and a list
-    // of several feeds sort every candidate before the first row in
-    // either direction.
+    // run of equal dates; rows still stream. The FTS path, a list of
+    // several feeds and a tag-driven scan sort every candidate before
+    // the first row in either direction.
     const char *order = ascending
         ? " ORDER BY e.date ASC, e.namespace, e.id"
         : " ORDER BY e.date DESC, e.namespace, e.id";
     sql += order;
-
-    // Explicit `#N` in the filter wins; otherwise fall back to
-    // the caller's viewport-derived default (0 = unlimited).
-    int effective_limit =
-        filter.limit > 0 ? filter.limit : default_limit;
 
     // Where rows stream, the cap is enforced by stopping the step
     // loop below once enough rows pass, which is as cheap as a SQL
@@ -842,7 +927,8 @@ void db_query_entries(Elfeed *app, const Filter &filter,
                        !regex_not_matches.empty() ||
                        (!filter.feeds.empty() && !feeds_in_sql) ||
                        !filter.not_feeds.empty();
-    bool sorts = use_fts || (feeds_in_sql && feed_in.size() > 1);
+    bool sorts = use_fts || drive_tag ||
+                 (feeds_in_sql && feed_in.size() > 1);
     if (effective_limit > 0 && sorts && !post_filter)
         sql = std::string(columns) +
               " FROM entry e WHERE e.rowid IN (SELECT e.rowid" + sql +
