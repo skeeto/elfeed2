@@ -1389,6 +1389,16 @@ void MainFrame::on_reclaim_space(wxCommandEvent &)
         // busy indicator so the user knows we're working, not
         // hung. Scope limits the indicator to the call.
         wxBusyInfo busy(wxT("Reclaiming disk space…"), this);
+        // wxBusyInfo never runs the event loop, and on Wayland its
+        // window gets no buffer until the loop handles the configure
+        // and frame-clock paint, so without a yield VACUUM blocks
+        // with nothing on screen. UI-category events only, with the
+        // other windows disabled, so no input, menu command or on_wake
+        // (a pending wx event) runs re-entrantly here. Timers are
+        // GLib/CFRunLoop sources that GTK and macOS dispatch
+        // unfiltered, so ours may fire, which is safe because no
+        // transaction is open yet and each runs to completion.
+        wxTheApp->SafeYieldFor(nullptr, wxEVT_CATEGORY_UI);
         saved = db_reclaim_space(app_);
     }
 
