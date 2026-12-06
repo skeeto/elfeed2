@@ -13,9 +13,13 @@
 //   #s(elfeed-feed  ID URL TITLE AUTHOR META)
 //   #s(elfeed-entry ID TITLE LINK DATE CONTENT CONTENT-TYPE ENCLOSURES TAGS FEED-ID META)
 //
+// Version 4 files put an empty dummy index (string :version) in front
+// of the real one (integer :version), so every top-level form is
+// examined and the one with an integer version wins.
+//
 // We only parse the subset of Emacs Lisp needed to handle this file:
 // symbols (`nil`, `foo`, `:keyword`, with backslash escapes), strings
-// ("..."), integers/floats, lists
+// ("..." with octal raw-byte escapes), integers/floats, lists
 // `(a b c)`, dotted lists `(a . b)` / `(a b . c)`, hash tables /
 // cl-structs `#s(...)`, vectors `[...]`, and reader label forms
 // `#NUM=...` / `#NUM#` (labels are not resolved; print-circle is off
@@ -24,10 +28,12 @@
 // `##`) are accepted and discarded so stray third-party meta can't
 // abort the import.
 //
-// To keep memory reasonable on large indexes (tens of MB), we stream:
-// the top-level plist is parsed, but within :feeds and :entries we
-// walk the `data (...)` list key-by-key, extracting one Feed/Entry at
-// a time and dropping the parsed Value after each.
+// Memory: the file is read into one buffer, but the index itself is
+// not materialized. The top-level plist is walked key by key; within
+// :feeds and :entries the hash table's `data (...)` list is read one
+// key/value pair at a time, written to the database, and dropped.
+// :index and every other unused value are passed over by skip(),
+// which only balances brackets and allocates nothing.
 
 #include "elfeed_import.hpp"
 
@@ -41,9 +47,11 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <variant>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include <sqlite3.h>
 #include <wx/ffile.h>
 
 namespace {
@@ -333,6 +341,8 @@ private:
         return nullptr;
     }
 
+    static bool is_octal(char c) { return c >= '0' && c <= '7'; }
+
     ValuePtr read_string()
     {
         ++src_;  // opening "
@@ -344,6 +354,18 @@ private:
             if (c == '"') return v;
             if (c == '\\' && src_ < end_) {
                 char e = *src_++;
+                if (is_octal(e)) {
+                    // prin1 writes a raw byte (from a feed classic
+                    // couldn't decode as UTF-8) as \NNN. Emit the byte
+                    // itself: entry IDs must match what a refetch of
+                    // the same malformed feed would produce. Display
+                    // fields are repaired later by fix_utf8().
+                    int n = e - '0';
+                    for (int k = 0; k < 2 && src_ < end_ && is_octal(*src_); k++)
+                        n = n * 8 + (*src_++ - '0');
+                    out += (char)(unsigned char)n;
+                    continue;
+                }
                 switch (e) {
                 case 'n': out += '\n'; break;
                 case 't': out += '\t'; break;
@@ -617,6 +639,57 @@ static std::string symbol_name(const Value *v)
     return v->s;
 }
 
+// Length of the valid UTF-8 sequence at p, or 0 if there isn't one.
+static size_t utf8_seq_len(const unsigned char *p, size_t n)
+{
+    unsigned char c = p[0];
+    if (c < 0x80) return 1;
+    size_t len;
+    unsigned char lo = 0x80, hi = 0xbf;  // bounds for the second byte
+    if (c >= 0xc2 && c <= 0xdf) len = 2;
+    else if (c == 0xe0) { len = 3; lo = 0xa0; }
+    else if (c >= 0xe1 && c <= 0xec) len = 3;
+    else if (c == 0xed) { len = 3; hi = 0x9f; }
+    else if (c >= 0xee && c <= 0xef) len = 3;
+    else if (c == 0xf0) { len = 4; lo = 0x90; }
+    else if (c >= 0xf1 && c <= 0xf3) len = 4;
+    else if (c == 0xf4) { len = 4; hi = 0x8f; }
+    else return 0;
+    if (n < len || p[1] < lo || p[1] > hi) return 0;
+    for (size_t k = 2; k < len; k++)
+        if ((p[k] & 0xc0) != 0x80) return 0;
+    return len;
+}
+
+// Raw bytes from octal escapes make strings invalid UTF-8, which wx
+// turns into an empty wxString. For text the user reads (titles,
+// author names), reinterpret each stray byte as Latin-1, which is
+// almost always what the publisher meant ("Caf\351" -> "Café").
+static std::string fix_utf8(std::string s)
+{
+    const unsigned char *p = (const unsigned char *)s.data();
+    size_t n = s.size(), i = 0;
+    for (; i < n; ) {
+        size_t len = utf8_seq_len(p + i, n - i);
+        if (!len) break;
+        i += len;
+    }
+    if (i == n) return s;
+    std::string out(s, 0, i);
+    while (i < n) {
+        size_t len = utf8_seq_len(p + i, n - i);
+        if (len) {
+            out.append(s, i, len);
+            i += len;
+        } else {
+            out += (char)(0xc0 | (p[i] >> 6));
+            out += (char)(0x80 | (p[i] & 0x3f));
+            i++;
+        }
+    }
+    return out;
+}
+
 // Convert a classic `author` field (nil, a string, or a list of
 // `(:name ... :uri ...)` plists) into a flat display string. When
 // there are multiple, names are comma-joined.
@@ -653,7 +726,7 @@ static void extract_authors(const Value *meta, std::vector<Author> &out)
     for (auto &c : authors->children) {
         if (!c || c->type != Value::Type::List) continue;
         Author a;
-        if (const Value *n = c->get("name")) a.name = as_string(n);
+        if (const Value *n = c->get("name")) a.name = fix_utf8(as_string(n));
         if (const Value *e = c->get("email")) a.email = as_string(e);
         if (const Value *u = c->get("uri")) a.uri = as_string(u);
         if (!a.name.empty() || !a.email.empty() || !a.uri.empty())
@@ -661,25 +734,31 @@ static void extract_authors(const Value *meta, std::vector<Author> &out)
     }
 }
 
-static bool extract_feed(const Value *v, Feed &out)
+static bool extract_feed(const Value *key, const Value *v, Feed &out)
 {
     // #s(elfeed-feed ID URL TITLE AUTHOR META) — 5 fields.
     if (!v || v->type != Value::Type::Struct) return false;
     if (v->s != "elfeed-feed") return false;
     if (v->children.size() < 5) return false;
 
-    // Prefer URL (field 1); fall back to ID (field 0) if missing.
-    out.url = as_string(v->children[1].get());
-    if (out.url.empty()) out.url = as_string(v->children[0].get());
-    out.title = as_string(v->children[2].get());
-    out.author = flatten_author(v->children[3].get());
+    // Entries name their feed by feed-id, which is the ID slot and the
+    // hash key, so that is what the feed row must be keyed on for the
+    // entry.feed_url foreign key to hold. Stock classic sets URL == ID;
+    // the URL slot and the hash key are fallbacks for odd records.
+    out.url = as_string(v->children[0].get());
+    if (out.url.empty()) out.url = as_string(v->children[1].get());
+    if (out.url.empty()) out.url = as_string(key);
+    out.title = fix_utf8(as_string(v->children[2].get()));
+    out.author = fix_utf8(flatten_author(v->children[3].get()));
 
+    // :etag and :last-modified are deliberately not imported. They
+    // describe the last response classic saw, whose entry content we
+    // don't import, so sending them would make the first Elfeed2 fetch
+    // a 304 and those entries would never get content.
     const Value *meta = v->children[4].get();
     if (meta && meta->type == Value::Type::List) {
-        if (const Value *t = meta->get("etag"))
-            out.etag = as_string(t);
-        if (const Value *t = meta->get("last-modified"))
-            out.last_modified = as_string(t);
+        if (const Value *t = meta->get("title"))  // set-feed-title override
+            out.user_title = fix_utf8(as_string(t));
         if (const Value *t = meta->get("canonical-url"))
             out.canonical_url = as_string(t);
         if (const Value *t = meta->get("failures"))
@@ -708,10 +787,14 @@ static bool extract_entry(const Value *key, const Value *v, Entry &out)
     out.link         = as_string(v->children[2].get());
     out.date         = as_double(v->children[3].get());
     // children[4] is content: an elfeed-ref struct pointing at an
-    // external file. Per the user, we skip it.
-    out.content_type = symbol_name(v->children[5].get());
+    // external file. Per the user, we skip it. Classic stores nil
+    // content-type for non-HTML content; leave that empty (NULL).
+    const Value *ctype = v->children[5].get();
+    if (ctype && !ctype->is_nil())
+        out.content_type = symbol_name(ctype);
 
-    // Enclosures: list of (url type length) lists.
+    // Enclosures: list of (url type length) lists. Classic copies the
+    // length attribute out of the XML verbatim, so it is a string.
     const Value *encs = v->children[6].get();
     if (encs && encs->type == Value::Type::List) {
         for (auto &e : encs->children) {
@@ -723,7 +806,20 @@ static bool extract_entry(const Value *key, const Value *v, Entry &out)
                 enc.type = as_string(e->children[1].get());
             if (e->children.size() > 2) {
                 const Value *len = e->children[2].get();
-                if (len && len->type == Value::Type::Int) enc.length = len->i;
+                if (len && len->type == Value::Type::Int) {
+                    enc.length = len->i;
+                } else if (len && len->type == Value::Type::Float) {
+                    if (len->f > 0 && len->f < 9e18)
+                        enc.length = (int64_t)len->f;
+                } else if (len && len->type == Value::Type::String) {
+                    const char *s = len->s.c_str();
+                    while (*s == ' ' || *s == '\t') s++;
+                    char *end = nullptr;
+                    long long n = std::strtoll(s, &end, 10);
+                    while (end && (*end == ' ' || *end == '\t')) end++;
+                    if (end != s && end && *end == 0) enc.length = n;
+                }
+                if (enc.length < 0) enc.length = 0;
             }
             if (!enc.url.empty()) out.enclosures.push_back(std::move(enc));
         }
@@ -740,10 +836,374 @@ static bool extract_entry(const Value *key, const Value *v, Entry &out)
 
     out.feed_url = as_string(v->children[8].get());
 
-    // Meta may carry :authors and :categories.
-    extract_authors(v->children[9].get(), out.authors);
+    // Meta may carry :authors, :categories, and a :title override from
+    // elfeed-search-set-entry-title. The override wins, as it does in
+    // classic's search buffer; a refetch replaces it for entries the
+    // feed still serves, so it mostly matters for old entries.
+    const Value *meta = v->children[9].get();
+    extract_authors(meta, out.authors);
+    if (meta && meta->type == Value::Type::List) {
+        std::string t = as_string(meta->get("title"));
+        if (!t.empty()) out.title = std::move(t);
+    }
+    out.title = fix_utf8(std::move(out.title));
 
     return true;
+}
+
+// ---- Database writes -------------------------------------------------
+
+// The import has its own write path rather than db_update_feed and
+// db_add_entries, whose rules are made for refetches: they overwrite
+// feed metadata and entry content wholesale and drop tags of entries
+// that already exist. Here the classic record is history, and whatever
+// Elfeed2 already fetched is fresher. Everything runs in one
+// transaction, so a parse error late in the file leaves the database
+// untouched and a distro SQLite with synchronous=FULL syncs once.
+class Importer {
+public:
+    Importer(Elfeed *app, ImportStats &stats) : app_(app), stats_(stats)
+    {
+        for (auto &f : app->feeds) subscribed_.insert(f.url);
+    }
+
+    ~Importer()
+    {
+        for (sqlite3_stmt *s : stmts_) sqlite3_finalize(s);
+        if (in_txn_)
+            sqlite3_exec(app_->db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+
+    bool begin(std::string &err)
+    {
+        sqlite3 *db = app_->db;
+        if (!db) { err = "database is not open"; return false; }
+        if (sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            err = std::string("database: ") + sqlite3_errmsg(db);
+            return false;
+        }
+        in_txn_ = true;
+
+        // New feed rows get everything classic knows. On an existing
+        // row only empty title/author are filled in: the rest (and any
+        // validators) belong to Elfeed2's own fetches.
+        const char *feed_sql =
+            "INSERT INTO feed (url,title,author,canonical_url,failures,"
+            "last_update) VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(url) DO UPDATE SET"
+            " title=COALESCE(NULLIF(feed.title,''),excluded.title),"
+            " author=COALESCE(NULLIF(feed.author,''),excluded.author)";
+        const char *title_user_sql =
+            "UPDATE feed SET title_user=? WHERE url=?"
+            " AND (title_user IS NULL OR title_user='')";
+        const char *stub_sql = "INSERT OR IGNORE INTO feed (url) VALUES (?)";
+        const char *exists_sql =
+            "SELECT 1 FROM entry WHERE namespace=? AND id=?";
+        const char *entry_sql =
+            "INSERT INTO entry (namespace,id,feed_url,title,link,date,"
+            "content,content_type) VALUES (?,?,?,?,?,?,NULL,?)";
+        const char *tag_sql =
+            "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
+            " VALUES (?,?,?)";
+        const char *untag_sql =
+            "DELETE FROM entry_tag WHERE namespace=? AND entry_id=?"
+            " AND tag='unread'";
+        const char *author_sql =
+            "INSERT INTO entry_author (namespace,entry_id,seq,name,email,uri)"
+            " VALUES (?,?,?,?,?,?)";
+        const char *enc_sql =
+            "INSERT INTO entry_enclosure"
+            " (namespace,entry_id,seq,url,type,length) VALUES (?,?,?,?,?,?)";
+
+        if (!prep(feed_sql, &feed_) || !prep(title_user_sql, &title_user_) ||
+            !prep(stub_sql, &stub_) || !prep(exists_sql, &exists_) ||
+            !prep(entry_sql, &entry_) || !prep(tag_sql, &tag_) ||
+            !prep(untag_sql, &untag_) || !prep(author_sql, &author_) ||
+            !prep(enc_sql, &enc_)) {
+            err = std::string("database: ") + sqlite3_errmsg(db);
+            return false;
+        }
+        return true;
+    }
+
+    bool commit(std::string &err)
+    {
+        in_txn_ = false;
+        if (sqlite3_exec(app_->db, "COMMIT", nullptr, nullptr, nullptr)
+                != SQLITE_OK) {
+            err = std::string("database: ") + sqlite3_errmsg(app_->db);
+            sqlite3_exec(app_->db, "ROLLBACK", nullptr, nullptr, nullptr);
+            return false;
+        }
+        return true;
+    }
+
+    // One key/value pair from the :feeds or :entries hash table.
+    void add(bool is_feed, const Value *key, const Value *val)
+    {
+        if (is_feed) {
+            Feed f;
+            if (extract_feed(key, val, f)) {
+                write_feed(f);
+                stats_.feeds_imported++;
+            }
+        } else {
+            Entry e;
+            if (!extract_entry(key, val, e) || e.feed_url.empty()) {
+                stats_.entries_skipped++;
+                return;
+            }
+            write_entry(e);
+        }
+    }
+
+private:
+    bool prep(const char *sql, sqlite3_stmt **out)
+    {
+        if (sqlite3_prepare_v2(app_->db, sql, -1, out, nullptr) != SQLITE_OK)
+            return false;
+        stmts_.push_back(*out);
+        return true;
+    }
+
+    static void text(sqlite3_stmt *s, int i, const std::string &v)
+    {
+        sqlite3_bind_text(s, i, v.c_str(), (int)v.size(), SQLITE_TRANSIENT);
+    }
+
+    bool step(sqlite3_stmt *s, const char *what, const std::string &id)
+    {
+        int rc = sqlite3_step(s);
+        sqlite3_reset(s);
+        if (rc == SQLITE_DONE || rc == SQLITE_ROW) return true;
+        elfeed_log(app_, LOG_ERROR, "import %s [%s]: %s", what, id.c_str(),
+                   sqlite3_errmsg(app_->db));
+        return false;
+    }
+
+    void write_feed(const Feed &f)
+    {
+        known_feeds_.insert(f.url);
+        sqlite3_clear_bindings(feed_);
+        text(feed_, 1, f.url);
+        text(feed_, 2, f.title);
+        text(feed_, 3, f.author);
+        text(feed_, 4, f.canonical_url);
+        sqlite3_bind_int(feed_, 5, f.failures);
+        sqlite3_bind_double(feed_, 6, f.last_update);
+        if (!step(feed_, "feed", f.url)) return;
+
+        // Subscribed feeds take their title override from the config
+        // only: startup and Reload Config reset title_user for them, so
+        // an imported one would show until the next restart and vanish.
+        if (!f.user_title.empty() && !subscribed_.count(f.url)) {
+            text(title_user_, 1, f.user_title);
+            text(title_user_, 2, f.url);
+            step(title_user_, "feed title", f.url);
+        }
+    }
+
+    // Entries whose feed-id names no feed record would fail the
+    // entry.feed_url foreign key; give them a bare row instead of
+    // dropping them, the same row db_set_user_title creates.
+    void ensure_feed(const std::string &url)
+    {
+        if (!known_feeds_.insert(url).second) return;
+        text(stub_, 1, url);
+        step(stub_, "feed", url);
+    }
+
+    void write_entry(const Entry &e)
+    {
+        ensure_feed(e.feed_url);
+
+        text(exists_, 1, e.namespace_);
+        text(exists_, 2, e.id);
+        bool existed = sqlite3_step(exists_) == SQLITE_ROW;
+        sqlite3_reset(exists_);
+
+        if (existed) {
+            // Already fetched by Elfeed2: its content, authors and
+            // enclosures are newer than anything classic has, so only
+            // tags merge. Classic's tags are added, but `unread`
+            // survives only if both sides have it, so an entry read in
+            // either reader stays read.
+            bool unread = std::find(e.tags.begin(), e.tags.end(),
+                                    "unread") != e.tags.end();
+            if (!unread) {
+                text(untag_, 1, e.namespace_);
+                text(untag_, 2, e.id);
+                step(untag_, "tag", e.id);
+            }
+            for (auto &t : e.tags) {
+                if (t == "unread") continue;
+                add_tag(e, t);
+            }
+            stats_.entries_existing++;
+            stats_.entries_imported++;
+            return;
+        }
+
+        text(entry_, 1, e.namespace_);
+        text(entry_, 2, e.id);
+        text(entry_, 3, e.feed_url);
+        text(entry_, 4, e.title);
+        text(entry_, 5, e.link);
+        sqlite3_bind_double(entry_, 6, e.date);
+        if (e.content_type.empty())
+            sqlite3_bind_null(entry_, 7);
+        else
+            text(entry_, 7, e.content_type);
+        if (!step(entry_, "entry", e.id)) return;
+
+        for (auto &t : e.tags) add_tag(e, t);
+        for (size_t i = 0; i < e.authors.size(); i++) {
+            const Author &a = e.authors[i];
+            text(author_, 1, e.namespace_);
+            text(author_, 2, e.id);
+            sqlite3_bind_int(author_, 3, (int)i);
+            text(author_, 4, a.name);
+            text(author_, 5, a.email);
+            text(author_, 6, a.uri);
+            step(author_, "author", e.id);
+        }
+        for (size_t i = 0; i < e.enclosures.size(); i++) {
+            const Enclosure &enc = e.enclosures[i];
+            text(enc_, 1, e.namespace_);
+            text(enc_, 2, e.id);
+            sqlite3_bind_int(enc_, 3, (int)i);
+            text(enc_, 4, enc.url);
+            text(enc_, 5, enc.type);
+            sqlite3_bind_int64(enc_, 6, (sqlite3_int64)enc.length);
+            step(enc_, "enclosure", e.id);
+        }
+        stats_.entries_imported++;
+    }
+
+    void add_tag(const Entry &e, const std::string &tag)
+    {
+        text(tag_, 1, e.namespace_);
+        text(tag_, 2, e.id);
+        text(tag_, 3, tag);
+        step(tag_, "tag", e.id);
+    }
+
+    Elfeed *app_;
+    ImportStats &stats_;
+    bool in_txn_ = false;
+    std::unordered_set<std::string> subscribed_;
+    std::unordered_set<std::string> known_feeds_;
+    std::vector<sqlite3_stmt *> stmts_;
+    sqlite3_stmt *feed_ = nullptr, *title_user_ = nullptr, *stub_ = nullptr;
+    sqlite3_stmt *exists_ = nullptr, *entry_ = nullptr, *tag_ = nullptr;
+    sqlite3_stmt *untag_ = nullptr, *author_ = nullptr, *enc_ = nullptr;
+};
+
+// ---- Index walk ------------------------------------------------------
+
+// A :feeds / :entries value that was parsed whole (only when it comes
+// before :version, which classic never writes).
+static void walk_table_value(const Value *table, Importer &imp, bool is_feed)
+{
+    if (!table || table->type != Value::Type::Struct ||
+        table->s != "hash-table")
+        return;
+    // Struct children for a hash-table are the property list that
+    // follows the name; the pairs are the list after `data`.
+    const Value *data = nullptr;
+    for (size_t i = 0; i + 1 < table->children.size(); i++) {
+        if (table->children[i] && table->children[i]->is_symbol("data")) {
+            data = table->children[i + 1].get();
+            break;
+        }
+    }
+    if (!data || data->type != Value::Type::List) return;
+    for (size_t i = 0; i + 1 < data->children.size(); i += 2)
+        imp.add(is_feed, data->children[i].get(),
+                data->children[i + 1].get());
+}
+
+// Stream a :feeds / :entries value straight from the text, one pair at
+// a time. The header fields before `data` vary by Emacs version (size,
+// rehash-size, ... or just test), so they're skipped by name.
+static bool stream_table(Parser &p, Importer &imp, bool is_feed)
+{
+    if (!p.consume("#s(")) {
+        // Not the usual shape; parse it whole and let the type checks
+        // in walk_table_value decide.
+        ValuePtr v = p.read();
+        if (!v) return false;
+        walk_table_value(v.get(), imp, is_feed);
+        return true;
+    }
+    ValuePtr name = p.read();
+    if (!name) return false;
+    if (!name->is_symbol("hash-table")) return p.skip_rest_of_list();
+    for (;;) {
+        if (p.eof()) { p.set_error("unterminated list"); return false; }
+        if (p.consume(")")) return true;
+        ValuePtr k = p.read();
+        if (!k) return false;
+        if (!k->is_symbol("data") || !p.consume("(")) {
+            if (!p.skip()) return false;
+            continue;
+        }
+        for (;;) {
+            if (p.eof()) { p.set_error("unterminated list"); return false; }
+            if (p.consume(")")) break;
+            ValuePtr hk = p.read();
+            if (!hk) return false;
+            if (p.consume(")")) break;  // odd element count
+            ValuePtr hv = p.read();
+            if (!hv) return false;
+            imp.add(is_feed, hk.get(), hv.get());
+        }
+    }
+}
+
+// Walk one top-level list as a plist. Returns 1 if it was the real
+// index (integer :version) and was imported, 0 if it was something
+// else (the dummy index), -1 on a parse error.
+static int walk_index(Parser &p, Importer &imp)
+{
+    p.consume("(");
+    enum { UNKNOWN, REAL, OTHER } version = UNKNOWN;
+    std::vector<std::pair<bool, ValuePtr>> pending;
+    for (;;) {
+        if (p.eof()) { p.set_error("unterminated list"); return -1; }
+        if (p.consume(")")) break;
+        ValuePtr key = p.read();
+        if (!key) return -1;
+        if (version == OTHER) {
+            if (!p.skip()) return -1;
+            continue;
+        }
+        if (key->is_keyword("version")) {
+            ValuePtr v = p.read();
+            if (!v) return -1;
+            version = v->type == Value::Type::Int ? REAL : OTHER;
+            continue;
+        }
+        bool feeds = key->is_keyword("feeds");
+        if (!feeds && !key->is_keyword("entries")) {
+            if (!p.skip()) return -1;  // :index and anything else
+            continue;
+        }
+        if (version == REAL) {
+            if (!stream_table(p, imp, feeds)) return -1;
+        } else {
+            ValuePtr v = p.read();
+            if (!v) return -1;
+            pending.emplace_back(feeds, std::move(v));
+        }
+    }
+    if (version != REAL) return 0;
+    // Feeds first, so entries find their feed rows.
+    for (auto &[is_feed, v] : pending)
+        if (is_feed) walk_table_value(v.get(), imp, true);
+    for (auto &[is_feed, v] : pending)
+        if (!is_feed) walk_table_value(v.get(), imp, false);
+    return 1;
 }
 
 } // anonymous namespace
@@ -770,90 +1230,29 @@ ImportStats import_classic_elfeed(Elfeed *app, const std::string &path)
         return stats;
     }
 
-    Parser p(buf.data(), buf.size());
-
-    // There are two top-level forms: a "dummy" index for backwards
-    // compat and then the real index. The real one has the feeds and
-    // entries we want. Walk top-level forms; for each, check the
-    // :version field — if it's an integer, it's the real index.
-    ValuePtr real_index;
-    while (!p.eof()) {
-        auto v = p.read();
-        if (!v) { stats.error = "parse error: " + p.error(); return stats; }
-        if (v->type != Value::Type::List) continue;
-        const Value *ver = v->get("version");
-        if (ver && ver->type == Value::Type::Int) {
-            real_index = std::move(v);
-            break;
-        }
-    }
-    if (!real_index) {
-        stats.error = "no real index found in file";
+    auto fail = [&stats](std::string msg) {
+        // Everything was rolled back, so nothing was imported.
+        stats = ImportStats{};
+        stats.error = std::move(msg);
         return stats;
-    }
+    };
 
-    // --- Feeds ----------------------------------------------------
-    const Value *feeds = real_index->get("feeds");
-    if (feeds && feeds->type == Value::Type::Struct &&
-        feeds->s == "hash-table") {
-        // Struct children for a hash-table are the flat (k1 v1 k2 v2 ...)
-        // list that follows `data`. Find the `data` keyword/symbol in
-        // the struct's child sequence.
-        const Value *data = nullptr;
-        for (size_t i = 0; i + 1 < feeds->children.size(); i++) {
-            if (feeds->children[i] &&
-                feeds->children[i]->is_symbol("data")) {
-                data = feeds->children[i + 1].get();
-                break;
-            }
-        }
-        if (data && data->type == Value::Type::List) {
-            for (size_t i = 0; i + 1 < data->children.size(); i += 2) {
-                Feed feed;
-                if (!extract_feed(data->children[i + 1].get(), feed)) continue;
-                // The import only writes to the feed table — the set of
-                // feeds the user wants fetched is determined solely by
-                // the config file. Imported feeds become part of the
-                // historical record but are not auto-subscribed; if the
-                // user wants them refetched they add the URL to config.
-                db_update_feed(app, feed);
-                stats.feeds_imported++;
-            }
-        }
-    }
+    std::string err;
+    Importer imp(app, stats);
+    if (!imp.begin(err)) return fail(err);
 
-    // --- Entries --------------------------------------------------
-    const Value *entries = real_index->get("entries");
-    if (entries && entries->type == Value::Type::Struct &&
-        entries->s == "hash-table") {
-        const Value *data = nullptr;
-        for (size_t i = 0; i + 1 < entries->children.size(); i++) {
-            if (entries->children[i] &&
-                entries->children[i]->is_symbol("data")) {
-                data = entries->children[i + 1].get();
-                break;
-            }
+    Parser p(buf.data(), buf.size());
+    bool found = false;
+    while (!found && !p.eof()) {
+        if (!p.looking_at("(")) {
+            if (!p.skip()) return fail("parse error: " + p.error());
+            continue;
         }
-        if (data && data->type == Value::Type::List) {
-            // Build a whole batch for db_add_entries' transactional
-            // insert. For very large imports we could chunk, but at
-            // ~tens of thousands of entries this is still a one-shot
-            // operation in a few seconds.
-            std::vector<Entry> batch;
-            batch.reserve(data->children.size() / 2);
-            for (size_t i = 0; i + 1 < data->children.size(); i += 2) {
-                Entry e;
-                if (!extract_entry(data->children[i].get(),
-                                   data->children[i + 1].get(), e)) {
-                    stats.entries_skipped++;
-                    continue;
-                }
-                batch.push_back(std::move(e));
-            }
-            stats.entries_imported = (int)batch.size();
-            db_add_entries(app, batch);
-        }
+        int r = walk_index(p, imp);
+        if (r < 0) return fail("parse error: " + p.error());
+        found = r > 0;
     }
-
+    if (!found) return fail("no real index found in file");
+    if (!imp.commit(err)) return fail(err);
     return stats;
 }
