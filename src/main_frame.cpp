@@ -2227,6 +2227,25 @@ void MainFrame::action_mark_unread()
     refresh_feed_counts();
 }
 
+// Not std::isspace: wx sets LC_CTYPE to UTF-8 on macOS, where
+// isspace(0xA0) is true, and 0xA0 is a continuation byte of many UTF-8
+// characters (à is C3 A0), which would be cut in half.
+static bool is_ascii_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v'
+        || c == '\f';
+}
+
+// A dialog's text as UTF-8, with no-break spaces as plain spaces: one
+// typed by accident (Option+Space on macOS) between two tags would
+// otherwise join them into one tag with an invisible character in it.
+static std::string dialog_text(const wxTextEntryDialog &dlg)
+{
+    wxString v = dlg.GetValue();
+    v.Replace(wxString(wxUniChar(0xA0)), " ");
+    return v.utf8_string();
+}
+
 void MainFrame::action_edit_tags(bool add)
 {
     std::vector<long> rows;
@@ -2308,11 +2327,11 @@ void MainFrame::action_edit_tags(bool add)
     if (dlg.ShowModal() != wxID_OK) return;
 
     std::vector<std::string> tags;
-    std::string in = dlg.GetValue().utf8_string();
+    std::string in = dialog_text(dlg);
     for (size_t i = 0; i < in.size();) {
-        while (i < in.size() && std::isspace((unsigned char)in[i])) i++;
+        while (i < in.size() && is_ascii_space(in[i])) i++;
         size_t start = i;
-        while (i < in.size() && !std::isspace((unsigned char)in[i])) i++;
+        while (i < in.size() && !is_ascii_space(in[i])) i++;
         if (i > start) tags.push_back(in.substr(start, i - start));
     }
     std::sort(tags.begin(), tags.end());
@@ -2574,6 +2593,64 @@ void MainFrame::action_copy_link()
     visual_anchor_ = -1;
 }
 
+// Where a direct download of `base`.`ext` into `dir` goes. Names past
+// 255 bytes (Linux) or UTF-16 units (APFS, NTFS) can't be created, and
+// a long entry title gets there easily, sooner in CJK at three bytes a
+// character; the download would then fail on every retry. 200 bytes,
+// cut on a character boundary, leaves room for " (NNN)" and the
+// extension. Windows also limits the whole path to MAX_PATH, as the
+// manifest doesn't declare longPathAware.
+//
+// disambiguate_path only sees files on disk, but a queued download's
+// file doesn't exist until its turn comes, so items queued together
+// (same day, feed and title, or no title) all got one path and
+// overwrote each other. Paths the queue holds count as taken too,
+// compared ignoring ASCII case as macOS and Windows file systems do.
+static std::string download_path(const Elfeed *app, const std::string &dir,
+                                 std::string base, const std::string &ext)
+{
+    size_t budget = 200;
+#ifdef __WXMSW__
+    // In UTF-16 units, which a UTF-8 byte count never undercounts.
+    size_t fixed = wxString::FromUTF8(dir).length() + 1 +
+                   std::string(" (999).").size() + ext.size();
+    budget = std::min(budget, fixed + 16 < 259 ? 259 - fixed : 16);
+#endif
+    if (base.size() > budget) {
+        size_t n = budget;
+        while (n > 0 && ((unsigned char)base[n] & 0xC0) == 0x80) n--;
+        base.resize(n);
+        // Windows drops trailing dots and spaces from a name.
+        while (!base.empty() && (base.back() == ' ' || base.back() == '.'))
+            base.pop_back();
+    }
+
+    auto lower = [](std::string s) {
+        for (auto &c : s)
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        return s;
+    };
+    std::set<std::string> queued;
+    for (auto &d : app->downloads)
+        if (!d.output_path.empty()) queued.insert(lower(d.output_path));
+    auto compose = [&](int n) {
+        std::string s = dir;
+        if (!s.empty() && s.back() != '/') s += '/';
+        s += base;
+        if (n > 0) s += " (" + std::to_string(n) + ")";
+        if (!ext.empty()) { s += '.'; s += ext; }
+        return s;
+    };
+    for (int n = 0; n < 1000; n++) {
+        std::string path = compose(n);
+        if (!queued.count(lower(path)) &&
+            !wxFileName::FileExists(wxString::FromUTF8(path)))
+            return path;
+    }
+    // Give up and overwrite, as disambiguate_path does.
+    return compose(0);
+}
+
 void MainFrame::action_download()
 {
     auto sel = list_->selection();
@@ -2581,6 +2658,7 @@ void MainFrame::action_download()
     // 'd' looks like it only marks the entry read (discussion #1).
     // Track enough to say what actually happened.
     int queued = 0;
+    std::vector<long> acted;
     wxString what;
     for (long i : sel) {
         if (i < 0 || (size_t)i >= app_->entries.size()) continue;
@@ -2608,7 +2686,7 @@ void MainFrame::action_download()
                                   ? user_home_dir() + "/Downloads"
                                   : app_->download_dir;
             make_directory(dir);
-            std::string path = disambiguate_path(dir, base, ext);
+            std::string path = download_path(app_, dir, base, ext);
             download_enqueue_http(app_, enc.url, e.title, path);
             size_t slash = path.find_last_of("/\\");
             what = "Downloading ";
@@ -2616,14 +2694,22 @@ void MainFrame::action_download()
                                            ? path
                                            : path.substr(slash + 1));
         } else {
+            // RSS and RDF items may have no link at all, and yt-dlp
+            // given "" just fails on every retry.
+            if (e.link.empty()) continue;
             // No enclosure — hand off to yt-dlp as before.
             download_enqueue(app_, e.link, e.title, /*is_video=*/true);
             what = "Sent to yt-dlp: ";
             what += wxString::FromUTF8(e.title.empty() ? e.link : e.title);
         }
         queued++;
+        acted.push_back(i);
     }
-    set_unread(sel, false);
+    if (queued == 0) {
+        if (!sel.empty()) flash_status("Nothing to download");
+        return;
+    }
+    set_unread(acted, false);
     download_tick(app_);
     if (pane_shown("downloads") && downloads_) downloads_->refresh();
     if (sel.size() == 1) advance_from(sel[0]);
@@ -2765,10 +2851,10 @@ void MainFrame::action_download_url()
     dlg.CentreOnParent();
     if (dlg.ShowModal() != wxID_OK) return;
 
-    std::string url = dlg.GetValue().utf8_string();
-    while (!url.empty() && std::isspace((unsigned char)url.front()))
+    std::string url = dialog_text(dlg);
+    while (!url.empty() && is_ascii_space(url.front()))
         url.erase(0, 1);
-    while (!url.empty() && std::isspace((unsigned char)url.back()))
+    while (!url.empty() && is_ascii_space(url.back()))
         url.pop_back();
     if (url.empty()) return;
 
@@ -2787,7 +2873,7 @@ void MainFrame::action_download_url()
                               ? user_home_dir() + "/Downloads"
                               : app_->download_dir;
         make_directory(dir);
-        std::string path = disambiguate_path(dir, base, ext);
+        std::string path = download_path(app_, dir, base, ext);
         // Title seeded with the URL; there's no better label to
         // start with, and the Downloads panel's Name column is
         // driven by the output filename once the download begins.
