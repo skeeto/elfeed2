@@ -405,6 +405,12 @@ std::string elfeed_cleanup(const std::string &s);
 
 // Filter
 Filter filter_parse(const std::string &expr);
+// The `=` term that selects `feed_url`: the URL minus its scheme.
+std::string filter_feed_term(const std::string &feed_url);
+// `expr` with every `=` token removed and `=term` appended (nothing
+// appended when `term` is empty). Other tokens keep their order.
+std::string filter_replace_feeds(const std::string &expr,
+                                 const std::string &term);
 
 // Downloads
 void download_enqueue(Elfeed *app, const std::string &url,

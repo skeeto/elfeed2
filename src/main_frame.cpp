@@ -646,14 +646,15 @@ void MainFrame::apply_filter(const std::string &text)
 
 void MainFrame::set_filter_to_feed(const std::string &feed_url)
 {
-    // Drop the "scheme://" prefix so the filter reads =example.com/...
-    // rather than =https://example.com/... — shorter, friendlier, and
-    // in the rare case a user has otherwise-identical http and https
-    // feeds they can just retype the scheme manually.
-    std::string tail = feed_url;
-    size_t sep = tail.find("://");
-    if (sep != std::string::npos) tail.erase(0, sep + 3);
-    apply_filter("=" + tail);
+    // Swap only the feed term: narrowing "@6-months-ago +unread" to
+    // one feed should still mean recent unread entries of that feed,
+    // not its whole history. Multiple = terms OR together, so the old
+    // ones must go rather than accumulate. An empty result is left
+    // empty, i.e. every entry: that is literally what the user's
+    // filter minus its feed restriction asks for.
+    std::string term = feed_url.empty() ? "" : filter_feed_term(feed_url);
+    apply_filter(filter_replace_feeds(filter_->GetValue().utf8_string(),
+                                      term));
 }
 
 // ---- Event handlers ------------------------------------------------

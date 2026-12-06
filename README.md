@@ -206,6 +206,10 @@ Tokens are space-separated:
 Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
 `min`, `sec`/`s`. Suffixes like `-ago` and `-old` are ignored.
 
+Picking a feed (the entry context menu's "Filter to This Feed")
+replaces only the `=` terms, so `@6-months-ago +unread` becomes
+`@6-months-ago +unread =example.com/feed/`.
+
 ### Listing keys
 
 | Key         | Action                                   |

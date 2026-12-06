@@ -128,3 +128,39 @@ Filter filter_parse(const std::string &expr)
 
     return f;
 }
+
+std::string filter_feed_term(const std::string &feed_url)
+{
+    // Drop the "scheme://" prefix so the filter reads =example.com/...
+    // rather than =https://example.com/... — shorter, friendlier, and
+    // in the rare case a user has otherwise-identical http and https
+    // feeds they can just retype the scheme manually.
+    std::string tail = feed_url;
+    size_t sep = tail.find("://");
+    if (sep != std::string::npos) tail.erase(0, sep + 3);
+    return tail;
+}
+
+std::string filter_replace_feeds(const std::string &expr,
+                                 const std::string &term)
+{
+    // Tokenize exactly as filter_parse does (spaces only, no quoting)
+    // so what counts as an `=` token here is what the parser saw.
+    std::string out;
+    size_t pos = 0;
+    while (pos < expr.size()) {
+        while (pos < expr.size() && expr[pos] == ' ') pos++;
+        if (pos >= expr.size()) break;
+        size_t start = pos;
+        while (pos < expr.size() && expr[pos] != ' ') pos++;
+        if (expr[start] == '=') continue;
+        if (!out.empty()) out += ' ';
+        out.append(expr, start, pos - start);
+    }
+    if (!term.empty()) {
+        if (!out.empty()) out += ' ';
+        out += '=';
+        out += term;
+    }
+    return out;
+}

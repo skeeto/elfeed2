@@ -21,8 +21,9 @@ public:
     explicit MainFrame(Elfeed *app);
     ~MainFrame() override;
 
-    // Called by FeedsPanel when the user double-clicks a feed.
-    // Sets the filter to `=<feed_url>` (show only that feed).
+    // Called by FeedsPanel when the user picks a feed. Replaces the
+    // filter's `=` terms with one for `feed_url`, keeping the rest;
+    // an empty `feed_url` just removes them (all feeds).
     void set_filter_to_feed(const std::string &feed_url);
 
     // Show a transient confirmation message in the status bar (e.g.
