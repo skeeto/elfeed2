@@ -2851,12 +2851,14 @@ void MainFrame::action_download()
             // Enclosure present (e.g. podcast): download the first one
             // directly via our HTTP stack with a filename we control.
             const Enclosure &enc = e.enclosures.front();
-            std::string feed_title;
-            for (auto &f : app_->feeds) {
-                if (f.url == e.feed_url) { feed_title = f.title; break; }
-            }
+            // feed_titles honours the config's `title` override and
+            // covers imported or unsubscribed feeds, which app_->feeds
+            // (config feeds, publisher titles) does not.
+            std::string ft;
+            auto ftit = app_->feed_titles.find(e.feed_url);
+            if (ftit != app_->feed_titles.end())
+                ft = sanitize_filename(ftit->second);
             std::string base = format_date_compact(e.date);
-            std::string ft = sanitize_filename(feed_title);
             std::string et = sanitize_filename(e.title);
             if (!ft.empty()) base += "-" + ft;
             if (!et.empty()) base += "-" + et;
