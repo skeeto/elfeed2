@@ -11,6 +11,12 @@
 #include "feeds_panel.hpp"
 #include "log_panel.hpp"
 
+#ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
+#include <mbedtls/build_info.h>
+#endif
+#include <pugixml.hpp>
+#include <sqlite3.h>
+
 #include <wx/app.h>
 #include <wx/aui/framemanager.h>
 #include <wx/busyinfo.h>
@@ -1484,21 +1490,45 @@ void MainFrame::on_about(wxCommandEvent &)
         wxT("Public Domain (Unlicense)"));
     outer->Add(copyright, 0, wxALIGN_CENTRE | wxTOP, dlg.FromDIP(4));
 
+    // An OpenSSL build is a DEPS=LOCAL build linking the distro's
+    // libraries, so nothing in the list is bundled there.
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    auto *deps_label = new wxStaticText(&dlg, wxID_ANY,
+                                        wxT("Components:"));
+#else
     auto *deps_label = new wxStaticText(&dlg, wxID_ANY,
                                         wxT("Bundled components:"));
+#endif
     outer->Add(deps_label, 0, wxLEFT | wxRIGHT | wxTOP, pad);
 
     // wxTextCtrl multi-line so the deps list scrolls inside the
     // dialog instead of pushing the dialog's outer size to fit.
-    // Read-only; users can still select / copy. Versions track
-    // what FetchContent pulls in CMakeLists — keep them in sync
-    // when bumping deps.
-    auto *deps = new wxTextCtrl(&dlg, wxID_ANY, wxT(
-        "  wxWidgets 3.2.12        wxWindows Library Licence\n"
-        "  cpp-httplib 0.43.0      MIT\n"
-        "  mbedTLS 3.6.2           Apache License 2.0\n"
-        "  pugixml 1.14            MIT\n"
-        "  SQLite 3.49.1           Public Domain\n"),
+    // Read-only; users can still select / copy. Versions come from
+    // the headers (and SQLite's runtime) where they're exposed, so a
+    // DEPS=LOCAL build reports what it actually uses; the remaining
+    // literals track the FetchContent pins in cmake/Fetch*.cmake.
+    // Windows talks HTTP through WinHTTP and links neither
+    // cpp-httplib nor a TLS library.
+    wxString deps_text;
+    auto dep = [&](const wxString &name, const char *license) {
+        deps_text += wxString::Format("  %-24s%s\n", name, license);
+    };
+    dep(wxString::Format("wxWidgets %d.%d.%d", wxMAJOR_VERSION,
+                         wxMINOR_VERSION, wxRELEASE_NUMBER),
+        "wxWindows Library Licence");
+#if defined(CPPHTTPLIB_MBEDTLS_SUPPORT)
+    dep("cpp-httplib 0.43.0", "MIT");
+    dep(wxString("mbedTLS ") + MBEDTLS_VERSION_STRING,
+        "Apache License 2.0");
+#elif defined(CPPHTTPLIB_OPENSSL_SUPPORT)
+    dep("cpp-httplib", "MIT");
+    dep("OpenSSL", "Apache License 2.0");
+#endif
+    dep(wxString::Format("pugixml %d.%d", PUGIXML_VERSION / 1000,
+                         PUGIXML_VERSION % 1000 / 10),
+        "MIT");
+    dep(wxString("SQLite ") + sqlite3_libversion(), "Public Domain");
+    auto *deps = new wxTextCtrl(&dlg, wxID_ANY, deps_text,
         wxDefaultPosition, dlg.FromDIP(wxSize(420, 120)),
         wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP);
     // Monospace face so the columns of name + license align.
