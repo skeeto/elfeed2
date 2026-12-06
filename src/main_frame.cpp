@@ -1294,6 +1294,13 @@ void MainFrame::on_subscribe(wxCommandEvent &)
     // keeps its directives. The new line must not be glued onto a
     // final line lacking its newline, and it copies the file's CRLF
     // convention so Notepad users don't end up with mixed endings.
+    //
+    // config_load reads through wxConvAuto, so a file Notepad saved as
+    // UTF-16 or UTF-32 loads fine via its BOM. Bytes appended in UTF-8
+    // there would decode as garbage, or with an odd byte count fail
+    // the whole conversion and silently load zero lines. Match the
+    // BOM's code unit width and byte order instead; the URL and the
+    // separators are ASCII, so each byte is one code unit.
     bool appended;
     {
         wxLogNull no_log;  // wxFile reports failures as popups otherwise
@@ -1301,18 +1308,52 @@ void MainFrame::on_subscribe(wxCommandEvent &)
         std::string eol = "\n";
         wxFile in(p, wxFile::read);
         wxFileOffset len = in.IsOpened() ? in.Length() : 0;
-        if (len > 0) {
-            char tail[2] = {0, 0};
-            int n = len >= 2 ? 2 : 1;
-            in.Seek(-n, wxFromEnd);
-            if (in.Read(tail + 2 - n, n) == (ssize_t)n) {
+        int unit = 1;
+        bool big_endian = false;
+        if (len >= 2) {
+            unsigned char bom[4] = {1, 1, 1, 1};
+            in.Read(bom, len >= 4 ? 4 : 2);
+            if (bom[0] == 0xff && bom[1] == 0xfe && len >= 4 &&
+                bom[2] == 0 && bom[3] == 0) {
+                unit = 4;
+            } else if (bom[0] == 0 && bom[1] == 0 && bom[2] == 0xfe &&
+                       bom[3] == 0xff) {
+                unit = 4;
+                big_endian = true;
+            } else if (bom[0] == 0xff && bom[1] == 0xfe) {
+                unit = 2;
+            } else if (bom[0] == 0xfe && bom[1] == 0xff) {
+                unit = 2;
+                big_endian = true;
+            }
+        }
+        // Content beyond the BOM, in code units.
+        wxFileOffset units = len / unit - (unit > 1 ? 1 : 0);
+        if (units > 0) {
+            unsigned tail[2] = {0, 0};
+            int n = units >= 2 ? 2 : 1;
+            unsigned char raw[8];
+            in.Seek(-(wxFileOffset)(n * unit), wxFromEnd);
+            if (in.Read(raw, (size_t)(n * unit)) == (ssize_t)(n * unit)) {
+                for (int i = 0; i < n; i++) {
+                    unsigned v = 0;
+                    for (int b = 0; b < unit; b++) {
+                        int k = big_endian ? b : unit - 1 - b;
+                        v = v << 8 | raw[i * unit + k];
+                    }
+                    tail[2 - n + i] = v;
+                }
                 if (tail[0] == '\r' && tail[1] == '\n') eol = "\r\n";
                 if (tail[1] != '\n') prefix = eol;
             }
             prefix += eol;  // blank separator line for readability
         }
         in.Close();
-        std::string text = prefix + url + eol;
+        std::string ascii = prefix + url + eol;
+        std::string text;
+        for (char c : ascii)
+            for (int b = 0; b < unit; b++)
+                text += (big_endian ? b == unit - 1 : b == 0) ? c : '\0';
         wxFile out(p, wxFile::write_append);
         appended = out.IsOpened() &&
                    out.Write(text.data(), text.size()) == text.size() &&
