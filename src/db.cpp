@@ -267,26 +267,34 @@ std::string db_open(Elfeed *app)
 
     // One-time backfill: if the FTS table is empty but there are
     // entries, we just added FTS to a pre-existing DB. Copy the rows
-    // in (same rowid so lookups join cleanly). Subsequent writes keep
-    // in sync via triggers.
+    // in (same rowid so lookups join cleanly). After that,
+    // db_add_entries indexes the rows it writes.
     //
     // Only emptiness matters, so probe with EXISTS: COUNT(*) on an
     // FTS5 table has no shortcut and reads every stored document,
     // seconds on a large cold file at every launch.
     //
     // The backfill is one statement, so a failure (disk full, say)
-    // leaves the index empty, but the triggers already exist and the
-    // first entry fetched afterward makes it non-empty, and the probe
-    // would never fire again. The fts_repair flag, committed before
-    // the attempt, keeps retrying until it succeeds, and the copy
-    // skips rows already indexed so a retry adds only what's missing.
+    // leaves the index empty, but any later fetch indexes its own
+    // entries and makes it non-empty, and the probe would never fire
+    // again. The fts_repair flag, committed before the attempt, keeps
+    // retrying until it succeeds, and the copy skips rows already
+    // indexed so a retry adds only what's missing.
+    //
+    // Databases that already went through that before fts_repair
+    // existed have a non-empty index missing older entries, which
+    // bare-word filters then never find. Until fts_verified is set,
+    // run the same gap-filling copy once: a rowid probe per entry,
+    // about a second at 300k entries, and nothing on an empty DB.
     {
         sqlite3_stmt *probe = nullptr;
         bool need_backfill = false;
         if (sqlite3_prepare_v2(app->db,
                 "SELECT (NOT EXISTS(SELECT 1 FROM entry_fts)"
                 "  AND EXISTS(SELECT 1 FROM entry))"
-                " OR EXISTS(SELECT 1 FROM ui_state WHERE key='fts_repair')",
+                " OR EXISTS(SELECT 1 FROM ui_state WHERE key='fts_repair')"
+                " OR NOT EXISTS(SELECT 1 FROM ui_state"
+                "  WHERE key='fts_verified')",
                 -1, &probe, nullptr) == SQLITE_OK) {
             if (sqlite3_step(probe) == SQLITE_ROW)
                 need_backfill = sqlite3_column_int(probe, 0) != 0;
@@ -308,6 +316,8 @@ std::string db_open(Elfeed *app)
                     " WHERE NOT EXISTS (SELECT 1 FROM entry_fts f"
                     "  WHERE f.rowid=e.rowid);"
                     "DELETE FROM ui_state WHERE key='fts_repair';"
+                    "INSERT OR REPLACE INTO ui_state (key,value)"
+                    " VALUES ('fts_verified','1');"
                     "COMMIT",
                     nullptr, nullptr, &ferr);
             if (frc != SQLITE_OK) {
