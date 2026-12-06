@@ -1814,8 +1814,11 @@ bool MainFrame::feed_count(wxKeyEvent &e)
     pending_count_ = std::min(pending_count_ * 10 + (code - '0'),
                               max_count);
     // A flash revert would otherwise land mid-count; update_status
-    // shows the count itself.
+    // shows the count itself. The timer's handler is what clears
+    // flashing_, so clear it here, or background status updates stay
+    // off until some later flash expires.
     flash_timer_.Stop();
+    flashing_ = false;
     update_status();
     return true;
 }
