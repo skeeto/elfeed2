@@ -2312,14 +2312,26 @@ void MainFrame::on_filter_key(wxKeyEvent &e)
             filter_->SetInsertionPoint(from);
             return;
         }
-        wxString text = filter_->GetValue();
-        long pos = filter_->GetInsertionPoint();
+        // Scan in the units the control's positions use. wxOSX
+        // reports NSRange offsets, in UTF-16 units, while its wxString
+        // indexes code points, so each emoji before the caret would
+        // shift the scan (and read past the string's end). MSW's
+        // wxString is UTF-16 like its control, and GTK counts
+        // characters on both sides.
+        std::vector<bool> blank;
+        for (wxUniChar c : filter_->GetValue()) {
+            bool b = c == ' ' || c == '\t';
+            blank.push_back(b);
+#ifdef __WXOSX__
+            if (c.GetValue() > 0xffff) blank.push_back(b);
+#endif
+        }
+        long pos = std::clamp(filter_->GetInsertionPoint(), 0L,
+                              (long)blank.size());
         long left = pos;
-        while (left > 0 &&
-               (text[left - 1] == ' ' || text[left - 1] == '\t'))
+        while (left > 0 && blank[(size_t)left - 1])
             left--;
-        while (left > 0 &&
-               text[left - 1] != ' ' && text[left - 1] != '\t')
+        while (left > 0 && !blank[(size_t)left - 1])
             left--;
         if (left < pos) {
             filter_->Remove(left, pos);
