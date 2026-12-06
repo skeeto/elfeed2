@@ -139,8 +139,21 @@ bool config_write_sample(const std::string &path)
     // make sense of — on a Linux host with a non-UTF-8 locale the
     // seeded config came out blank because the very first em-dash
     // in the file aborted the conversion.
+#ifdef __WXMSW__
+    // Edit Config opens notepad.exe, which before Windows 10 1809
+    // shows an LF-only file as one long line. The asset itself stays
+    // LF so POSIX builds seed LF; the parser and on_subscribe take
+    // either ending.
+    std::string text;
+    for (const char *p = embedded_sample_config; *p; p++) {
+        if (*p == '\n') text += '\r';
+        text += *p;
+    }
+    return f.Write(text.data(), text.size()) == text.size();
+#else
     size_t len = std::strlen(embedded_sample_config);
     return f.Write(embedded_sample_config, len) == len;
+#endif
 }
 
 void elfeed_init(Elfeed *app)
