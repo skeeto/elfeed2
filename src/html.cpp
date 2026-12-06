@@ -346,8 +346,26 @@ static bool is_breaking_tag(const std::string &name)
     return false;
 }
 
-// Strip HTML tags and decode entities
-std::string html_strip(const std::string &html)
+// Case-insensitive search for an ASCII `needle` (lowercase) in s at
+// or after `from`.
+static size_t ifind(const std::string &s, const char *needle, size_t from)
+{
+    size_t n = std::strlen(needle);
+    for (size_t i = from; i + n <= s.size(); i++) {
+        size_t k = 0;
+        while (k < n && std::tolower((unsigned char)s[i + k]) == needle[k])
+            k++;
+        if (k == n) return i;
+    }
+    return std::string::npos;
+}
+
+// Shared by html_strip and html_index_text. `index` also drops what a
+// browser never shows as text: comments, which may hold '>', and the
+// bodies of <script> and <style>, whose code would otherwise become
+// search words. Titles go through html_strip, where neither occurs in
+// practice and a literal "<script>" in a title is worth keeping.
+static std::string strip(const std::string &html, bool index)
 {
     std::string result;
     result.reserve(html.size());
@@ -365,6 +383,11 @@ std::string html_strip(const std::string &html)
         unsigned char n = i + 1 < html.size() ? html[i + 1] : 0;
         if (c == '<' && (std::isalpha(n) || n == '/' || n == '!' ||
                          n == '?')) {
+            if (index && html.compare(i, 4, "<!--") == 0) {
+                size_t end = html.find("-->", i + 4);
+                i = end == std::string::npos ? html.size() : end + 3;
+                continue;
+            }
             if (!gt_valid || (next_gt != std::string::npos && next_gt <= i)) {
                 next_gt = html.find('>', i);
                 gt_valid = true;
@@ -375,12 +398,22 @@ std::string html_strip(const std::string &html)
                 continue;
             }
             size_t p = i + 1;
-            if (html[p] == '/') p++;
+            bool closing = html[p] == '/';
+            if (closing) p++;
             std::string name;
             while (p < next_gt && std::isalnum((unsigned char)html[p]))
                 name += (char)std::tolower((unsigned char)html[p++]);
             if (is_breaking_tag(name)) result += ' ';
+            bool self_closing = html[next_gt - 1] == '/';
             i = next_gt + 1;
+            if (index && !closing && !self_closing &&
+                (name == "script" || name == "style")) {
+                // An unterminated element hides the rest, as it would
+                // in a browser.
+                size_t end = ifind(html, name == "script" ? "</script"
+                                                          : "</style", i);
+                i = end == std::string::npos ? html.size() : end;
+            }
         } else if (c == '&') {
             size_t consumed = decode_entity(html.data() + i,
                                             html.size() - i, result);
@@ -397,4 +430,15 @@ std::string html_strip(const std::string &html)
     }
 
     return result;
+}
+
+// Strip HTML tags and decode entities
+std::string html_strip(const std::string &html)
+{
+    return strip(html, false);
+}
+
+std::string html_index_text(const std::string &html)
+{
+    return strip(html, true);
 }

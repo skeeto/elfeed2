@@ -11,6 +11,7 @@
 #include <wx/image.h>
 #include <wx/log.h>
 #include <wx/msgdlg.h>
+#include <wx/progdlg.h>
 #include <wx/utils.h>
 
 #include "util.hpp"
@@ -194,7 +195,34 @@ std::string elfeed_init(Elfeed *app)
     // regex) into app->log itself, so no wxLogNull here: that would
     // also blank the regex error text.
     config_load(app);
-    std::string db_error = db_open(app);
+
+    // The first launch after an upgrade may rebuild the full-text
+    // index, minutes on a large database, before any window exists.
+    // Without a dialog that looks like a launch that hung. Shown at
+    // the first report, since dropping the old index comes next with
+    // none for a while. Not cancellable: the main window needs the
+    // database, and a rollback would only repeat the wait next time.
+    std::unique_ptr<wxProgressDialog> progress;
+    int shown = -1;
+    auto on_progress = [&](long long done, long long total) {
+        // Each Update runs the event loop; skip the calls that
+        // wouldn't move the bar.
+        int value = (int)(total ? done * 1000 / total : 0);
+        if (value == shown) return;
+        shown = value;
+        if (!progress) {
+            progress = std::make_unique<wxProgressDialog>(
+                "Elfeed2",
+                wxT("Rebuilding the search index after an upgrade. "
+                    "This happens once."),
+                1000, nullptr,
+                wxPD_APP_MODAL | wxPD_AUTO_HIDE | wxPD_ELAPSED_TIME |
+                wxPD_REMAINING_TIME);
+        }
+        progress->Update(value);
+    };
+    std::string db_error = db_open(app, on_progress);
+    progress.reset();
     db_load_feeds(app);
 
     // Sync user-set titles into the DB. Each feed listed in config gets

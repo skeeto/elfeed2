@@ -126,23 +126,9 @@ CREATE TABLE IF NOT EXISTS log_entry (
 CREATE INDEX IF NOT EXISTS idx_log_entry_time
     ON log_entry(time);
 
--- Full-text search index over every entry's title + link + content.
--- Shadows the main entry table via rowid. The two writers of entry
--- rows, db_add_entries and the classic importer (elfeed_import.cpp),
--- write it at the end of each transaction; the DELETE trigger below
--- covers removals. The default unicode61
--- tokenizer case-folds and splits on unicode word boundaries,
--- which matches what a feed reader's bare keyword filter wants
--- (no special tokenizer knobs, same behavior on every platform).
-CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
-    title, link, content,
-    tokenize='unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS entry_fts_ad AFTER DELETE ON entry
-BEGIN
-    DELETE FROM entry_fts WHERE rowid = old.rowid;
-END;
+-- The full-text index, entry_fts, and its DELETE trigger are made by
+-- db_open (fts_setup): its definition depends on the SQLite version,
+-- and replacing an older one means rebuilding it.
 
 -- INSERT and UPDATE triggers once mirrored entry writes into
 -- entry_fts. A trigger makes the entry upsert a multi-write
@@ -155,9 +141,172 @@ DROP TRIGGER IF EXISTS entry_fts_ai;
 DROP TRIGGER IF EXISTS entry_fts_au;
 )";
 
+// PRAGMA user_version once entry_fts holds what fts_setup builds.
+// Version 0 indexed raw HTML, so markup words ("class", "href")
+// matched nearly every entry and "Caf&eacute;" was never "café".
+static const int fts_index_version = 1;
+
+// Full-text search index over every entry's title + link + content,
+// keyed by entry rowid. The two writers of entry rows, db_add_entries
+// and the classic importer (elfeed_import.cpp), index through
+// db_fts_index_row at the end of each transaction; the DELETE trigger
+// covers removals. The default unicode61 tokenizer case-folds and
+// splits on unicode word boundaries, which matches what a feed
+// reader's bare keyword filter wants.
+//
+// Contentless: nothing reads the indexed text back (only MATCH and
+// the rowid join), and a stored copy was over a third of the file.
+// contentless_delete, needed for refetch updates and the trigger,
+// arrived in SQLite 3.43; an older system library (DEPS=LOCAL) gets
+// the plain table that keeps its copy.
+static std::string fts_create_sql(bool contentless)
+{
+    return std::string(
+        "CREATE VIRTUAL TABLE entry_fts USING fts5("
+        "title, link, content, tokenize='unicode61'") +
+        (contentless ? ", content='', contentless_delete=1" : "") + ")";
+}
+
+static const char *fts_trigger_sql =
+    "CREATE TRIGGER IF NOT EXISTS entry_fts_ad AFTER DELETE ON entry"
+    " BEGIN DELETE FROM entry_fts WHERE rowid = old.rowid; END";
+
+bool db_fts_index_row(sqlite3_stmt *ins, long long rowid, sqlite3_stmt *row)
+{
+    // Only content is HTML. Titles were stripped and decoded at parse
+    // time, so a "<canvas>" left in one is text the reader sees, and
+    // stripping again would make it unfindable.
+    auto *content = (const char *)sqlite3_column_text(row, 2);
+    std::string text = content ? html_index_text(content) : std::string();
+    sqlite3_bind_int64(ins, 1, rowid);
+    sqlite3_bind_value(ins, 2, sqlite3_column_value(row, 0));
+    sqlite3_bind_value(ins, 3, sqlite3_column_value(row, 1));
+    sqlite3_bind_text(ins, 4, text.data(), (int)text.size(), SQLITE_STATIC);
+    int rc = sqlite3_step(ins);
+    sqlite3_reset(ins);
+    sqlite3_clear_bindings(ins);
+    return rc == SQLITE_DONE;
+}
+
+// Create entry_fts, or rebuild it when it predates fts_index_version
+// or could now be contentless. One transaction, with user_version set
+// inside it: killed partway, the old index stays as it was and the
+// next launch starts over.
+static bool fts_setup(Elfeed *app, const DbProgress &progress,
+                      std::string &err)
+{
+    sqlite3 *db = app->db;
+    bool contentless = sqlite3_libversion_number() >= 3043000;
+
+    std::string existing;
+    int version = 0;
+    {
+        sqlite3_stmt *q = nullptr;
+        if (sqlite3_prepare_v2(db,
+                "SELECT sql FROM sqlite_master WHERE name='entry_fts'",
+                -1, &q, nullptr) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            auto *t = (const char *)sqlite3_column_text(q, 0);
+            existing = t ? t : "";
+        }
+        sqlite3_finalize(q);
+        if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &q, nullptr)
+                == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW)
+            version = sqlite3_column_int(q, 0);
+        sqlite3_finalize(q);
+    }
+    bool stale = existing.empty() || version < fts_index_version ||
+        (contentless &&
+         existing.find("contentless_delete") == std::string::npos);
+    if (!stale)
+        return true;
+
+    auto exec = [&](const std::string &sql) {
+        char *e = nullptr;
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &e)
+                == SQLITE_OK)
+            return true;
+        err = e ? e : sqlite3_errmsg(db);
+        sqlite3_free(e);
+        return false;
+    };
+    sqlite3_stmt *sel = nullptr, *ins = nullptr;
+    auto fail = [&] {
+        if (err.empty()) err = sqlite3_errmsg(db);
+        sqlite3_finalize(sel);
+        sqlite3_finalize(ins);
+        if (!sqlite3_get_autocommit(db))
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return false;
+    };
+
+    long long total = 0;
+    {
+        sqlite3_stmt *q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT count(*) FROM entry", -1, &q,
+                               nullptr) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW)
+            total = sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+    }
+    // The steps after the row loop (dropping the old table first,
+    // optimizing last) are each worth about a tenth of the rows.
+    long long steps = total + total / 5;
+    auto report = [&](long long done) {
+        if (progress && total) progress(done, steps);
+    };
+    if (total)
+        fprintf(stderr, "elfeed: rebuilding the full-text index…\n");
+    report(0);
+
+    if (!exec("BEGIN IMMEDIATE") ||
+        !exec("DROP TABLE IF EXISTS entry_fts"))
+        return fail();
+    report(total / 10);
+    if (!exec(fts_create_sql(contentless)))
+        return fail();
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT title, link, content, rowid FROM entry ORDER BY rowid",
+            -1, &sel, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+            "INSERT INTO entry_fts(rowid,title,link,content)"
+            " VALUES (?,?,?,?)", -1, &ins, nullptr) != SQLITE_OK)
+        return fail();
+    long long done = 0;
+    int rc;
+    while ((rc = sqlite3_step(sel)) == SQLITE_ROW) {
+        if (!db_fts_index_row(ins, sqlite3_column_int64(sel, 3), sel))
+            return fail();
+        if (++done % 512 == 0)
+            report(total / 10 + done);
+    }
+    if (rc != SQLITE_DONE)
+        return fail();
+    sqlite3_finalize(sel);
+    sqlite3_finalize(ins);
+    sel = ins = nullptr;
+    report(total / 10 + total);
+
+    // Merging the segments the bulk insert left behind into one makes
+    // the index smaller and its queries faster from the start.
+    // fts_repair and fts_verified tracked the backfill this rebuild
+    // replaces.
+    if (!exec("INSERT INTO entry_fts(entry_fts) VALUES ('optimize')") ||
+        !exec(fts_trigger_sql) ||
+        !exec("DELETE FROM ui_state"
+              " WHERE key IN ('fts_repair', 'fts_verified')") ||
+        !exec("PRAGMA user_version = " +
+              std::to_string(fts_index_version)) ||
+        !exec("COMMIT"))
+        return fail();
+    report(steps);
+    return true;
+}
+
 // --- Database operations ---
 
-std::string db_open(Elfeed *app)
+std::string db_open(Elfeed *app, const DbProgress &progress)
 {
     // Honor a pre-set db_path (--db CLI option set it in OnInit).
     // Otherwise compute the default under user_data_dir/elfeed.db.
@@ -267,72 +416,11 @@ std::string db_open(Elfeed *app)
         return fail("Database " + app->db_path + " is read-only;"
                     " nothing will be saved");
 
-    // One-time backfill: if the FTS table is empty but there are
-    // entries, we just added FTS to a pre-existing DB. Copy the rows
-    // in (same rowid so lookups join cleanly). After that,
-    // db_add_entries indexes the rows it writes.
-    //
-    // Only emptiness matters, so probe with EXISTS: COUNT(*) on an
-    // FTS5 table has no shortcut and reads every stored document,
-    // seconds on a large cold file at every launch.
-    //
-    // The backfill is one statement, so a failure (disk full, say)
-    // leaves the index empty, but any later fetch indexes its own
-    // entries and makes it non-empty, and the probe would never fire
-    // again. The fts_repair flag, committed before the attempt, keeps
-    // retrying until it succeeds, and the copy skips rows already
-    // indexed so a retry adds only what's missing.
-    //
-    // Databases that already went through that before fts_repair
-    // existed have a non-empty index missing older entries, which
-    // bare-word filters then never find. Until fts_verified is set,
-    // run the same gap-filling copy once: a rowid probe per entry,
-    // about a second at 300k entries, and nothing on an empty DB.
-    {
-        sqlite3_stmt *probe = nullptr;
-        bool need_backfill = false;
-        if (sqlite3_prepare_v2(app->db,
-                "SELECT (NOT EXISTS(SELECT 1 FROM entry_fts)"
-                "  AND EXISTS(SELECT 1 FROM entry))"
-                " OR EXISTS(SELECT 1 FROM ui_state WHERE key='fts_repair')"
-                " OR NOT EXISTS(SELECT 1 FROM ui_state"
-                "  WHERE key='fts_verified')",
-                -1, &probe, nullptr) == SQLITE_OK) {
-            if (sqlite3_step(probe) == SQLITE_ROW)
-                need_backfill = sqlite3_column_int(probe, 0) != 0;
-            sqlite3_finalize(probe);
-        }
-        if (need_backfill) {
-            fprintf(stderr,
-                "elfeed: indexing entries for full-text search…\n");
-            char *ferr = nullptr;
-            int frc = sqlite3_exec(app->db,
-                "INSERT OR REPLACE INTO ui_state (key,value)"
-                " VALUES ('fts_repair','1')",
-                nullptr, nullptr, &ferr);
-            if (frc == SQLITE_OK)
-                frc = sqlite3_exec(app->db,
-                    "BEGIN;"
-                    "INSERT INTO entry_fts(rowid, title, link, content)"
-                    " SELECT rowid, title, link, content FROM entry e"
-                    " WHERE NOT EXISTS (SELECT 1 FROM entry_fts f"
-                    "  WHERE f.rowid=e.rowid);"
-                    "DELETE FROM ui_state WHERE key='fts_repair';"
-                    "INSERT OR REPLACE INTO ui_state (key,value)"
-                    " VALUES ('fts_verified','1');"
-                    "COMMIT",
-                    nullptr, nullptr, &ferr);
-            if (frc != SQLITE_OK) {
-                std::string msg = std::string("Full-text index backfill: ") +
-                                  (ferr ? ferr : sqlite3_errmsg(app->db));
-                sqlite3_free(ferr);
-                if (!sqlite3_get_autocommit(app->db))
-                    sqlite3_exec(app->db, "ROLLBACK",
-                                 nullptr, nullptr, nullptr);
-                return fail(msg);
-            }
-        }
-    }
+    // Without FTS5 (a system SQLite built without it) this fails,
+    // and db_add_entries stores entries without indexing them.
+    std::string fts_err;
+    if (!fts_setup(app, progress, fts_err))
+        return fail("Full-text index: " + fts_err);
     return {};
 }
 
@@ -657,8 +745,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
     Stmt enc_sel_stmt, enc_del_stmt, enc_ins_stmt;
     Stmt fts_sel_stmt, fts_ins_stmt;
 
-    // Without FTS5, db_open's schema stops at the CREATE VIRTUAL
-    // TABLE, so entry_fts doesn't exist. Store entries anyway and
+    // Without FTS5, db_open can't create entry_fts. Store entries anyway and
     // skip indexing: only bare-word filters need the index, and
     // rejecting every batch would store nothing at all.
     bool have_fts = false;
@@ -892,11 +979,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
             sqlite3_reset(fts_sel_stmt);
             return fail("read entry for index");
         }
-        sqlite3_bind_int64(fts_ins_stmt, 1, r);
-        for (int i = 0; i < 3; i++)
-            sqlite3_bind_value(fts_ins_stmt, i + 2,
-                               sqlite3_column_value(fts_sel_stmt, i));
-        bool ok = step(fts_ins_stmt);
+        bool ok = db_fts_index_row(fts_ins_stmt, r, fts_sel_stmt);
         sqlite3_reset(fts_sel_stmt);
         if (!ok) return fail("index entry");
     }

@@ -939,9 +939,8 @@ public:
             return false;
         }
 
-        // No INSERT trigger mirrors entry rows into entry_fts any more
-        // (see the schema), so new entries are indexed here or never:
-        // db_open's backfill runs only until the first success. Without
+        // No trigger mirrors entry rows into entry_fts (see the
+        // schema), so new entries are indexed here or never. Without
         // FTS5 the table doesn't exist and there is nothing to index.
         sqlite3_stmt *q = nullptr;
         if (sqlite3_prepare_v2(db,
@@ -968,14 +967,8 @@ public:
         for (sqlite3_int64 r : fts_rowids_) {
             sqlite3_bind_int64(fts_sel_, 1, r);
             bool ok = sqlite3_step(fts_sel_) == SQLITE_ROW;
-            if (ok) {
-                sqlite3_bind_int64(fts_ins_, 1, r);
-                for (int i = 0; i < 3; i++)
-                    sqlite3_bind_value(fts_ins_, i + 2,
-                                       sqlite3_column_value(fts_sel_, i));
-                ok = sqlite3_step(fts_ins_) == SQLITE_DONE;
-                sqlite3_reset(fts_ins_);
-            }
+            if (ok)
+                ok = db_fts_index_row(fts_ins_, r, fts_sel_);
             sqlite3_reset(fts_sel_);
             if (!ok) {
                 err = std::string("database: full-text index: ") +

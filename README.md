@@ -322,7 +322,12 @@ expressions, since feed URLs are full of regex metacharacters. `==`
 names one feed by its URL, exactly, with the `scheme://` optional;
 `=` and `==` terms OR together. A bare term that is a plain word
 (letters, digits and `_`) matches a whole word in the entry's title,
-link or content. Any other bare term is a case-insensitive regular
+link or content, where content means the text a reader sees, not its
+HTML: `class` doesn't match every `<p class="...">`, and `cafe` finds
+`Caf&eacute;`. (The first launch after upgrading from a version that
+indexed the HTML rebuilds the search index once, with a progress
+dialog; Elfeed > Reclaim Disk Space then returns the space the old
+index used.) Any other bare term is a case-insensitive regular
 expression over the title and link. A `!` term hides entries whose
 title or link it matches, ignoring case: a substring for a plain word
 (`!sponsor` also hides "Sponsored"), a regular expression otherwise.

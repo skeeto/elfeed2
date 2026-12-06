@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -14,6 +15,7 @@
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 class wxEvtHandler;
 class wxProcess;
 class wxRegEx;
@@ -352,7 +354,17 @@ void elfeed_shutdown(Elfeed *app);
 // Returns an empty string on success, else a message for the user
 // (also logged). After a failed open app->db is null; after a failed
 // schema setup or on a read-only file it stays open for reading.
-std::string db_open(Elfeed *app);
+// A one-time rebuild of the full-text index after an upgrade can
+// take minutes on a large database; `progress` hears how far along
+// it is, (done, total), and is never called when there is no rebuild.
+using DbProgress = std::function<void(long long done, long long total)>;
+std::string db_open(Elfeed *app, const DbProgress &progress = {});
+// Write entry `rowid` into entry_fts through `ins`, an INSERT (OR
+// REPLACE) INTO entry_fts(rowid,title,link,content) VALUES (?,?,?,?),
+// from `row`, a stepped SELECT whose first three columns are title,
+// link and content. Every writer of the index goes through here so
+// they all index the same text. Resets `ins`, not `row`.
+bool db_fts_index_row(sqlite3_stmt *ins, long long rowid, sqlite3_stmt *row);
 void db_close(Elfeed *app);
 // Upsert a batch of entries in one transaction, all or nothing.
 // Returns false (after logging) when nothing was stored, e.g. on a
@@ -524,6 +536,9 @@ std::string url_to_namespace(const std::string &url);
 
 // HTML
 std::string html_strip(const std::string &html);
+// The words a reader sees in entry content, for the full-text index:
+// html_strip, minus comments and <script>/<style> bodies.
+std::string html_index_text(const std::string &html);
 std::string elfeed_cleanup(const std::string &s);
 // Replace invalid UTF-8 with U+FFFD, joining CESU-8 surrogate pairs.
 std::string utf8_sanitize(const std::string &s);
