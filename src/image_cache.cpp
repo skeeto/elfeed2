@@ -14,7 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 // Total-bytes budget for cached images. LRU-evicted down to this cap
@@ -43,7 +45,7 @@ static constexpr int64_t kInlineMaxPixels = 32LL * 1000 * 1000;
 static constexpr int64_t kPageMaxPixels = 100LL * 1000 * 1000;
 static constexpr int64_t kPageMaxBytes = 24LL * 1024 * 1024;
 
-// Per-batch worker concurrency. 4 matches our fetch workers; beyond
+// Image fetch threads at once. 4 matches our fetch workers; beyond
 // that the benefit tapers off and publishers' CDNs dislike it.
 static constexpr size_t kMaxConcurrent = 4;
 
@@ -320,65 +322,101 @@ bool cache_put(Elfeed *app, const std::string &url,
 
 // ---- Background fetcher -----------------------------------------
 
-void fetch_worker(Elfeed *app, std::string url)
+// Fetch queued URLs until the queue is empty, then exit. The result
+// stays in image_in_flight until image_cache_process_results has
+// stored it, so a render in between doesn't queue it again.
+void fetch_worker(Elfeed *app)
 {
-    HttpDownloadRequest req;
-    req.url = url;
-    req.user_agent = elfeed_user_agent();
-    req.timeout_seconds = 30;
+    for (;;) {
+        std::string url;
+        {
+            std::lock_guard<std::mutex> g(app->image_mutex);
+            if (app->image_queue.empty()) {
+                app->image_workers--;
+                return;
+            }
+            url = std::move(app->image_queue.front());
+            app->image_queue.pop_front();
+        }
 
-    std::string body;
-    body.reserve(64 * 1024);
-    req.write = [&body](const char *data, size_t n) {
-        // Cap per-image memory so a malicious 4 GiB PNG doesn't
-        // blow up the process. 16 MiB is way more than enough for
-        // any image a feed reader should display.
-        constexpr size_t kMax = 16 * 1024 * 1024;
-        if (body.size() + n > kMax) return false;
-        body.append(data, n);
-        return true;
-    };
-    req.progress = nullptr;
+        HttpDownloadRequest req;
+        req.url = url;
+        req.user_agent = elfeed_user_agent();
+        req.timeout_seconds = 30;
 
-    HttpDownloadResult res = http_download(req);
+        std::string body;
+        body.reserve(64 * 1024);
+        req.write = [&body](const char *data, size_t n) {
+            // Cap per-image memory so a malicious 4 GiB PNG doesn't
+            // blow up the process. 16 MiB is way more than enough for
+            // any image a feed reader should display.
+            constexpr size_t kMax = 16 * 1024 * 1024;
+            if (body.size() + n > kMax) return false;
+            body.append(data, n);
+            return true;
+        };
+        req.progress = nullptr;
 
-    Elfeed::ImageInboxItem item;
-    item.url = std::move(url);
-    if (res.status == 200 && !body.empty()) {
-        item.mime = sniff_mime(body);
-        if (!item.mime.empty()) item.bytes = std::move(body);
+        HttpDownloadResult res = http_download(req);
+
+        // A cancelled or failed transfer may still carry status 200
+        // and a truncated body (the WinHTTP backend sets the status
+        // before reading), which would sniff fine and be cached for
+        // good.
+        Elfeed::ImageInboxItem item;
+        item.url = std::move(url);
+        if (res.status == 200 && res.error.empty() && !res.cancelled &&
+            !body.empty()) {
+            item.mime = sniff_mime(body);
+            if (!item.mime.empty()) item.bytes = std::move(body);
+        }
+
+        {
+            std::lock_guard<std::mutex> g(app->image_mutex);
+            app->image_inbox.push_back(std::move(item));
+        }
+        app_wake_ui(app);
     }
-
-    {
-        std::lock_guard<std::mutex> g(app->image_mutex);
-        app->image_in_flight.erase(item.url);
-        app->image_inbox.push_back(std::move(item));
-    }
-    app_wake_ui(app);
 }
 
-void prefetch(Elfeed *app, std::vector<std::string> urls)
+// Make `urls`, the shown entry's uncached images in document order,
+// the fetch queue. Queued URLs the entry no longer wants are dropped,
+// so moving on from an image-heavy entry doesn't leave its images
+// ahead of the next one's. At most kMaxConcurrent threads fetch: one
+// thread and connection per image let a single entry with a few
+// hundred images exhaust file descriptors, and with thousands, the
+// process's thread limit.
+void prefetch(Elfeed *app, const std::vector<std::string> &urls)
 {
-    std::vector<std::string> to_spawn;
-    {
-        std::lock_guard<std::mutex> g(app->image_mutex);
-        for (auto &u : urls) {
-            // image_in_flight dedupes across simultaneous views;
-            // cache_get on the UI side already skipped URLs that
-            // are in-DB, so anything reaching here is a genuine miss.
-            if (app->image_in_flight.insert(u).second)
-                to_spawn.push_back(u);
-        }
-    }
+    std::lock_guard<std::mutex> g(app->image_mutex);
+    std::unordered_set<std::string> queued(app->image_queue.begin(),
+                                           app->image_queue.end());
+    std::unordered_set<std::string> wanted(urls.begin(), urls.end());
+    for (auto &u : queued)
+        if (!wanted.count(u)) app->image_in_flight.erase(u);
 
-    // Simple fire-and-forget threads. With kMaxConcurrent we'd need a
-    // real pool; a per-URL detached thread is "good enough" for the
-    // typical entry (<20 images) and avoids the lifetime headache of
-    // long-lived workers. We throttle by sleeping a main thread if we
-    // go overboard (not worth the complexity right now).
-    (void)kMaxConcurrent;
-    for (auto &u : to_spawn) {
-        std::thread(fetch_worker, app, u).detach();
+    std::deque<std::string> queue;
+    for (auto &u : urls) {
+        // A URL in flight but not queued is being fetched right now,
+        // or waiting in the inbox.
+        if (queued.erase(u) || app->image_in_flight.insert(u).second)
+            queue.push_back(u);
+    }
+    app->image_queue = std::move(queue);
+
+    while (app->image_workers < (int)kMaxConcurrent &&
+           (size_t)app->image_workers < app->image_queue.size()) {
+        try {
+            std::thread(fetch_worker, app).detach();
+        } catch (const std::system_error &) {
+            break;
+        }
+        app->image_workers++;
+    }
+    if (app->image_workers == 0) {
+        // Nothing will drain the queue; let a later render try again.
+        for (auto &u : app->image_queue) app->image_in_flight.erase(u);
+        app->image_queue.clear();
     }
 }
 
@@ -996,8 +1034,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
         i = tag_end + 1;
     }
 
-    if (!to_fetch.empty())
-        prefetch(app, std::move(to_fetch));
+    prefetch(app, to_fetch);
 
     return out;
 }
@@ -1035,5 +1072,10 @@ bool image_cache_process_results(Elfeed *app)
         app->image_failed.erase(item.url);
         any = true;
     }
+
+    // Only now is each URL in the cache or image_failed, so only now
+    // may a render queue it again.
+    std::lock_guard<std::mutex> g(app->image_mutex);
+    for (auto &item : drained) app->image_in_flight.erase(item.url);
     return any;
 }

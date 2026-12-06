@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -267,9 +268,14 @@ struct Elfeed {
     };
     std::mutex image_mutex;
     std::vector<ImageInboxItem> image_inbox;
-    // URLs with an in-flight worker; dedupes concurrent fetch requests
-    // so opening two entries that share an image doesn't double-fetch.
+    // URLs queued, being fetched, or fetched but not yet drained from
+    // image_inbox; dedupes fetch requests so re-renders and entries
+    // sharing an image don't fetch it twice.
     std::unordered_set<std::string> image_in_flight;
+    // URLs waiting for one of at most image_workers fetch threads, in
+    // the order the shown entry wants them. Each render replaces it.
+    std::deque<std::string> image_queue;
+    int image_workers = 0;
     // URL -> time(nullptr) of its latest failed fetch, so the preview
     // pane shows a link rather than an invisible placeholder forever,
     // and retries are rate-limited. Session-only and UI thread only;
