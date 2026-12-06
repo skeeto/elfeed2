@@ -1173,16 +1173,20 @@ int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
     // One statement so hundreds of entries cost one fsync rather than
     // one per db_untag. Walking idx_tag visits only unread rows, each
     // checked against its entry by primary key.
+    //
+    // canonical_url is deliberately unused: entries are always stored
+    // under the configured URL, so rows under the canonical URL
+    // belong to a different feed subscribed at that address, and
+    // including them marked that feed read too.
+    (void)canonical_url;
     const char *sql =
         "DELETE FROM entry_tag WHERE tag='unread' AND EXISTS"
         " (SELECT 1 FROM entry e WHERE e.namespace=entry_tag.namespace"
-        "  AND e.id=entry_tag.entry_id AND e.feed_url IN (?,?))";
+        "  AND e.id=entry_tag.entry_id AND e.feed_url=?)";
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return 0;
-    const std::string &alt = canonical_url.empty() ? url : canonical_url;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, alt.c_str(), -1, SQLITE_TRANSIENT);
     int64_t n = 0;
     if (sqlite3_step(stmt) == SQLITE_DONE) n = sqlite3_changes(app->db);
     sqlite3_finalize(stmt);
@@ -1234,11 +1238,14 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     if (!app->db) return 0;
     // Autotags live in the config, not the DB, so stage the
     // (feed_url, tag) pairs in a temp table and let one set-based
-    // statement join them against idx_entry_feed. A VALUES list of
-    // bound parameters would hit SQLITE_MAX_VARIABLE_NUMBER (999 on
-    // older distro builds) with enough feeds. Both url and
-    // canonical_url go in because a redirected feed's entries are
-    // stored under the address it redirected to.
+    // statement join them against idx_entry_feed_date (CROSS JOIN
+    // pins that order; left to itself the planner scans every entry
+    // and probes the temp table instead). A VALUES list
+    // of bound parameters would hit SQLITE_MAX_VARIABLE_NUMBER (999
+    // on older distro builds) with enough feeds. Only the configured
+    // url goes in: entries are stored under it even after a
+    // redirect, and rows under the canonical URL belong to whatever
+    // feed is subscribed there.
     sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
     sqlite3_exec(app->db,
         "CREATE TEMP TABLE autotag (feed_url TEXT, tag TEXT,"
@@ -1253,13 +1260,10 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     }
     for (auto &f : app->feeds) {
         for (auto &tag : f.autotags) {
-            for (const std::string *u : {&f.url, &f.canonical_url}) {
-                if (u->empty()) continue;
-                sqlite3_bind_text(stmt, 1, u->c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(stmt, 2, tag.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(stmt);
-                sqlite3_reset(stmt);
-            }
+            sqlite3_bind_text(stmt, 1, f.url.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, tag.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(stmt);
+            sqlite3_reset(stmt);
         }
     }
     sqlite3_finalize(stmt);
@@ -1271,7 +1275,8 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     int64_t n = 0;
     if (sqlite3_prepare_v2(app->db,
             "SELECT COUNT(*) FROM (SELECT DISTINCT e.namespace, e.id"
-            " FROM entry e JOIN temp.autotag a ON e.feed_url=a.feed_url"
+            " FROM temp.autotag a CROSS JOIN entry e"
+            "  ON e.feed_url=a.feed_url"
             " WHERE NOT EXISTS (SELECT 1 FROM entry_tag t"
             "  WHERE t.namespace=e.namespace AND t.entry_id=e.id"
             "  AND t.tag=a.tag))",
@@ -1290,7 +1295,8 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     sqlite3_exec(app->db,
         "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
         " SELECT e.namespace, e.id, a.tag"
-        " FROM entry e JOIN temp.autotag a ON e.feed_url=a.feed_url",
+        " FROM temp.autotag a CROSS JOIN entry e"
+        "  ON e.feed_url=a.feed_url",
         nullptr, nullptr, nullptr);
     sqlite3_exec(app->db, "DROP TABLE temp.autotag",
                  nullptr, nullptr, nullptr);
