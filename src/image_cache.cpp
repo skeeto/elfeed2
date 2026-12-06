@@ -1,5 +1,6 @@
 #include "image_cache.hpp"
 
+#include "data_uri_handler.hpp"
 #include "elfeed.hpp"
 #include "http.hpp"
 #include "util.hpp"
@@ -74,6 +75,10 @@ static constexpr int64_t kBumpIntervalSeconds = 60 * 60;
 static constexpr const char *kPlaceholderUri =
     "data:image/gif;base64,"
     "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+// A src that DataURIHandler refuses, so wx draws its broken-image
+// bitmap, for images whose own src the preview must not load.
+static constexpr const char *kUnloadableUri = "data:,";
 
 namespace {
 
@@ -766,22 +771,6 @@ std::string extract_src(const std::string &tag)
     return src;
 }
 
-// Decode a base64 data: URI into `bytes`. False for any other kind,
-// which is left to wx as it is.
-bool decode_data_uri(const std::string &uri, std::string &bytes)
-{
-    size_t comma = uri.find(',');
-    if (comma == std::string::npos || comma < 12 ||
-        !iequals_at(uri, comma - 7, ";base64", 7))
-        return false;
-    wxMemoryBuffer buf = wxBase64Decode(uri.c_str() + comma + 1,
-                                        uri.size() - comma - 1,
-                                        wxBase64DecodeMode_SkipWS);
-    if (buf.IsEmpty()) return false;
-    bytes.assign((const char *)buf.GetData(), buf.GetDataLen());
-    return true;
-}
-
 // Build a data: URI from the cached bytes.
 std::string make_data_uri(const std::string &mime, const std::string &bytes)
 {
@@ -1098,6 +1087,31 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
         return shrinkable && shrink(tag, display_size(tag, bytes));
     };
 
+    // Feed-embedded images get the same limits and fitting as fetched
+    // ones. Not linked when shrunk: a data: href goes nowhere useful.
+    // wx is only ever handed the bytes measured here, re-encoded, since
+    // its own reading of the src is laxer than extract_src's: it takes
+    // "&#65" without the ';', for one, so a payload decode_data_uri
+    // rejects could still decode there, at any size.
+    auto data_image = [&](std::string tag, const std::string &src,
+                          bool shrinkable) {
+        std::string bytes;
+        if (!decode_data_uri(src, bytes)) {
+            bound(tag, {}, Dims{29, 31}, false);
+            out.append(replace_src(tag, kUnloadableUri));
+            return;
+        }
+        std::string over = over_budget(bytes.size(), bytes);
+        if (!over.empty()) {
+            out.append("[Image: " + over + "]");
+            return;
+        }
+        bound(tag, bytes, natural_size(bytes), shrinkable);
+        std::string mime = sniff_mime(bytes);
+        if (mime.empty()) mime = "application/octet-stream";
+        out.append(replace_src(tag, make_data_uri(mime, bytes)));
+    };
+
     size_t i = 0;
     while (i < html.size()) {
         Tag kind;
@@ -1141,14 +1155,15 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
         }
         std::string src = extract_src(tag);
 
-        if (!app->inline_images) {
-            // Left for wx, which shows its broken-image bitmap for
-            // anything but data:, scaled to the attributes.
-            if (!iequals_at(src, 0, "data:", 5))
-                bound(tag, {}, Dims{29, 31}, false);
-            else if (std::string bytes; decode_data_uri(src, bytes))
-                bound(tag, bytes, natural_size(bytes), false);
-            out.append(tag);
+        if (iequals_at(src, 0, "data:", 5)) {
+            data_image(tag, src, app->inline_images);
+        } else if (!app->inline_images) {
+            // wx shows its broken-image bitmap, scaled to the
+            // attributes. The src is replaced, not left for
+            // OnOpeningURL to refuse, because wx may read it
+            // differently, e.g. "&#100ata:..." as a data: URI.
+            bound(tag, {}, Dims{29, 31}, false);
+            out.append(replace_src(tag, kUnloadableUri));
         } else if (!src.empty() && is_http_url(src)) {
             std::string mime, bytes;
             size_t size = 0;
@@ -1212,26 +1227,9 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                 out.append(ph);
                 to_fetch.push_back(src);
             }
-        } else if (iequals_at(src, 0, "data:", 5)) {
-            // Feed-embedded images get the same limits and fitting as
-            // fetched ones. Not linked when shrunk: a data: href goes
-            // nowhere useful.
-            std::string bytes;
-            if (decode_data_uri(src, bytes)) {
-                std::string over = over_budget(bytes.size(), bytes);
-                if (!over.empty()) {
-                    out.append("[Image: " + over + "]");
-                } else {
-                    bound(tag, bytes, natural_size(bytes), true);
-                    out.append(tag);
-                }
-            } else {
-                bound(tag, {}, Dims{29, 31}, false);
-                out.append(tag);
-            }
         } else {
             bound(tag, {}, Dims{29, 31}, false);
-            out.append(tag);
+            out.append(replace_src(tag, kUnloadableUri));
         }
 
         i = tag_end + 1;
