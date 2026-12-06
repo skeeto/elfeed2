@@ -474,8 +474,28 @@ void MainFrame::build_widgets()
     default_perspective_ = mgr_.SavePerspective();
 
     std::string saved = db_load_ui_state(app_, "layout");
-    if (!saved.empty())
+    if (!saved.empty()) {
         mgr_.LoadPerspective(wxString::FromUTF8(saved), false);
+        // A pane floated on a monitor that has since been unplugged
+        // would be created there: wxAUI hands floatx/floaty to the
+        // floating frame unchecked, and on Windows nothing pulls it
+        // back. Let the OS place it instead. floating_size may be
+        // unset, so test with a nominal size.
+        wxAuiPaneInfoArray &panes = mgr_.GetAllPanes();
+        for (size_t i = 0; i < panes.GetCount(); i++) {
+            wxAuiPaneInfo &pi = panes.Item(i);
+            if (!pi.IsFloating() || pi.floating_pos == wxDefaultPosition)
+                continue;
+            wxSize size = pi.floating_size;
+            if (size.x <= 0 || size.y <= 0)
+                size = FromDIP(wxSize(200, 150));
+            wxRect r(pi.floating_pos, size);
+            bool visible = false;
+            for (unsigned d = 0; d < wxDisplay::GetCount(); d++)
+                visible |= wxDisplay(d).GetClientArea().Intersects(r);
+            if (!visible) pi.floating_pos = wxDefaultPosition;
+        }
+    }
 
     // Drop the MinSize hints so the user can drag any pane narrower
     // than its construction default. Done AFTER LoadPerspective
