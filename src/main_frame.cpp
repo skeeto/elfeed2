@@ -754,8 +754,15 @@ void MainFrame::requery(int default_limit, bool keep_view)
     // returned set in C++, and a date-streamed cap would have
     // taken the wrong subset of rows — lift the cap so the
     // resort sees every match.
+    //
+    // An explicit #N, though, means the newest N in every sort, as in
+    // classic Elfeed: streaming ascending under it would return the
+    // oldest N, and which N showed would depend on whether a requery
+    // had happened since the header click. Stream date DESC there and
+    // let refresh_items' apply_sort put them in display order.
     DataViewSort s = dataview_current_sort(list_);
-    bool sql_ascending = (s.col == 0 && s.ascending);
+    bool sql_ascending =
+        s.col == 0 && s.ascending && app_->current_filter.limit == 0;
     bool stream_matches_display = (s.col == 0 || s.col < 0);
     int effective_default = stream_matches_display ? default_limit : 0;
     db_query_entries(app_, app_->current_filter, app_->entries,
