@@ -1,7 +1,9 @@
 #include "entry_list.hpp"
+#include "main_frame.hpp"
 #include "util.hpp"
 
 #include <wx/dc.h>
+#include <wx/event.h>
 #include <wx/dcscreen.h>
 #include <wx/font.h>
 #include <wx/variant.h>
@@ -348,12 +350,63 @@ void EntryList::apply_sort()
         });
 }
 
+static std::string entry_key(const Entry &e)
+{
+    std::string k = e.namespace_;
+    k += '\0';
+    k += e.id;
+    return k;
+}
+
 void EntryList::on_sort(wxDataViewEvent &)
 {
-    apply_sort();
-    model_->Reset((unsigned int)app_->entries.size());
     db_save_ui_state(app_, "sort.entry_list",
                      dataview_serialize_sort(this).c_str());
+    if (zooming_) {
+        apply_sort();
+        model_->Reset((unsigned int)app_->entries.size());
+        return;
+    }
+
+    // Re-run the query rather than re-sorting app->entries in place.
+    // The listing may be a capped subset chosen for the old order
+    // (`#N`, or the live-typing cap), Date ascending must come from
+    // SQL in that direction, and ties should fall back to date order
+    // rather than to whatever the previous sort left. MainFrame's
+    // requery picks the SQL direction from the new sort, re-homes the
+    // primary row by identity, re-points the preview (which otherwise
+    // holds a pointer into the refilled vector), leaves visual mode
+    // and refreshes the status counts, so go through it.
+    auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    if (!frame) {
+        apply_sort();
+        model_->Reset((unsigned int)app_->entries.size());
+        return;
+    }
+    std::unordered_set<std::string> keys;
+    for (long r : selection()) {
+        if ((size_t)r < app_->entries.size())
+            keys.insert(entry_key(app_->entries[(size_t)r]));
+    }
+    frame->entries_changed();
+
+    // requery keeps only the primary row selected; put back the rest
+    // of a multi-row selection so the next r/u/+ acts on the same
+    // entries.
+    long cur = primary();
+    if (keys.size() > 1) {
+        wxDataViewItemArray items;
+        for (size_t i = 0; i < app_->entries.size(); i++) {
+            if ((long)i == cur || keys.count(entry_key(app_->entries[i])))
+                items.push_back(model_->GetItem((unsigned)i));
+        }
+        set_selection_quietly(items, cur);
+    }
+
+    // Cocoa reloads (and scrolls to the top) again after this
+    // handler returns, so scroll once that has happened.
+    if (cur >= 0)
+        CallAfter([this, cur] { ensure_visible_row(cur); });
 }
 
 void EntryList::save_columns()
@@ -444,6 +497,12 @@ void EntryList::set_zoom(double zoom)
     f.SetFractionalPointSize(base_font_size_ * zoom);
     SetFont(f);
 
+    // The selection is the same before and after; any events the
+    // rebuild and restore emit would only make MainFrame re-render
+    // each restored row into the preview and lose the reader's
+    // scroll position.
+    wxEventBlocker block(this, wxEVT_DATAVIEW_SELECTION_CHANGED);
+
     // SetFont resizes the rows, but on macOS the text columns keep
     // the font their cells were created with, so rebuild them. Widths
     // scale with the text, like a browser zoom, so the Date column
@@ -455,16 +514,20 @@ void EntryList::set_zoom(double zoom)
     zoom_ = zoom;
     build_columns(dataview_parse_column_order(cols));
     dataview_apply_columns(this, cols);
+    zooming_ = true;
     dataview_apply_sort(this, sort);
+    zooming_ = false;
     // The constructor applies saved widths as-is at the saved zoom,
     // so keep the two paired rather than waiting for app close.
     db_save_ui_state(app_, "cols.entry_list", cols.c_str());
     if (selection() != sel) {
-        UnselectAll();
-        for (long r : sel)
-            Select(model_->GetItem((unsigned int)r));
+        wxDataViewItemArray items;
+        items.reserve(sel.size());
+        for (long r : sel) items.push_back(model_->GetItem((unsigned)r));
+        set_selection_quietly(items, cur);
+    } else if (cur >= 0) {
+        SetCurrentItem(model_->GetItem((unsigned int)cur));
     }
-    if (cur >= 0) SetCurrentItem(model_->GetItem((unsigned int)cur));
     Refresh();
 }
 
@@ -532,10 +595,24 @@ void EntryList::select_range(long lo, long hi, long primary)
     if (lo < 0) lo = 0;
     if (hi >= n) hi = n - 1;
     if (lo > hi) return;
-    UnselectAll();
+    wxDataViewItemArray items;
+    items.reserve((size_t)(hi - lo + 1));
     for (long r = lo; r <= hi; r++)
-        Select(model_->GetItem((unsigned int)r));
-    if (primary >= lo && primary <= hi)
+        items.push_back(model_->GetItem((unsigned int)r));
+    set_selection_quietly(items, primary >= lo && primary <= hi
+                                     ? primary : -1);
+}
+
+void EntryList::set_selection_quietly(const wxDataViewItemArray &items,
+                                      long primary)
+{
+    // Per-row Select() is one native call each, quadratic on Cocoa,
+    // and on macOS each fires SELECTION_CHANGED with the row just
+    // added as current, so MainFrame rendered every row of a visual
+    // range into the preview (and prefetched all their images).
+    wxEventBlocker block(this, wxEVT_DATAVIEW_SELECTION_CHANGED);
+    SetSelections(items);
+    if (primary >= 0 && (size_t)primary < app_->entries.size())
         SetCurrentItem(model_->GetItem((unsigned int)primary));
 }
 

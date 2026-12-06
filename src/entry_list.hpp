@@ -46,6 +46,8 @@ public:
     // [lo, hi] inclusive, focusing `primary` (which should be within
     // that range). Used by the visual-selection mode in MainFrame
     // to extend a range from the anchor row to the current cursor.
+    // Emits no SELECTION_CHANGED on any port; the caller syncs the
+    // preview itself.
     void select_range(long lo, long hi, long primary);
 
     // Scroll `row` into view if it isn't already.
@@ -71,6 +73,10 @@ public:
 
 private:
     void on_sort(wxDataViewEvent &);
+    // Select `items`, focusing row `primary` (-1: leave focus), as
+    // one native operation with SELECTION_CHANGED suppressed.
+    void set_selection_quietly(const wxDataViewItemArray &items,
+                               long primary);
     void append_column(const wxString &title);
     void build_columns(const std::vector<std::string> &order);
 
@@ -81,6 +87,10 @@ private:
     // zoom step is computed from it instead of compounding.
     double base_font_size_ = 0;
     double zoom_ = 1.0;
+    // set_zoom re-applies the saved sort, which on macOS fires
+    // COLUMN_SORTED; the order hasn't changed, so on_sort must not
+    // requery then.
+    bool zooming_ = false;
 };
 
 #endif
