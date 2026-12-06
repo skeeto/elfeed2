@@ -3,17 +3,26 @@
 #include <wx/base64.h>
 #include <wx/datetime.h>
 #include <wx/mstream.h>
-#include <wx/uri.h>
 
 // RFC 2397 data URI:
 //
 //     data:[<mime>][;base64],<payload>
 //
-// We only handle the base64 form (that's what image_cache produces)
-// but also accept percent-encoded payloads in case someone hand-writes
-// a small svg/xml data URI into feed content. Non-base64 + non-
-// percent-encoded text is treated as a literal byte stream — same as
-// browsers do.
+// image_cache produces clean base64, but feeds write their own: line-
+// wrapped base64, or percent-encoded payloads (mostly SVG). Bytes that
+// aren't part of a %XX escape pass through literally, as in browsers.
+
+namespace {
+
+int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+} // namespace
 
 bool DataURIHandler::CanOpen(const wxString &location)
 {
@@ -23,9 +32,7 @@ bool DataURIHandler::CanOpen(const wxString &location)
 wxFSFile *DataURIHandler::OpenFile(wxFileSystem & /*fs*/,
                                    const wxString &location)
 {
-    // Strip the "data:" scheme. location may or may not be URL-quoted
-    // depending on how wxFileSystem got here; we do our own parsing
-    // rather than trusting wxURI which mis-decodes base64 payloads.
+    // Parsed by hand: wxURI mis-decodes base64 payloads.
     if (!location.StartsWith("data:")) return nullptr;
     wxString rest = location.AfterFirst(':');
 
@@ -45,7 +52,9 @@ wxFSFile *DataURIHandler::OpenFile(wxFileSystem & /*fs*/,
     bool ok = false;
 
     if (prefix.Lower().Contains(";base64")) {
-        wxMemoryBuffer decoded = wxBase64Decode(payload);
+        // Strict mode rejects the whole payload over one line break.
+        wxMemoryBuffer decoded =
+            wxBase64Decode(payload, wxBase64DecodeMode_SkipWS);
         len = decoded.GetDataLen();
         if (len > 0) {
             buf = malloc(len);
@@ -55,17 +64,27 @@ wxFSFile *DataURIHandler::OpenFile(wxFileSystem & /*fs*/,
             }
         }
     } else {
-        // Percent-decode into a byte buffer.
-        wxURI u("data:," + payload);
-        wxString decoded = u.GetPath();
-        wxScopedCharBuffer utf8 = decoded.utf8_str();
-        len = utf8.length();
-        if (len > 0) {
-            buf = malloc(len);
-            if (buf) {
-                memcpy(buf, utf8.data(), len);
-                ok = true;
+        // By hand, because wxURI::Unescape goes through FromUTF8, which
+        // returns nothing for escaped bytes that aren't valid UTF-8.
+        // Literal characters are kept as their UTF-8 bytes.
+        wxScopedCharBuffer utf8 = payload.utf8_str();
+        const char *p = utf8.data();
+        size_t n = utf8.length();
+        buf = malloc(n ? n : 1);
+        if (buf) {
+            unsigned char *out = (unsigned char *)buf;
+            for (size_t i = 0; i < n; i++) {
+                int hi, lo;
+                if (p[i] == '%' && i + 2 < n &&
+                    (hi = hex_value(p[i + 1])) >= 0 &&
+                    (lo = hex_value(p[i + 2])) >= 0) {
+                    out[len++] = (unsigned char)(hi << 4 | lo);
+                    i += 2;
+                } else {
+                    out[len++] = (unsigned char)p[i];
+                }
             }
+            ok = len > 0;
         }
     }
 
