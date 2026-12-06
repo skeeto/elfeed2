@@ -191,6 +191,12 @@ private:
     // and reader handlers since only one has focus at a time.
     long pending_count_ = 0;
 
+    // True while a reader-mode key is being handled. advance_from
+    // then marks the entry it lands on read: it goes straight into
+    // the reader, same as n/p, so r/u/b/d there shouldn't leave the
+    // next entry unread while n would have marked it.
+    bool in_reader_key_ = false;
+
     // Snapshot of the AUI perspective right after build_widgets has
     // applied the construction-time defaults but before any saved
     // perspective is loaded. Reset-layout restores this exact state.

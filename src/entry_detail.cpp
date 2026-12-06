@@ -194,16 +194,9 @@ void EntryDetail::show_entry(Entry *e)
         authors += a.name.empty() ? a.email : a.name;
     }
 
-    std::string tags;
-    for (auto &t : e->tags) {
-        if (!tags.empty()) tags += ", ";
-        tags += t;
-    }
-
-    std::string sub = feed_title + "  ·  " + format_date(e->date);
-    if (!authors.empty()) sub += "  ·  " + authors;
-    if (!tags.empty()) sub += "  (" + tags + ")";
-    subtitle_->SetLabel(wxString::FromUTF8(sub));
+    subtitle_head_ = feed_title + "  ·  " + format_date(e->date);
+    if (!authors.empty()) subtitle_head_ += "  ·  " + authors;
+    set_subtitle(*e);
 
     if (!e->link.empty()) {
         link_url_ = e->link;
@@ -223,6 +216,24 @@ void EntryDetail::show_entry(Entry *e)
     render();
     body_->Scroll(vx, vy);
     Layout();
+}
+
+void EntryDetail::set_subtitle(const Entry &e)
+{
+    std::string tags;
+    for (auto &t : e.tags) {
+        if (!tags.empty()) tags += ", ";
+        tags += t;
+    }
+    std::string sub = subtitle_head_;
+    if (!tags.empty()) sub += "  (" + tags + ")";
+    subtitle_->SetLabel(wxString::FromUTF8(sub));
+}
+
+void EntryDetail::refresh_tags(const Entry &e)
+{
+    if (shown_ && e.namespace_ == shown_ns_ && e.id == shown_id_)
+        set_subtitle(e);
 }
 
 void EntryDetail::relayout()

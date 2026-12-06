@@ -23,6 +23,9 @@ public:
     // Index of the focused row, or -1 if none.
     long primary() const;
 
+    // Row index for an item from a wxDataViewEvent, or -1.
+    long row_of(const wxDataViewItem &item) const;
+
     // Indices of all selected rows, in ascending order.
     std::vector<long> selection() const;
 

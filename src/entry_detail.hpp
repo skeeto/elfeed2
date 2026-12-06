@@ -34,6 +34,14 @@ public:
     // position is preserved so the user's reading spot doesn't jump.
     void relayout();
 
+    // Rebuild the subtitle's tag list after the caller changed e's
+    // tags, if e is the entry on display. show_entry would skip it
+    // as the same entry, and a full render would be wasted work.
+    // Runs even while the pane is hidden: toggle_pane re-shows the
+    // same entry, which hits that guard, so a stale "unread" would
+    // otherwise survive into the reopened pane.
+    void refresh_tags(const Entry &e);
+
     // Give keyboard focus to the HTML body (the only tabstop child).
     // Used by MainFrame when Enter is pressed in the listing to drop
     // the user into reader mode.
@@ -48,10 +56,15 @@ public:
 private:
     void on_link_click(wxMouseEvent &);
     void render();  // rebuild HTML from current_ and push to body_
+    void set_subtitle(const Entry &e);
 
     Elfeed *app_;
     wxStaticText *title_ = nullptr;
     wxStaticText *subtitle_ = nullptr;
+    // Feed, date and authors, kept so refresh_tags can redo only the
+    // tag list: the entry it gets may be a requery's fresh copy
+    // that never had its authors loaded.
+    std::string   subtitle_head_;
     wxStaticText *link_ = nullptr;
     std::string   link_url_;   // click target for link_
     wxHtmlWindow *body_ = nullptr;

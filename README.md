@@ -219,7 +219,7 @@ feed also moves focus to the entry list.
 |-------------|------------------------------------------|
 | `j` / `k`   | Move cursor down / up                   |
 | `g` / `G`   | Jump to first / last entry               |
-| `Enter`     | Focus the preview pane (reader mode)     |
+| `Enter`     | Mark read, focus preview (reader mode)   |
 | `b`         | Open entry link in browser               |
 | `y`         | Copy entry link to clipboard             |
 | `u`         | Mark unread (advances cursor)            |
@@ -238,6 +238,11 @@ Visual selection (`v`) anchors at the focused row; subsequent `j`, `k`,
 `g`, `G` extend the selection from the anchor to the new cursor. Any
 row-acting key (`u`, `r`, `b`, `y`, `d`) runs against the whole range and
 then exits visual mode; `Escape` or `v` again also exits.
+
+`Enter` or double-clicking a row marks that one entry read without
+moving the cursor, like classic Elfeed's `RET`; merely selecting a row
+leaves it unread. With the preview pane hidden, focus stays in the
+listing.
 
 A number typed before `j` or `k` moves that many rows (`5j`), and
 before `g` or `G` jumps to that row (`20G`). The pending count shows in
@@ -260,11 +265,17 @@ that digit away from counting.
 |----------------|------------------------------------------|
 | `q` / `Escape` | Return to listing                        |
 | `j` / `k`      | Scroll body down / up                    |
-| `n` / `p`      | Next / previous entry                    |
+| `n` / `p`      | Next / previous entry (marks it read)    |
 | `b`            | Open link in browser                     |
 | `y`            | Copy link to clipboard                   |
 | `d`            | Download enclosure, else link via yt-dlp |
 | `r` / `u`      | Mark read / unread (advances)            |
+
+Any entry the reader moves to is marked read, whether by `n`/`p` or by
+the advance after `b`, `d`, `r` or `u`, since it's now on screen being
+read. Entries skipped by a count (`3n`) are never shown and stay unread.
+Stepping back to an entry just marked with `u` marks it read again; use
+`u` from the listing to leave an entry for later.
 
 ### Download manager
 

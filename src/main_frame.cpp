@@ -1105,15 +1105,31 @@ void MainFrame::sync_preview()
         detail_->show_entry(&app_->entries[(size_t)p]);
 }
 
-void MainFrame::on_list_activated(wxDataViewEvent &)
+static void strip_unread(Entry &e, Elfeed *app);
+
+void MainFrame::on_list_activated(wxDataViewEvent &event)
 {
     // wxEVT_DATAVIEW_ITEM_ACTIVATED fires on Enter or double-click.
-    // Both gestures mean "commit to reading this one": move keyboard
-    // focus into the preview pane so the reader-mode bindings
-    // (q/Escape, n/p, b/y/d/u) take over. The preview was already
-    // showing the entry as soon as selection landed on it, so this
-    // is strictly a focus transfer — no content change.
-    if (detail_) detail_->focus_body();
+    // Both gestures mean "commit to reading this one", so like
+    // classic Elfeed's RET it marks the entry read, while plain
+    // selection (j/k, arrows, single click) still leaves it alone.
+    // Only the activated row, even inside a multi-selection, and the
+    // cursor stays put, unlike r: the user is about to read it.
+    long row = list_->row_of(event.GetItem());
+    if (row >= 0 && (size_t)row < app_->entries.size()) {
+        Entry &e = app_->entries[(size_t)row];
+        strip_unread(e, app_);
+        list_->refresh_row(row);
+        if (detail_) detail_->refresh_tags(e);
+        update_status();
+        refresh_feed_counts();
+    }
+
+    // Move keyboard focus into the preview pane so the reader-mode
+    // bindings (q/Escape, n/p, b/y/d/u) take over. With the pane
+    // hidden there is nothing to read in, and an invisible reader
+    // would swallow j/k, so focus stays in the listing.
+    if (detail_ && pane_shown("entry_detail")) detail_->focus_body();
 }
 
 void MainFrame::on_list_context_menu(wxDataViewEvent &event)
@@ -1397,6 +1413,10 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
     // codes (WXK_ESCAPE is 0x1B, below the 0x20 floor), so
     // "Escape exits reader mode" is still always available.
     if (try_preset_key(e)) return;
+    struct ReaderKey {
+        bool &flag;
+        ~ReaderKey() { flag = false; }
+    } reader_key{in_reader_key_ = true};
     if (plain) {
         switch (code) {
         case WXK_ESCAPE:
@@ -1532,8 +1552,18 @@ void MainFrame::advance_from(long row)
     if (next < 0) return;
     list_->select_only(next);
     list_->ensure_visible_row(next);
-    if (pane_shown("entry_detail"))
-        detail_->show_entry(&app_->entries[(size_t)next]);
+    if (!pane_shown("entry_detail")) return;
+    // From the reader the next entry is now what the user is
+    // reading, so it's marked read like an n step (see step_entry).
+    // Callers update the status bar and feed counts afterward.
+    // As in step_entry, select_only may already have shown it.
+    Entry &e = app_->entries[(size_t)next];
+    detail_->show_entry(&e);
+    if (in_reader_key_ && next != row) {
+        strip_unread(e, app_);
+        list_->refresh_row(next);
+        detail_->refresh_tags(e);
+    }
 }
 
 void MainFrame::step_entry(long delta)
@@ -1549,7 +1579,20 @@ void MainFrame::step_entry(long delta)
     visual_anchor_ = -1;
     list_->select_only(target);
     list_->ensure_visible_row(target);
-    detail_->show_entry(&app_->entries[(size_t)target]);
+    // Stepping in reader mode puts the new entry in front of the
+    // user to read, same as activating it from the list, so it's
+    // marked read (classic Elfeed's show-next does too). Entries
+    // jumped over by a count prefix were never shown. On macOS
+    // select_only already showed the entry, unread, through
+    // SELECTION_CHANGED, and show_entry skips a re-show of the same
+    // entry, so the subtitle needs refresh_tags.
+    Entry &e = app_->entries[(size_t)target];
+    strip_unread(e, app_);
+    list_->refresh_row(target);
+    detail_->show_entry(&e);
+    detail_->refresh_tags(e);
+    update_status();
+    refresh_feed_counts();
 }
 
 // ---- Actions -------------------------------------------------------

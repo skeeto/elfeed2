@@ -399,6 +399,12 @@ long EntryList::primary() const
     return (long)model_->GetRow(item);
 }
 
+long EntryList::row_of(const wxDataViewItem &item) const
+{
+    if (!item.IsOk()) return -1;
+    return (long)model_->GetRow(item);
+}
+
 std::vector<long> EntryList::selection() const
 {
     wxDataViewItemArray sel;
