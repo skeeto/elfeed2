@@ -300,6 +300,8 @@ bool fetch_process_results(Elfeed *app)
 
     if (results.empty()) return just_finished;
 
+    bool titles_changed = false;
+
     for (auto &r : results) {
         Feed *feed = nullptr;
         for (auto &f : app->feeds) {
@@ -364,8 +366,10 @@ bool fetch_process_results(Elfeed *app)
                                                      : "tag-link",
                        rule->tag.c_str(), msg.c_str());
 
-        if (!parsed.feed_title.empty())
+        if (!parsed.feed_title.empty() && parsed.feed_title != feed->title) {
             feed->title = parsed.feed_title;
+            titles_changed = true;
+        }
 
         // Entries go in before the new validators are persisted: if
         // the process dies between the two writes, the next fetch is
@@ -377,10 +381,12 @@ bool fetch_process_results(Elfeed *app)
             db_update_feed(app, *feed);
         db_add_entries(app, parsed.entries);
 
-        if (!r.etag.empty())
-            feed->etag = r.etag;
-        if (!r.last_modified.empty())
-            feed->last_modified = r.last_modified;
+        // Both validators follow the latest full response. A stale
+        // ETag the server no longer sends would otherwise ride along
+        // with a fresh Last-Modified forever, and If-None-Match
+        // overrides If-Modified-Since, so every fetch would be a 200.
+        feed->etag = r.etag;
+        feed->last_modified = r.last_modified;
         if (!r.final_url.empty() && r.final_url != r.url) {
             // Log only when the canonical URL first appears or
             // changes, so repeated fetches of a stable redirect
@@ -415,9 +421,10 @@ bool fetch_process_results(Elfeed *app)
         feed->last_update = (double)time(nullptr);
         db_update_feed(app, *feed);
     }
-    // A successful fetch may have changed self-declared feed titles
-    // (or filled them in for the first time). Refresh the display map
-    // so the entry list and detail panel pick the new title up.
-    db_load_feed_titles(app);
+    // A new self-declared title (or the first one) must reach the
+    // display map. The reload scans every feed row ever stored, and
+    // this runs on the UI thread once per wake, so skip it when no
+    // title changed, as for 304s and errors.
+    if (titles_changed) db_load_feed_titles(app);
     return true;
 }
