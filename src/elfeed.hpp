@@ -374,8 +374,9 @@ int64_t db_tag_mark_read(Elfeed *app, const std::string &tag);
 // Add each configured feed's autotags to all of its existing entries,
 // which the fetch path tags only on first sight. Returns the number
 // of distinct entries that gain at least one tag; with `dry_run` the
-// DB is left untouched and the count is what would happen. Touches
-// only the DB: callers must requery app->entries.
+// DB is left untouched and the count is what would happen. A failure
+// is logged and returns 0. Touches only the DB: callers must requery
+// app->entries.
 int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 // Empty the image cache and VACUUM the DB. Returns approximate
 // bytes freed (file-size delta before → after), or -1 after logging
@@ -383,13 +384,16 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 // UI thread while running — VACUUM rebuilds the whole file, so
 // call under a wxBusyInfo for visible feedback.
 int64_t db_reclaim_space(Elfeed *app);
-void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
+// The tag writers return false after logging when the write failed,
+// in which case the DB still has the old tags.
+bool db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag);
-void db_untag(Elfeed *app, const std::string &ns, const std::string &id,
+bool db_untag(Elfeed *app, const std::string &ns, const std::string &id,
               const std::string &tag);
 // Add (add=true) or remove every tag in `tags` on every entry, in one
 // transaction, so tagging a long visual range costs a single fsync.
-void db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
+// All or nothing.
+bool db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
                     const std::vector<std::string> &tags, bool add);
 // Every distinct tag in use, sorted, for tag-entry completion.
 void db_all_tags(Elfeed *app, std::vector<std::string> &out);

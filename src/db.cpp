@@ -206,6 +206,11 @@ std::string db_open(Elfeed *app)
     sqlite3_exec(app->db, "PRAGMA journal_size_limit=67108864",
                  nullptr, nullptr, nullptr);
     sqlite3_exec(app->db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
+    // Only an outside writer (the sqlite3 shell, a script) can hold
+    // the lock, since this app has one connection. Without a timeout
+    // a write during its transaction fails at once, and a read mark
+    // or tag edit is lost. Short, because it blocks the UI thread.
+    sqlite3_busy_timeout(app->db, 2000);
 
     // A file that isn't a database, or a system SQLite without FTS5,
     // fails here. The handle stays open, since reads may still work.
@@ -270,6 +275,29 @@ void db_close(Elfeed *app)
     }
 }
 
+// Prepare `sql`, logging the failure. Write paths use it so a lost
+// write leaves a line in the Log panel instead of vanishing.
+static bool prepare_logged(Elfeed *app, const char *what, const char *sql,
+                           sqlite3_stmt **stmt)
+{
+    if (sqlite3_prepare_v2(app->db, sql, -1, stmt, nullptr) == SQLITE_OK)
+        return true;
+    elfeed_log(app, LOG_ERROR, "%s: prepare: %s", what,
+               sqlite3_errmsg(app->db));
+    return false;
+}
+
+// Step a write statement to completion and finalize it, logging the
+// failure.
+static bool step_logged(Elfeed *app, const char *what, sqlite3_stmt *stmt)
+{
+    bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (!ok)
+        elfeed_log(app, LOG_ERROR, "%s: %s", what, sqlite3_errmsg(app->db));
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 void db_update_feed(Elfeed *app, const Feed &feed)
 {
     if (!app->db) return;
@@ -282,7 +310,7 @@ void db_update_feed(Elfeed *app, const Feed &feed)
         " canonical_url=excluded.canonical_url,"
         " failures=excluded.failures,last_update=excluded.last_update";
     sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    if (!prepare_logged(app, "db update feed", sql, &stmt))
         return;
     sqlite3_bind_text(stmt, 1, feed.url.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, feed.title.c_str(), -1, SQLITE_TRANSIENT);
@@ -292,8 +320,7 @@ void db_update_feed(Elfeed *app, const Feed &feed)
     sqlite3_bind_text(stmt, 6, feed.canonical_url.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 7, feed.failures);
     sqlite3_bind_double(stmt, 8, feed.last_update);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    step_logged(app, "db update feed", stmt);
 }
 
 void db_set_user_title(Elfeed *app, const std::string &url,
@@ -307,15 +334,14 @@ void db_set_user_title(Elfeed *app, const std::string &url,
         "INSERT INTO feed (url,title_user) VALUES (?,?)"
         " ON CONFLICT(url) DO UPDATE SET title_user=excluded.title_user";
     sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    if (!prepare_logged(app, "db set title", sql, &stmt))
         return;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
     if (title.empty())
         sqlite3_bind_null(stmt, 2);
     else
         sqlite3_bind_text(stmt, 2, title.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    step_logged(app, "db set title", stmt);
 }
 
 void db_load_feed_titles(Elfeed *app)
@@ -1323,13 +1349,11 @@ int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
         " (SELECT 1 FROM entry e WHERE e.namespace=entry_tag.namespace"
         "  AND e.id=entry_tag.entry_id AND e.feed_url=?)";
     sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    if (!prepare_logged(app, "db mark feed read", sql, &stmt))
         return 0;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
-    int64_t n = 0;
-    if (sqlite3_step(stmt) == SQLITE_DONE) n = sqlite3_changes(app->db);
-    sqlite3_finalize(stmt);
-    return n;
+    if (!step_logged(app, "db mark feed read", stmt)) return 0;
+    return sqlite3_changes(app->db);
 }
 
 void db_tag_unread_counts(
@@ -1363,13 +1387,11 @@ int64_t db_tag_mark_read(Elfeed *app, const std::string &tag)
         " (SELECT 1 FROM entry_tag t WHERE t.namespace=entry_tag.namespace"
         "  AND t.entry_id=entry_tag.entry_id AND t.tag=?)";
     sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    if (!prepare_logged(app, "db mark tag read", sql, &stmt))
         return 0;
     sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
-    int64_t n = 0;
-    if (sqlite3_step(stmt) == SQLITE_DONE) n = sqlite3_changes(app->db);
-    sqlite3_finalize(stmt);
-    return n;
+    if (!step_logged(app, "db mark tag read", stmt)) return 0;
+    return sqlite3_changes(app->db);
 }
 
 int64_t db_apply_autotags(Elfeed *app, bool dry_run)
@@ -1385,33 +1407,53 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     // url goes in: entries are stored under it even after a
     // redirect, and rows under the canonical URL belong to whatever
     // feed is subscribed there.
-    sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
-    sqlite3_exec(app->db,
-        "CREATE TEMP TABLE autotag (feed_url TEXT, tag TEXT,"
-        " PRIMARY KEY (feed_url, tag))",
-        nullptr, nullptr, nullptr);
+    //
+    // Any failure returns 0 after logging. The caller has no error
+    // path, and 0 at least never claims tags that weren't written.
+    // The error text is captured at the failing call because the
+    // ROLLBACK that follows resets sqlite3_errmsg.
+    auto fail = [app](const char *what, char *err) -> int64_t {
+        elfeed_log(app, LOG_ERROR, "db apply feed tags: %s: %s", what,
+                   err ? err : sqlite3_errmsg(app->db));
+        sqlite3_free(err);
+        if (!sqlite3_get_autocommit(app->db))
+            sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return 0;
+    };
+    char *err = nullptr;
+    if (sqlite3_exec(app->db, "BEGIN IMMEDIATE", nullptr, nullptr, &err)
+        != SQLITE_OK)
+        return fail("begin", err);
+    if (sqlite3_exec(app->db,
+            "CREATE TEMP TABLE autotag (feed_url TEXT, tag TEXT,"
+            " PRIMARY KEY (feed_url, tag))",
+            nullptr, nullptr, &err) != SQLITE_OK)
+        return fail("stage", err);
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(app->db,
             "INSERT OR IGNORE INTO temp.autotag VALUES (?,?)",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
-        return 0;
-    }
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return fail("stage", nullptr);
+    bool staged = true;
     for (auto &f : app->feeds) {
         for (auto &tag : f.autotags) {
             sqlite3_bind_text(stmt, 1, f.url.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt, 2, tag.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
+            staged = sqlite3_step(stmt) == SQLITE_DONE;
             sqlite3_reset(stmt);
+            if (!staged) break;
         }
+        if (!staged) break;
     }
     sqlite3_finalize(stmt);
+    if (!staged)
+        return fail("stage", nullptr);
 
     // Distinct entries rather than (entry, tag) pairs: the user
     // thinks in entries, and a feed with two autotags would otherwise
     // read as twice its size. Counted inside the transaction so the
     // figure matches what the INSERT below does.
-    int64_t n = 0;
+    int64_t n = -1;
     if (sqlite3_prepare_v2(app->db,
             "SELECT COUNT(*) FROM (SELECT DISTINCT e.namespace, e.id"
             " FROM temp.autotag a CROSS JOIN entry e"
@@ -1424,6 +1466,8 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
             n = sqlite3_column_int64(stmt, 0);
         sqlite3_finalize(stmt);
     }
+    if (n < 0)
+        return fail("count", nullptr);
     if (dry_run || n == 0) {
         // Discards the temp table along with everything else.
         sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -1431,63 +1475,85 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     }
     // The entry_tag primary key lets OR IGNORE skip tags an entry
     // already has, whether from first sight or added by hand.
-    sqlite3_exec(app->db,
-        "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
-        " SELECT e.namespace, e.id, a.tag"
-        " FROM temp.autotag a CROSS JOIN entry e"
-        "  ON e.feed_url=a.feed_url",
-        nullptr, nullptr, nullptr);
-    sqlite3_exec(app->db, "DROP TABLE temp.autotag",
-                 nullptr, nullptr, nullptr);
-    sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr);
+    if (sqlite3_exec(app->db,
+            "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
+            " SELECT e.namespace, e.id, a.tag"
+            " FROM temp.autotag a CROSS JOIN entry e"
+            "  ON e.feed_url=a.feed_url",
+            nullptr, nullptr, &err) != SQLITE_OK)
+        return fail("insert", err);
+    if (sqlite3_exec(app->db, "DROP TABLE temp.autotag",
+                     nullptr, nullptr, &err) != SQLITE_OK)
+        return fail("drop", err);
+    if (sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, &err)
+        != SQLITE_OK)
+        return fail("commit", err);
     return n;
 }
 
-void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
+static bool tag_write(Elfeed *app, const char *what, const char *sql,
+                      const std::string &ns, const std::string &id,
+                      const std::string &tag)
+{
+    if (!app->db) return false;
+    sqlite3_stmt *stmt;
+    if (!prepare_logged(app, what, sql, &stmt))
+        return false;
+    sqlite3_bind_text(stmt, 1, ns.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, tag.c_str(), -1, SQLITE_TRANSIENT);
+    return step_logged(app, what, stmt);
+}
+
+bool db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag)
 {
-    if (!app->db) return;
-    const char *sql =
+    return tag_write(app, "db tag",
         "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
-        " VALUES (?,?,?)";
-    sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
-        return;
-    sqlite3_bind_text(stmt, 1, ns.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, tag.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+        " VALUES (?,?,?)", ns, id, tag);
 }
 
-void db_untag(Elfeed *app, const std::string &ns, const std::string &id,
+bool db_untag(Elfeed *app, const std::string &ns, const std::string &id,
               const std::string &tag)
 {
-    if (!app->db) return;
-    const char *sql =
-        "DELETE FROM entry_tag WHERE namespace=? AND entry_id=? AND tag=?";
-    sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
-        return;
-    sqlite3_bind_text(stmt, 1, ns.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, tag.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    return tag_write(app, "db untag",
+        "DELETE FROM entry_tag WHERE namespace=? AND entry_id=? AND tag=?",
+        ns, id, tag);
 }
 
-void db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
+bool db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
                     const std::vector<std::string> &tags, bool add)
 {
-    if (!app->db || entries.empty() || tags.empty()) return;
-    sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
+    if (!app->db || entries.empty() || tags.empty()) return true;
+    // IMMEDIATE takes the write lock up front, so the busy timeout
+    // applies here rather than failing the first write mid-loop.
+    if (sqlite3_exec(app->db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr)
+        != SQLITE_OK) {
+        elfeed_log(app, LOG_ERROR, "db tag entries: begin: %s",
+                   sqlite3_errmsg(app->db));
+        return false;
+    }
+    // Stop at the first failure: after SQLITE_FULL or an I/O error
+    // SQLite may already have rolled back, and the rest of the loop
+    // would then apply statement by statement in autocommit.
+    bool ok = true;
     for (const Entry *e : entries) {
         for (const auto &t : tags) {
-            if (add) db_tag(app, e->namespace_, e->id, t);
-            else     db_untag(app, e->namespace_, e->id, t);
+            ok = add ? db_tag(app, e->namespace_, e->id, t)
+                     : db_untag(app, e->namespace_, e->id, t);
+            if (!ok) break;
         }
+        if (!ok) break;
     }
-    sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr);
+    if (ok && sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr)
+              != SQLITE_OK) {
+        elfeed_log(app, LOG_ERROR, "db tag entries: commit: %s",
+                   sqlite3_errmsg(app->db));
+        ok = false;
+    }
+    if (!ok && !sqlite3_get_autocommit(app->db))
+        sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+    return ok;
 }
 
 void db_all_tags(Elfeed *app, std::vector<std::string> &out)
@@ -1514,12 +1580,11 @@ void db_save_ui_state(Elfeed *app, const char *key, const char *value)
         "INSERT INTO ui_state (key,value) VALUES (?,?)"
         " ON CONFLICT(key) DO UPDATE SET value=excluded.value";
     sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    if (!prepare_logged(app, "db save ui state", sql, &stmt))
         return;
     sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    step_logged(app, "db save ui state", stmt);
 }
 
 std::string db_load_ui_state(Elfeed *app, const char *key)
