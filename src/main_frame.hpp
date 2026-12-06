@@ -70,7 +70,23 @@ private:
     // typing path to bound live-filter work to one viewport. Other
     // paths (import, Ctrl+L, fetch-arrival, blur) pass 0 for a
     // full-fidelity requery.
-    void requery(int default_limit = 0);
+    //
+    // `keep_view` is for requeries the user didn't ask for (fetch
+    // arrivals): the whole selection and visual anchor are carried
+    // over, the list isn't scrolled, and a selected entry that left
+    // the result set is replaced by its nearest surviving neighbour
+    // rather than row 0.
+    void requery(int default_limit = 0, bool keep_view = false);
+    // Fetch results drained since the last fetch_refresh: requery and
+    // refresh the fetch-derived panes once, through
+    // fetch_refresh_timer_, rather than per result.
+    void fetch_refresh();
+    // Bracket a popup menu or modal dialog whose outcome acts on the
+    // current selection. Wakes are dispatched inside their nested
+    // event loops, and a fetch_refresh there would retarget the
+    // chosen command, so it waits until the outermost end_popup.
+    void begin_popup() { popup_depth_++; }
+    void end_popup();
     void update_status();
     // update_status for callers that aren't a user action (UI wakes,
     // the minute tick): leaves a live flash_status message alone.
@@ -205,6 +221,17 @@ private:
     // same entry hits show_entry's same-entry guard, so it must
     // re-render explicitly to pick them up.
     bool preview_images_stale_ = false;
+    wxTimer fetch_refresh_timer_;
+    bool fetch_dirty_ = false;
+    int popup_depth_ = 0;
+    // Whether the frame's last child focus went into the reader. See
+    // fetch_refresh.
+    bool reader_focused_ = false;
+    // Set while requery restores a selection, during which macOS fires
+    // SELECTION_CHANGED for each programmatic change; requery renders
+    // the final primary row itself.
+    bool restoring_selection_ = false;
+
     // Coalesces preview re-renders for image arrivals. Each image is
     // fetched on its own thread with its own wake, and every render
     // decodes every cached image again, so one render per arrival is

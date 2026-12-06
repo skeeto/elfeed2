@@ -38,6 +38,8 @@
 #include <cctype>
 #include <cstdio>
 #include <set>
+#include <string_view>
+#include <unordered_map>
 
 enum {
     ID_Fetch = wxID_HIGHEST + 1,
@@ -184,6 +186,10 @@ MainFrame::MainFrame(Elfeed *app)
     Bind(wxEVT_TIMER,
          [this](wxTimerEvent &) { commit_filter(/*capped=*/true); },
          filter_debounce_.GetId());
+
+    fetch_refresh_timer_.SetOwner(this);
+    Bind(wxEVT_TIMER, [this](wxTimerEvent &) { fetch_refresh(); },
+         fetch_refresh_timer_.GetId());
 
     image_relayout_timer_.SetOwner(this);
     Bind(wxEVT_TIMER,
@@ -525,6 +531,9 @@ void MainFrame::bind_events()
     // FindFocus may still report the old one mid-handoff on Cocoa.
     Bind(wxEVT_CHILD_FOCUS, [this](wxChildFocusEvent &e) {
         e.Skip();  // wxControlContainer tracks the last focused child
+        reader_focused_ = false;
+        for (wxWindow *w = e.GetWindow(); w; w = w->GetParent())
+            if (w == detail_) reader_focused_ = true;
         if (pending_count_ == 0) return;
         for (wxWindow *w = e.GetWindow(); w; w = w->GetParent()) {
             if (w == list_ || w == detail_) return;
@@ -535,18 +544,87 @@ void MainFrame::bind_events()
 
 // ---- Data plumbing -------------------------------------------------
 
-void MainFrame::requery(int default_limit)
+namespace {
+
+// Entry keys saved across a requery, matched against the new rows by
+// id through string_views so the pass over a large listing allocates
+// nothing per row. The namespace is checked on a hit.
+struct SavedKeys {
+    std::vector<std::pair<std::string, std::string>> keys;  // ns, id
+    std::unordered_multimap<std::string_view, size_t> by_id;
+
+    size_t add(const Entry &e)
+    {
+        keys.emplace_back(e.namespace_, e.id);
+        return keys.size() - 1;
+    }
+    // After the last add: the views point into `keys`.
+    void index()
+    {
+        by_id.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); i++)
+            by_id.emplace(keys[i].second, i);
+    }
+    template <typename F> void match(const Entry &e, F f) const
+    {
+        auto [it, end] = by_id.equal_range(e.id);
+        for (; it != end; ++it)
+            if (keys[it->second].first == e.namespace_) f(it->second);
+    }
+};
+
+} // namespace
+
+void MainFrame::requery(int default_limit, bool keep_view)
 {
     // Row indices are about to change; the old anchor no longer
-    // points to the same entry. Exit visual mode silently — the
-    // user's selection will be re-homed by the ns/id lookup below.
+    // points to the same entry. A user-driven requery exits visual
+    // mode silently — the user's selection will be re-homed by the
+    // ns/id lookup below. keep_view re-homes the anchor instead.
+    long old_anchor = visual_anchor_;
     visual_anchor_ = -1;
 
     std::string sel_ns, sel_id;
     long primary = list_->primary();
-    if (primary >= 0 && (size_t)primary < app_->entries.size()) {
+    bool have_primary =
+        primary >= 0 && (size_t)primary < app_->entries.size();
+    if (have_primary) {
         sel_ns = app_->entries[(size_t)primary].namespace_;
         sel_id = app_->entries[(size_t)primary].id;
+    }
+
+    // For keep_view: the selection beyond the primary row, the visual
+    // anchor, and the rows around the primary, nearest first,
+    // alternating below and above. The neighbours stand in for a
+    // primary entry that drops out (marked read under +unread): the
+    // entry after it is where the cursor would have gone anyway. A
+    // bounded window, since a long run of rows all leaving at once
+    // is the unusual case and row 0 is an acceptable answer there.
+    SavedKeys saved;
+    size_t nsel = 0;
+    size_t anchor_key = (size_t)-1;
+    size_t neighbours_begin = 0;
+    if (keep_view) {
+        std::vector<long> sel = list_->selection();
+        if (sel.size() > 1) {
+            for (long i : sel)
+                if (i >= 0 && (size_t)i < app_->entries.size())
+                    saved.add(app_->entries[(size_t)i]);
+            nsel = saved.keys.size();
+        }
+        if (old_anchor >= 0 && (size_t)old_anchor < app_->entries.size())
+            anchor_key = saved.add(app_->entries[(size_t)old_anchor]);
+        neighbours_begin = saved.keys.size();
+        if (have_primary) {
+            long n = (long)app_->entries.size();
+            for (long d = 1; d <= 64; d++) {
+                if (primary + d < n)
+                    saved.add(app_->entries[(size_t)(primary + d)]);
+                if (primary - d >= 0)
+                    saved.add(app_->entries[(size_t)(primary - d)]);
+            }
+        }
+        saved.index();
     }
 
     // Caller decides whether to apply a default row cap. Live-
@@ -572,8 +650,8 @@ void MainFrame::requery(int default_limit)
     list_->refresh_items();
     // Note: activity_ is filter-independent, driven by the DB
     // directly, so a requery (which runs on every filter keystroke)
-    // should not trigger it. Activity refresh happens on_wake when
-    // new_entries lands, on pane-show, and after import.
+    // should not trigger it. Activity refresh happens in
+    // fetch_refresh, on pane-show, and after import.
 
     long new_primary = -1;
     if (!sel_ns.empty()) {
@@ -585,10 +663,56 @@ void MainFrame::requery(int default_limit)
             }
         }
     }
-    if (new_primary < 0 && !app_->entries.empty()) new_primary = 0;
-    if (new_primary >= 0) {
-        list_->select_only(new_primary);
-        list_->ensure_visible_row(new_primary);
+
+    if (!keep_view) {
+        if (new_primary < 0 && !app_->entries.empty()) new_primary = 0;
+        if (new_primary >= 0) {
+            list_->select_only(new_primary);
+            list_->ensure_visible_row(new_primary);
+        }
+    } else {
+        std::vector<long> new_sel;
+        long new_anchor = -1;
+        long nearest = -1;
+        size_t nearest_key = (size_t)-1;
+        if (!saved.keys.empty()) {
+            for (size_t i = 0; i < app_->entries.size(); i++) {
+                saved.match(app_->entries[i], [&](size_t k) {
+                    if (k < nsel) new_sel.push_back((long)i);
+                    if (k == anchor_key) new_anchor = (long)i;
+                    if (k >= neighbours_begin && k < nearest_key) {
+                        nearest_key = k;
+                        nearest = (long)i;
+                    }
+                });
+            }
+        }
+        std::sort(new_sel.begin(), new_sel.end());
+        new_sel.erase(std::unique(new_sel.begin(), new_sel.end()),
+                      new_sel.end());
+        if (new_primary < 0) {
+            if (!new_sel.empty())    new_primary = new_sel.front();
+            else if (nearest >= 0)   new_primary = nearest;
+            else if (!app_->entries.empty()) new_primary = 0;
+        }
+        restoring_selection_ = true;
+        if (new_sel.size() > 1) {
+            auto *model =
+                static_cast<wxDataViewVirtualListModel *>(list_->GetModel());
+            wxDataViewItemArray items;
+            items.reserve(new_sel.size());
+            for (long r : new_sel)
+                items.push_back(model->GetItem((unsigned)r));
+            list_->SetSelections(items);
+            if (new_primary >= 0)
+                list_->SetCurrentItem(model->GetItem((unsigned)new_primary));
+            visual_anchor_ = new_anchor;
+        } else if (new_primary >= 0) {
+            list_->select_only(new_primary);
+            // A one-row visual range is just its anchor.
+            if (new_anchor == new_primary) visual_anchor_ = new_anchor;
+        }
+        restoring_selection_ = false;
     }
 
     // Rendering the preview is only useful when the pane is
@@ -772,16 +896,16 @@ void MainFrame::set_filter_to_category(const std::string &tag)
 
 void MainFrame::on_wake(wxThreadEvent &)
 {
-    bool new_entries = fetch_process_results(app_);
-    if (new_entries) {
-        requery();
-        if (feeds_) feeds_->refresh();  // titles may have been filled in
-        // Activity's DB query is the only one of the bottom panes
-        // that touches real storage, so gate it on new entries
-        // actually landing (rather than refreshing on every wake).
-        // When hidden, the refresh is skipped entirely; toggle_pane
-        // freshens the data on next show.
-        if (pane_shown("activity") && activity_) activity_->refresh();
+    // Every drained result (304s and errors included) and the end of
+    // a batch return true here. The refresh costs a full listing
+    // query plus the Feeds panel's grouped queries, too much to run
+    // per result, so results only mark it due; the timer is not
+    // restarted while pending, so arrivals still show up steadily
+    // during a long fetch.
+    if (fetch_process_results(app_)) {
+        fetch_dirty_ = true;
+        if (!fetch_refresh_timer_.IsRunning())
+            fetch_refresh_timer_.StartOnce(500);
     }
     // Drain the inline-image inbox: worker threads push downloaded
     // bytes, we write them to the cache table, and if anything
@@ -806,6 +930,43 @@ void MainFrame::on_wake(wxThreadEvent &)
     download_tick(app_);
     if (pane_shown("log")       && log_)       log_->refresh();
     if (pane_shown("downloads") && downloads_) downloads_->refresh();
+}
+
+void MainFrame::fetch_refresh()
+{
+    if (!fetch_dirty_ || popup_depth_ > 0) return;  // see end_popup
+    // While the user reads in the preview, the entry they opened was
+    // just marked read, and under a +unread filter the requery would
+    // drop it and swap the article out from under them. Hold the
+    // refresh until focus leaves the reader. FindFocus is null while
+    // another app is active (a link opened in the browser, Alt-Tab),
+    // and focus returns to the same window on reactivation, so then
+    // the last child focus the frame saw decides.
+    wxWindow *focus = wxWindow::FindFocus();
+    bool reading = !focus && reader_focused_;
+    for (wxWindow *w = focus; w; w = w->GetParent())
+        if (w == detail_) reading = true;
+    if (reading) {
+        fetch_refresh_timer_.StartOnce(500);
+        return;
+    }
+    fetch_dirty_ = false;
+    requery(0, /*keep_view=*/true);
+    // Feed titles may have been filled in. Hidden panes catch up in
+    // toggle_pane.
+    if (pane_shown("feeds") && feeds_) feeds_->refresh();
+    // Activity's DB query is the only one of the bottom panes that
+    // touches real storage, so it waits for a fetch refresh rather
+    // than running on every wake.
+    if (pane_shown("activity") && activity_) activity_->refresh();
+    update_status_background();
+}
+
+void MainFrame::end_popup()
+{
+    if (--popup_depth_ == 0 && fetch_dirty_
+        && !fetch_refresh_timer_.IsRunning())
+        fetch_refresh_timer_.StartOnce(500);
 }
 
 void MainFrame::on_filter_text(wxCommandEvent &)
@@ -1365,6 +1526,7 @@ void MainFrame::on_close(wxCloseEvent &)
     // Destroy() defers the deletion, and these would otherwise run
     // requeries and renders on a frame that is going away.
     image_relayout_timer_.Stop();
+    fetch_refresh_timer_.Stop();
 
     mgr_.UnInit();
     Destroy();
@@ -1393,6 +1555,7 @@ void MainFrame::on_pane_close(wxAuiManagerEvent &e)
 
 void MainFrame::on_list_selected(wxDataViewEvent &)
 {
+    if (restoring_selection_) return;
     // wxDataViewCtrl's SELECTION_CHANGED event fires natively when
     // the user clicks a row or moves with arrow keys — also (by
     // accident, really) when programmatic Select() runs on macOS.
@@ -1531,6 +1694,7 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
     menu.AppendSeparator();
     menu.Append(ID_FilterFeed, "&Filter to This Feed");
 
+    begin_popup();
     int choice = list_->GetPopupMenuSelectionFromUser(menu);
     switch (choice) {
     case ID_Browser:    action_open_in_browser(); break;
@@ -1551,6 +1715,7 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
         break;
     }
     }
+    end_popup();
 }
 
 // Bare modifier presses arrive through wxEVT_CHAR_HOOK on Windows
@@ -2057,9 +2222,17 @@ void MainFrame::action_edit_tags(bool add)
     for (long i : list_->selection())
         if (i >= 0 && (size_t)i < app_->entries.size()) rows.push_back(i);
     if (rows.empty()) return;
-    // ShowModal runs a nested event loop, where on_wake may requery
-    // and refill app_->entries, so identify the selection by key and
-    // re-resolve the rows after the dialog closes.
+    // ShowModal runs a nested event loop, where a fetch refresh would
+    // requery and could drop the selected entries from the listing
+    // before the tags are applied, so it waits until we're done.
+    // Other requeries can't be started from inside the dialog, but
+    // identify the selection by key anyway and re-resolve the rows
+    // after it closes.
+    begin_popup();
+    struct PopupEnd {
+        MainFrame *frame;
+        ~PopupEnd() { frame->end_popup(); }
+    } popup_end{this};
     std::set<std::pair<std::string, std::string>> keys;
     for (long i : rows) {
         const Entry &e = app_->entries[(size_t)i];
