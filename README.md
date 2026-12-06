@@ -132,6 +132,12 @@ spaces, but not a `#` set off by whitespace, which starts a comment.
 Rules run in order after `tag`, global rules first, and only when an entry
 is first seen: changing a rule doesn't retag entries already fetched.
 
+Autotags are first-sight too, so a newly added `tag` line leaves older
+entries untouched. Elfeed > Apply Feed Tags to Old Entries adds each
+feed's current autotags to all of its stored entries. It doesn't re-run
+tag rules, so it restores any autotag you removed by hand or that a
+`-TAG` rule stripped.
+
 ### Aliases (macros)
 
 An `alias NAME TEMPLATE` directive defines a shortcut. Using the alias

@@ -130,6 +130,7 @@ private:
     void on_edit_config(wxCommandEvent &);
     void on_show_config(wxCommandEvent &);
     void on_subscribe(wxCommandEvent &);
+    void on_apply_autotags(wxCommandEvent &);
     void on_import_classic(wxCommandEvent &);
     void do_import_classic();  // deferred via CallAfter
     void on_reclaim_space(wxCommandEvent &);

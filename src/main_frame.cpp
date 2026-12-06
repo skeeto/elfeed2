@@ -46,6 +46,7 @@ enum {
     ID_EditConfig,
     ID_ShowConfig,
     ID_Subscribe,
+    ID_ApplyAutotags,
     ID_ReclaimSpace,
     ID_DownloadURL,
     ID_ToggleFeeds,
@@ -218,6 +219,8 @@ void MainFrame::build_menus()
     m_elfeed->Append(ID_ShowConfig, "&Show Config File");
     // &S is Show Config File's, so B for the mnemonic.
     m_elfeed->Append(ID_Subscribe, wxT("Su&bscribe to Feed…"));
+    m_elfeed->Append(ID_ApplyAutotags,
+                     wxT("&Apply Feed Tags to Old Entries…"));
     // Download &URL... — `U` mnemonic so we don't collide with the
     // `D` that's already in "Reclaim &Disk Space…" below. The
     // menu accelerator is Ctrl+Shift+D; the bare `p` key also
@@ -424,6 +427,7 @@ void MainFrame::bind_events()
     Bind(wxEVT_MENU, &MainFrame::on_edit_config,      this, ID_EditConfig);
     Bind(wxEVT_MENU, &MainFrame::on_show_config,      this, ID_ShowConfig);
     Bind(wxEVT_MENU, &MainFrame::on_subscribe,        this, ID_Subscribe);
+    Bind(wxEVT_MENU, &MainFrame::on_apply_autotags,   this, ID_ApplyAutotags);
     Bind(wxEVT_MENU, &MainFrame::on_import_classic,   this, ID_ImportClassic);
     Bind(wxEVT_MENU, &MainFrame::on_reclaim_space,    this, ID_ReclaimSpace);
     Bind(wxEVT_MENU,
@@ -1045,6 +1049,35 @@ void MainFrame::on_subscribe(wxCommandEvent &)
             "Subscribed to %s; it will be fetched on the next Fetch All",
             wurl));
     }
+}
+
+void MainFrame::on_apply_autotags(wxCommandEvent &)
+{
+    // An explicit command rather than part of Reload Config: applying
+    // on every reload would put back tags the user deliberately
+    // removed with `-`.
+    int64_t n = db_apply_autotags(app_, true);
+    if (n == 0) {
+        flash_status("All entries already have their feeds' tags");
+        return;
+    }
+    // Confirm because there's no undo: the added tags are
+    // indistinguishable from ones the entries had all along.
+    wxString msg = wxString::Format(
+        "Add feed tags to %lld old %s?", (long long)n,
+        n == 1 ? "entry" : "entries");
+    if (wxMessageBox(msg, wxT("Apply Feed Tags to Old Entries"),
+                     wxYES_NO | wxICON_QUESTION, this) != wxYES)
+        return;
+
+    // Recounted rather than reusing n: a fetch drained while the
+    // dialog was up may have added or tagged entries.
+    n = db_apply_autotags(app_, false);
+    // requery re-renders the preview, so its tag subtitle picks up
+    // the new tags, and feed counts cover an autotag of `unread`.
+    entries_changed();
+    flash_status(wxString::Format(
+        "Tagged %lld %s", (long long)n, n == 1 ? "entry" : "entries"));
 }
 
 void MainFrame::on_import_classic(wxCommandEvent &)

@@ -1055,6 +1055,75 @@ int64_t db_tag_mark_read(Elfeed *app, const std::string &tag)
     return n;
 }
 
+int64_t db_apply_autotags(Elfeed *app, bool dry_run)
+{
+    if (!app->db) return 0;
+    // Autotags live in the config, not the DB, so stage the
+    // (feed_url, tag) pairs in a temp table and let one set-based
+    // statement join them against idx_entry_feed. A VALUES list of
+    // bound parameters would hit SQLITE_MAX_VARIABLE_NUMBER (999 on
+    // older distro builds) with enough feeds. Both url and
+    // canonical_url go in because a redirected feed's entries are
+    // stored under the address it redirected to.
+    sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
+    sqlite3_exec(app->db,
+        "CREATE TEMP TABLE autotag (feed_url TEXT, tag TEXT,"
+        " PRIMARY KEY (feed_url, tag))",
+        nullptr, nullptr, nullptr);
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db,
+            "INSERT OR IGNORE INTO temp.autotag VALUES (?,?)",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return 0;
+    }
+    for (auto &f : app->feeds) {
+        for (auto &tag : f.autotags) {
+            for (const std::string *u : {&f.url, &f.canonical_url}) {
+                if (u->empty()) continue;
+                sqlite3_bind_text(stmt, 1, u->c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, tag.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(stmt);
+                sqlite3_reset(stmt);
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    // Distinct entries rather than (entry, tag) pairs: the user
+    // thinks in entries, and a feed with two autotags would otherwise
+    // read as twice its size. Counted inside the transaction so the
+    // figure matches what the INSERT below does.
+    int64_t n = 0;
+    if (sqlite3_prepare_v2(app->db,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT e.namespace, e.id"
+            " FROM entry e JOIN temp.autotag a ON e.feed_url=a.feed_url"
+            " WHERE NOT EXISTS (SELECT 1 FROM entry_tag t"
+            "  WHERE t.namespace=e.namespace AND t.entry_id=e.id"
+            "  AND t.tag=a.tag))",
+            -1, &stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            n = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    if (dry_run || n == 0) {
+        // Discards the temp table along with everything else.
+        sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return n;
+    }
+    // The entry_tag primary key lets OR IGNORE skip tags an entry
+    // already has, whether from first sight or added by hand.
+    sqlite3_exec(app->db,
+        "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
+        " SELECT e.namespace, e.id, a.tag"
+        " FROM entry e JOIN temp.autotag a ON e.feed_url=a.feed_url",
+        nullptr, nullptr, nullptr);
+    sqlite3_exec(app->db, "DROP TABLE temp.autotag",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr);
+    return n;
+}
+
 void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag)
 {

@@ -359,6 +359,12 @@ void db_tag_unread_counts(
 // Remove `unread` from every entry tagged `tag`. Returns the number
 // of entries changed. Touches only the DB, like db_feed_mark_read.
 int64_t db_tag_mark_read(Elfeed *app, const std::string &tag);
+// Add each configured feed's autotags to all of its existing entries,
+// which the fetch path tags only on first sight. Returns the number
+// of distinct entries that gain at least one tag; with `dry_run` the
+// DB is left untouched and the count is what would happen. Touches
+// only the DB: callers must requery app->entries.
+int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 // Empty the image cache and VACUUM the DB. Returns approximate
 // bytes freed (file-size delta before → after). Blocks on the
 // UI thread while running — VACUUM rebuilds the whole file, so
