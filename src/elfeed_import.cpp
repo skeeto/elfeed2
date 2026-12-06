@@ -14,11 +14,15 @@
 //   #s(elfeed-entry ID TITLE LINK DATE CONTENT CONTENT-TYPE ENCLOSURES TAGS FEED-ID META)
 //
 // We only parse the subset of Emacs Lisp needed to handle this file:
-// symbols (`nil`, `foo`, `:keyword`), strings ("..."), integers/floats,
-// lists `(a b c)`, cons cells `(a . b)`, hash tables / cl-structs
-// `#s(...)`, vectors `[...]`, reader reference/label forms `#NUM=...`
-// and `#NUM#` (ignored — our file doesn't actually use them, but they
-// can appear in rare cases). The `:index` AVL tree is skipped.
+// symbols (`nil`, `foo`, `:keyword`, with backslash escapes), strings
+// ("..."), integers/floats, lists
+// `(a b c)`, dotted lists `(a . b)` / `(a b . c)`, hash tables /
+// cl-structs `#s(...)`, vectors `[...]`, and reader label forms
+// `#NUM=...` / `#NUM#` (labels are not resolved; print-circle is off
+// when classic saves, so they don't occur in practice). Other `#`
+// forms Emacs can read back (bool-vectors, char-tables, bytecode,
+// `##`) are accepted and discarded so stray third-party meta can't
+// abort the import.
 //
 // To keep memory reasonable on large indexes (tens of MB), we stream:
 // the top-level plist is parsed, but within :feeds and :entries we
@@ -33,6 +37,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <variant>
@@ -93,7 +99,8 @@ public:
     {
         while (src_ < end_) {
             char c = *src_;
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                c == '\f') {
                 ++src_;
             } else if (c == ';') {
                 // comment to end of line
@@ -106,9 +113,41 @@ public:
 
     bool eof() { skip_ws(); return src_ >= end_; }
 
+    // After skipping whitespace, does the input continue with s?
+    bool looking_at(const char *s)
+    {
+        skip_ws();
+        size_t n = std::strlen(s);
+        return (size_t)(end_ - src_) >= n && std::memcmp(src_, s, n) == 0;
+    }
+
+    // Consume s if the input continues with it.
+    bool consume(const char *s)
+    {
+        if (!looking_at(s)) return false;
+        src_ += std::strlen(s);
+        return true;
+    }
+
     // Parse a single value.
     ValuePtr read()
     {
+        // Every nested value passes through here, so this one counter
+        // bounds the recursion of read_list / read_vector / quote
+        // chains and, through the resulting tree's depth, Value's
+        // recursive destructor. A real index nests well under 20
+        // levels; the cap is small because Windows gives the UI thread
+        // only a 1 MB stack.
+        struct Guard {
+            int &d;
+            explicit Guard(int &d) : d(d) { ++d; }
+            ~Guard() { --d; }
+        } guard(depth_);
+        if (depth_ > max_depth) {
+            error_ = "nesting too deep";
+            return nullptr;
+        }
+
         skip_ws();
         if (src_ >= end_) {
             error_ = "unexpected EOF";
@@ -125,49 +164,149 @@ public:
         return read_atom();
     }
 
-    // Skip a single value (faster than read() when we don't care).
-    void skip() {
-        // For simplicity, just call read() and drop the result.
-        (void)read();
+    // Pass over a single value without building it. Iterative, so
+    // nesting depth costs nothing; it only has to balance brackets
+    // correctly, which means honouring string and symbol escapes and
+    // character literals like ?( that would otherwise look like
+    // structure.
+    bool skip()
+    {
+        long depth = 0;
+        for (;;) {
+            skip_ws();
+            if (src_ >= end_) {
+                error_ = "unexpected EOF";
+                return false;
+            }
+            char c = *src_;
+            if (c == '(' || c == '[') {
+                ++src_;
+                ++depth;
+                continue;
+            }
+            if (c == ')' || c == ']') {
+                if (depth == 0) {
+                    error_ = std::string("unexpected char: ") + c;
+                    return false;
+                }
+                ++src_;
+                if (--depth == 0) return true;
+                continue;
+            }
+            if (c == '\'' || c == '`' || c == ',') {
+                ++src_;  // prefix; the value follows
+                continue;
+            }
+            if (c == '"') {
+                if (!skip_string()) return false;
+            } else if (c == '?') {
+                skip_char();
+            } else if (c == '#') {
+                ++src_;
+                if (src_ >= end_) {
+                    error_ = "unexpected #EOF";
+                    return false;
+                }
+                char d = *src_;
+                if (d == '(' || d == '[') continue;
+                if (d == 's' || d == '\'') { ++src_; continue; }
+                if (d == '^') {
+                    // #^[ char-table, #^^[ sub-char-table
+                    while (src_ < end_ && *src_ == '^') ++src_;
+                    continue;
+                }
+                if (d == '&') {
+                    // #&N"..." bool-vector: the string follows
+                    ++src_;
+                    while (src_ < end_ && *src_ >= '0' && *src_ <= '9')
+                        ++src_;
+                    continue;
+                }
+                if (d == '#') {
+                    ++src_;  // ## empty symbol
+                } else if (d >= '0' && d <= '9') {
+                    while (src_ < end_ && *src_ >= '0' && *src_ <= '9')
+                        ++src_;
+                    if (src_ < end_ && *src_ == '=') { ++src_; continue; }
+                    if (src_ < end_ && *src_ == '#') {
+                        ++src_;
+                    } else {
+                        error_ = "bad # reader form";
+                        return false;
+                    }
+                } else {
+                    error_ = std::string("unknown # form: ") + d;
+                    return false;
+                }
+            } else {
+                while (src_ < end_ && !is_delim(*src_)) {
+                    if (*src_ == '\\' && src_ + 1 < end_) ++src_;
+                    ++src_;
+                }
+            }
+            if (depth == 0) return true;
+        }
+    }
+
+    // Pass over the remaining elements of a list whose '(' has been
+    // consumed, including the closing ')'.
+    bool skip_rest_of_list()
+    {
+        for (;;) {
+            if (eof()) {
+                error_ = "unterminated list";
+                return false;
+            }
+            if (consume(")")) return true;
+            if (!skip()) return false;
+        }
     }
 
     const std::string &error() const { return error_; }
+    void set_error(const char *msg) { error_ = msg; }
 
 private:
+    static constexpr int max_depth = 256;
+
     ValuePtr read_list()
     {
         ++src_;  // '('
         auto v = std::make_unique<Value>();
         v->type = Value::Type::List;
 
-        // Detect cons `(a . b)` vs list `(a b c)`. We read the first
-        // element, then peek for `.` before the second.
-        skip_ws();
-        if (src_ < end_ && *src_ == ')') { ++src_; return v; }
-
         while (src_ < end_) {
             skip_ws();
             if (src_ < end_ && *src_ == ')') { ++src_; return v; }
-            // Cons dot?
+            if (src_ >= end_) break;
+            // Dotted tail?
             if (*src_ == '.' && src_ + 1 < end_ && is_delim(src_[1])) {
+                if (v->children.empty()) {
+                    error_ = "dotted list without a car";
+                    return nullptr;
+                }
                 ++src_;  // '.'
                 auto tail = read();
+                if (!tail) return nullptr;
                 skip_ws();
                 if (src_ >= end_ || *src_ != ')') {
                     error_ = "expected ')' after cons tail";
                     return nullptr;
                 }
                 ++src_;  // ')'
-                // Convert list with single car + tail into a Cons.
-                if (v->children.size() != 1) {
-                    error_ = "dotted pair must have exactly one car";
-                    return nullptr;
+                if (v->children.size() == 1) {
+                    // A plain pair. Entry keys ("ns" . "id") take this
+                    // path and extract_entry depends on getting a Cons.
+                    auto cons = std::make_unique<Value>();
+                    cons->type = Value::Type::Cons;
+                    cons->car = std::move(v->children[0]);
+                    cons->cdr = std::move(tail);
+                    return cons;
                 }
-                auto cons = std::make_unique<Value>();
-                cons->type = Value::Type::Cons;
-                cons->car = std::move(v->children[0]);
-                cons->cdr = std::move(tail);
-                return cons;
+                // (a b . c): Emacs prints (k . (a . b)) this way in
+                // alists. Nothing we extract has this shape, so keep it
+                // as a list with the tail appended rather than failing.
+                if (!tail->is_nil()) v->children.push_back(std::move(tail));
+                return v;
             }
             auto elem = read();
             if (!elem) return nullptr;
@@ -185,6 +324,7 @@ private:
         while (src_ < end_) {
             skip_ws();
             if (src_ < end_ && *src_ == ']') { ++src_; return v; }
+            if (src_ >= end_) break;
             auto elem = read();
             if (!elem) return nullptr;
             v->children.push_back(std::move(elem));
@@ -223,20 +363,59 @@ private:
         return nullptr;
     }
 
+    bool skip_string()
+    {
+        ++src_;  // opening "
+        while (src_ < end_) {
+            char c = *src_++;
+            if (c == '"') return true;
+            if (c == '\\' && src_ < end_) ++src_;
+        }
+        error_ = "unterminated string";
+        return false;
+    }
+
+    void skip_char()
+    {
+        ++src_;  // '?'
+        if (src_ >= end_) return;
+        if (*src_ == '\\') {
+            // ?\( ?\C-a ?\x41 ?\N{...}: the escaped byte, then whatever
+            // modifier syntax runs up to the next delimiter.
+            src_ = end_ - src_ > 2 ? src_ + 2 : end_;
+            while (src_ < end_ && !is_delim(*src_)) ++src_;
+            return;
+        }
+        // One character, which may be any byte (?( ?") or multibyte.
+        ++src_;
+        while (src_ < end_ && ((unsigned char)*src_ & 0xc0) == 0x80) ++src_;
+    }
+
     ValuePtr read_atom()
     {
-        const char *start = src_;
-        while (src_ < end_ && !is_delim(*src_)) ++src_;
-        if (start == src_) {
-            error_ = std::string("unexpected char: ") + *src_;
+        // A backslash takes the next byte literally. prin1 escapes
+        // symbol names that would otherwise read as numbers (\2023) or
+        // contain delimiters (c\# two\ words a\;b), and classic tags can
+        // be any minibuffer text.
+        std::string tok;
+        bool escaped = false;
+        while (src_ < end_ && !is_delim(*src_)) {
+            if (*src_ == '\\') {
+                escaped = true;
+                if (++src_ >= end_) break;
+            }
+            tok += *src_++;
+        }
+        if (tok.empty() && !escaped) {
+            error_ = src_ < end_ ? std::string("unexpected char: ") + *src_
+                                 : std::string("unexpected EOF");
             return nullptr;
         }
-        std::string tok(start, src_ - start);
         auto v = std::make_unique<Value>();
 
-        // Number or symbol?
-        if (!tok.empty() && (tok[0] == '-' || tok[0] == '+' ||
-                              (tok[0] >= '0' && tok[0] <= '9'))) {
+        // Number or symbol? An escaped token is always a symbol.
+        if (!escaped && (tok[0] == '-' || tok[0] == '+' ||
+                         (tok[0] >= '0' && tok[0] <= '9'))) {
             bool is_float = tok.find('.') != std::string::npos ||
                             tok.find('e') != std::string::npos ||
                             tok.find('E') != std::string::npos;
@@ -296,7 +475,8 @@ private:
             auto inner = read_list();
             if (!inner) return nullptr;
             auto out = std::make_unique<Value>();
-            if (!inner->children.empty() &&
+            if (inner->type == Value::Type::List &&
+                !inner->children.empty() &&
                 inner->children[0]->type == Value::Type::String) {
                 out->type = Value::Type::String;
                 out->s = std::move(inner->children[0]->s);
@@ -317,8 +497,11 @@ private:
             if (!inner) return nullptr;
             auto out = std::make_unique<Value>();
             out->type = Value::Type::Struct;
-            if (!inner->children.empty() &&
-                inner->children[0]->type == Value::Type::Symbol) {
+            if (inner->type != Value::Type::List) {
+                // #s(a . b) is not a record; nothing to extract.
+                out->type = Value::Type::Nil;
+            } else if (!inner->children.empty() &&
+                       inner->children[0]->type == Value::Type::Symbol) {
                 out->s = inner->children[0]->s;
                 // Move remaining children into the struct.
                 for (size_t i = 1; i < inner->children.size(); i++)
@@ -332,6 +515,39 @@ private:
             // function quote #'foo
             ++src_;
             return read();
+        }
+        if (c == '#') {
+            // ## is the empty symbol, e.g. a tag interned from an empty
+            // minibuffer answer.
+            ++src_;
+            auto v = std::make_unique<Value>();
+            v->type = Value::Type::Symbol;
+            return v;
+        }
+        if (c == '[') {
+            // #[...] byte-code object: keep as a vector.
+            return read_vector();
+        }
+        if (c == '^') {
+            // #^[...] char-table, #^^[...] sub-char-table: discard.
+            while (src_ < end_ && *src_ == '^') ++src_;
+            if (src_ >= end_ || *src_ != '[') {
+                error_ = "expected '[' after #^";
+                return nullptr;
+            }
+            if (!read_vector()) return nullptr;
+            return std::make_unique<Value>();
+        }
+        if (c == '&') {
+            // #&N"bits" bool-vector: discard.
+            ++src_;
+            while (src_ < end_ && *src_ >= '0' && *src_ <= '9') ++src_;
+            if (src_ >= end_ || *src_ != '"') {
+                error_ = "expected string after #&";
+                return nullptr;
+            }
+            if (!read_string()) return nullptr;
+            return std::make_unique<Value>();
         }
         if (c >= '0' && c <= '9') {
             // #N= or #N# reader references. We don't see them in the
@@ -355,6 +571,7 @@ private:
     static bool is_delim(char c)
     {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+               c == '\f' ||
                c == '(' || c == ')' || c == '[' || c == ']' ||
                c == '"' || c == ';' || c == '\'' || c == '`' || c == ',';
     }
@@ -362,6 +579,7 @@ private:
     const char *src_;
     const char *end_;
     std::string error_;
+    int depth_ = 0;
 };
 
 // ---- Extractors ------------------------------------------------------
