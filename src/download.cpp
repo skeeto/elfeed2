@@ -16,6 +16,7 @@
 #include "util.hpp"
 
 #include <wx/ffile.h>
+#include <wx/log.h>
 #include <wx/process.h>
 #include <wx/stream.h>
 #include <wx/timer.h>
@@ -25,7 +26,6 @@
 #include <atomic>
 #include <cstdio>
 #include <memory>
-#include <regex>
 #include <thread>
 
 // Find the next item to run: highest (priority - failures), not
@@ -52,6 +52,44 @@ static DownloadItem *pick_next(Elfeed *app)
 
 namespace {
 
+// yt-dlp prints "[download]  17.2% of  114.29MiB at ..." and, for
+// fragmented formats, an estimate right-justified after a tilde,
+// "of ~  52.34MiB". Hand-parsed rather than with an unanchored regex
+// over [0-9.]+, which is quadratic in a run of digits: the generic
+// extractor echoes the URL's last path component, which a feed
+// controls, and this runs on the UI thread.
+static bool parse_progress(const std::string &line,
+                           std::string &pct, std::string &size)
+{
+    if (line.size() > 1024) return false;  // never a progress line
+    auto numeric = [](char c) { return (c >= '0' && c <= '9') || c == '.'; };
+    for (size_t p = line.find('%'); p != std::string::npos;
+         p = line.find('%', p + 1)) {
+        size_t b = p;
+        while (b > 0 && numeric(line[b - 1])) b--;
+        if (b == p) continue;
+        size_t i = p + 1, s = i;
+        while (i < line.size() && line[i] == ' ') i++;
+        if (i == s || line.compare(i, 2, "of") != 0) continue;
+        i += 2;
+        s = i;
+        while (i < line.size() && line[i] == ' ') i++;
+        if (i == s) continue;
+        bool approx = i < line.size() && line[i] == '~';
+        if (approx) {
+            i++;
+            while (i < line.size() && line[i] == ' ') i++;
+        }
+        size_t e = i;
+        while (e < line.size() && line[e] != ' ') e++;
+        if (e == i) continue;
+        pct = line.substr(b, p + 1 - b);
+        size = (approx ? "~" : "") + line.substr(i, e - i);
+        return true;
+    }
+    return false;
+}
+
 class DownloadProcess : public wxProcess {
 public:
     DownloadProcess(Elfeed *app, int item_id)
@@ -68,76 +106,133 @@ public:
     void kill(bool paused)
     {
         paused_ = paused;
-        if (pid_ > 0) wxProcess::Kill(pid_, wxSIGTERM);
+        if (pid_ <= 0) return;
+        wxLogNull quiet;  // failures are reported below, not as popups
+#ifdef __WXMSW__
+        // wxSIGTERM on Windows only posts WM_QUIT to a top-level
+        // window of the pid, which a console yt-dlp doesn't have.
+        wxKillError rc = wxProcess::Kill(pid_, wxSIGKILL, wxKILL_CHILDREN);
+#else
+        // wxEXEC_MAKE_GROUP_LEADER made the child a process group
+        // leader; signal the whole group so ffmpeg / aria2c helpers
+        // die with yt-dlp instead of recording on as orphans.
+        wxKillError rc = wxProcess::Kill(pid_, wxSIGTERM, wxKILL_CHILDREN);
+#endif
+        if (rc != wxKILL_OK && rc != wxKILL_NO_PROCESS) {
+            if (DownloadItem *d = item()) {
+                elfeed_log(app_, LOG_ERROR,
+                           "%s: could not stop subprocess (error %d)",
+                           label(*d).c_str(), (int)rc);
+            }
+        }
+    }
+
+    // Called at shutdown: the exit notification, if wx ever delivers
+    // it, must not touch app state that is being torn down.
+    void detach()
+    {
+        timer_.Stop();
+        app_ = nullptr;
     }
 
     void OnTerminate(int /*pid*/, int status) override
     {
+        // Overriding OnTerminate opts out of wxProcess's self-delete,
+        // and the pipe streams close only in ~wxProcess, so this
+        // object must delete itself or each run leaks three fds.
         timer_.Stop();
-        drain();
-        finish(status);
+        if (app_) {
+            drain();
+            flush_tail(out_buf_, true);
+            flush_tail(err_buf_, false);
+            finish(status);
+        }
+        delete this;
     }
 
 private:
+    static const std::string &label(const DownloadItem &d)
+    {
+        return d.title.empty() ? d.url : d.title;
+    }
+
+    DownloadItem *item()
+    {
+        for (auto &d : app_->downloads)
+            if (d.id == item_id_) return &d;
+        return nullptr;
+    }
+
     void on_timer(wxTimerEvent &) { drain(); }
 
     void drain()
     {
-        drain_stream(GetInputStream(), true);
-        drain_stream(GetErrorStream(), false);
+        drain_stream(GetInputStream(), out_buf_, true);
+        drain_stream(GetErrorStream(), err_buf_, false);
     }
 
-    void drain_stream(wxInputStream *in, bool parse)
+    // Each stream gets its own buffer: an unterminated line on one
+    // (ffmpeg's CR-separated stats, a --wait-for-video countdown)
+    // must not be completed by the other's bytes and misclassified.
+    void drain_stream(wxInputStream *in, std::string &buf, bool is_stdout)
     {
         if (!in) return;
+        bool got = false;
         while (in->CanRead()) {
-            char buf[4096];
-            in->Read(buf, sizeof(buf));
+            char tmp[4096];
+            in->Read(tmp, sizeof(tmp));
             size_t n = in->LastRead();
             if (n == 0) break;
-            line_buf_.append(buf, n);
-            flush_lines(parse);
-        }
-    }
-
-    void flush_lines(bool parse)
-    {
-        static const std::regex progress_re("([0-9.]+%) +of +([^ ]+)");
-        static const std::regex dest_re("Destination: (.+)");
-
-        size_t pos;
-        while ((pos = line_buf_.find('\n')) != std::string::npos) {
-            std::string line = line_buf_.substr(0, pos);
-            line_buf_.erase(0, pos + 1);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-
-            std::smatch m;
-            for (auto &d : app_->downloads) {
-                if (d.id != item_id_) continue;
-                d.log.push_back(line);
-                if (parse) {
-                    if (std::regex_search(line, m, progress_re)) {
-                        d.progress = m[1].str();
-                        d.total = m[2].str();
-                    }
-                    if (std::regex_search(line, m, dest_re))
-                        d.destination = m[1].str();
-                } else if (!line.empty()) {
-                    // Stderr lines: surface to the global log so
-                    // yt-dlp's "ERROR: …" / extractor failures are
-                    // visible in the Log panel rather than buried
-                    // in the per-item d.log (which has no UI).
-                    // Stdout chatter (progress, [info], [download])
-                    // stays in d.log only — too noisy for the panel.
-                    const std::string &label =
-                        d.title.empty() ? d.url : d.title;
-                    elfeed_log(app_, LOG_ERROR, "%s: %s",
-                               label.c_str(), line.c_str());
-                }
-                break;
+            got = true;
+            buf.append(tmp, n);
+            size_t pos;
+            while ((pos = buf.find('\n')) != std::string::npos) {
+                handle_line(buf.substr(0, pos), is_stdout);
+                buf.erase(0, pos + 1);
+            }
+            // Only the text after the last CR would be visible on a
+            // terminal, so CR-redrawn progress never piles up. Keep
+            // a trailing CR: it may be half of a CRLF.
+            if (buf.size() >= 2) {
+                size_t cr = buf.rfind('\r', buf.size() - 2);
+                if (cr != std::string::npos) buf.erase(0, cr + 1);
+            }
+            if (buf.size() > 65536) {
+                handle_line(buf, is_stdout);
+                buf.clear();
             }
         }
-        app_wake_ui(app_);
+        if (got) app_wake_ui(app_);
+    }
+
+    void flush_tail(std::string &buf, bool is_stdout)
+    {
+        if (!buf.empty()) handle_line(buf, is_stdout);
+        buf.clear();
+    }
+
+    void handle_line(std::string line, bool is_stdout)
+    {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t cr = line.rfind('\r');
+        if (cr != std::string::npos) line.erase(0, cr + 1);
+
+        DownloadItem *d = item();
+        if (!d) return;
+        if (is_stdout) {
+            // Stdout chatter (progress, [info], [download]) is too
+            // noisy for the Log panel; only the progress is kept.
+            std::string pct, size;
+            if (parse_progress(line, pct, size)) {
+                d->progress = std::move(pct);
+                d->total = std::move(size);
+            }
+        } else if (!line.empty()) {
+            // Stderr carries yt-dlp's "ERROR: ..." and extractor
+            // failures, which the user needs to see.
+            elfeed_log(app_, LOG_ERROR, "%s: %s",
+                       label(*d).c_str(), line.c_str());
+        }
     }
 
     void finish(int status)
@@ -148,21 +243,14 @@ private:
                 std::remove_if(app_->downloads.begin(), app_->downloads.end(),
                                [this](auto &d) { return d.id == item_id_; }),
                 app_->downloads.end());
-        } else {
-            for (auto &d : app_->downloads) {
-                if (d.id != item_id_) continue;
-                if (!paused_) {
-                    d.failures++;
-                    d.log.push_back("Process exited with error");
-                    const std::string &label =
-                        d.title.empty() ? d.url : d.title;
-                    elfeed_log(app_, LOG_ERROR,
-                               "%s: subprocess exited with status %d",
-                               label.c_str(), status);
-                }
-                d.progress.clear();
-                break;
+        } else if (DownloadItem *d = item()) {
+            if (!paused_) {
+                d->failures++;
+                elfeed_log(app_, LOG_ERROR,
+                           "%s: subprocess exited with status %d",
+                           label(*d).c_str(), status);
             }
+            d->progress.clear();
         }
         app_->download_active_id = 0;
         app_->download_process = nullptr;
@@ -172,7 +260,8 @@ private:
     Elfeed *app_;
     int item_id_;
     wxTimer timer_;
-    std::string line_buf_;
+    std::string out_buf_;
+    std::string err_buf_;
     long pid_ = 0;
     bool paused_ = false;
 };
@@ -309,7 +398,6 @@ static void http_pump(Elfeed *app)
             const std::string msg = g_http->error.empty()
                                         ? "HTTP download failed"
                                         : g_http->error;
-            item->log.push_back(msg);
             const std::string &label =
                 item->title.empty() ? item->url : item->title;
             elfeed_log(app, LOG_ERROR, "%s: %s",
@@ -378,28 +466,20 @@ void download_tick(Elfeed *app)
         return;
     }
 
-    // Subprocess path (yt-dlp / curl).
+    // Subprocess path (yt-dlp / curl). yt-dlp's output name is left
+    // to its own template so a retry or resume finds its .part files.
     std::vector<std::string> argv_owned;
     if (next->is_video) {
         argv_owned.push_back(app->ytdlp_program);
         argv_owned.push_back("--newline");
         for (auto &a : app->ytdlp_args) argv_owned.push_back(a);
         if (next->slow) argv_owned.push_back("--rate-limit=2M");
-        if (!next->destination.empty()) {
-            argv_owned.push_back("--output");
-            argv_owned.push_back(next->destination);
-        }
         argv_owned.push_back("--");
         argv_owned.push_back(next->url);
     } else {
         argv_owned.push_back("curl");
         argv_owned.push_back("-fSL");
-        if (!next->destination.empty()) {
-            argv_owned.push_back("-o");
-            argv_owned.push_back(next->destination);
-        } else {
-            argv_owned.push_back("-O");
-        }
+        argv_owned.push_back("-O");
         argv_owned.push_back("--");
         argv_owned.push_back(next->url);
     }
@@ -408,23 +488,37 @@ void download_tick(Elfeed *app)
     for (auto &s : argv_owned) argv.push_back(s.c_str());
     argv.push_back(nullptr);
 
-    auto *proc = new DownloadProcess(app, next->id);
-
     wxExecuteEnv env;
     if (!next->directory.empty())
         env.cwd = wxString::FromUTF8(next->directory);
 
-    long pid = wxExecute(argv.data(),
-                         wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE |
-                         wxEXEC_MAKE_GROUP_LEADER,
-                         proc, &env);
+    // On POSIX, wxExecute runs OnTerminate before returning when the
+    // child has already exited (say, a failed exec), which finishes
+    // the item, deletes proc, and may erase `next`. So publish the
+    // active state first and let finish() clear it.
+    int id = next->id;
+    auto *proc = new DownloadProcess(app, id);
+    app->download_active_id = id;
+    app->download_process = proc;
+
+    long pid;
+    {
+        // On Windows a failed CreateProcess goes to wxLogSysError, a
+        // modal popup per retry; the failure is logged below instead.
+        wxLogNull quiet;
+        pid = wxExecute(argv.data(),
+                        wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE |
+                        wxEXEC_MAKE_GROUP_LEADER,
+                        proc, &env);
+    }
 
     if (pid == 0) {
+        app->download_active_id = 0;
+        app->download_process = nullptr;
         delete proc;
         for (auto &d : app->downloads) {
-            if (d.id != next->id) continue;
+            if (d.id != id) continue;
             d.failures++;
-            d.log.push_back("Failed to start process");
             const std::string &label =
                 d.title.empty() ? d.url : d.title;
             elfeed_log(app, LOG_ERROR,
@@ -434,10 +528,13 @@ void download_tick(Elfeed *app)
         }
         return;
     }
+    if (app->download_process != proc) return;  // already reaped
 
     proc->begin(pid);
-    app->download_active_id = next->id;
-    app->download_process = proc;
+    // Nothing is ever written to the child. Without EOF on stdin a
+    // yt-dlp password or two-factor prompt would wait forever with
+    // the whole queue stuck behind it.
+    proc->CloseOutput();
 }
 
 void download_remove(Elfeed *app, int id)
@@ -489,7 +586,9 @@ void download_retry(Elfeed *app, int id)
 void download_stop(Elfeed *app)
 {
     if (app->download_process) {
-        static_cast<DownloadProcess *>(app->download_process)->kill(false);
+        auto *proc = static_cast<DownloadProcess *>(app->download_process);
+        proc->kill(false);
+        proc->detach();
         app->download_process = nullptr;
         app->download_active_id = 0;
     }

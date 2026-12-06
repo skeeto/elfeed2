@@ -99,7 +99,6 @@ struct DownloadItem {
     std::string url;
     std::string title;
     std::string directory;
-    std::string destination;
     // Full absolute path for HttpDirect kind, chosen at enqueue time.
     // Unused by subprocess downloads (they write wherever yt-dlp picks).
     std::string output_path;
@@ -107,7 +106,6 @@ struct DownloadItem {
     int priority = 0;
     std::string progress;
     std::string total;
-    std::vector<std::string> log;
     DownloadKind kind = DownloadKind::Subprocess;
     bool paused = false;
     bool slow = false;
@@ -249,8 +247,8 @@ struct Elfeed {
     bool   last_fetch_seen_running = false;
 
     // Downloads (all state is UI-thread-only; no mutex needed).
-    // download_process is non-null while a child is running; wxProcess
-    // self-deletes after OnTerminate fires so we just nil the pointer.
+    // download_process is non-null while a child is running; it
+    // deletes itself in OnTerminate after clearing this pointer.
     std::vector<DownloadItem> downloads;
     int download_next_id = 1;
     int download_active_id = 0;

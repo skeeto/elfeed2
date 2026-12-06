@@ -142,12 +142,12 @@ static int ci_cmp_dl(const std::string &a, const std::string &b)
 }
 
 // Extract the leading number from a progress or size string like
-// "73.4%" or "114.29MiB". Used for numeric sort on columns whose
-// display text is not straight numeric.
+// "73.4%", "114.29MiB" or yt-dlp's estimate "~52.34MiB". Used for
+// numeric sort on columns whose display text is not straight numeric.
 static double parse_leading_number(const std::string &s)
 {
     size_t i = 0;
-    while (i < s.size() && std::isspace((unsigned char)s[i])) i++;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '~')) i++;
     size_t start = i;
     while (i < s.size() && (std::isdigit((unsigned char)s[i]) ||
                             s[i] == '.' || s[i] == '-'))
