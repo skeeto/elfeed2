@@ -95,6 +95,37 @@ static DownloadItem *pick_next(Elfeed *app)
     return best;
 }
 
+// Quote one argument for CreateProcess by the rules the CRT and
+// CommandLineToArgvW use to split it again. wx's own argv flattening
+// doesn't double the backslashes before a closing quote, so an
+// argument like "--ffmpeg-location=C:\Program Files\ffmpeg\" ate
+// every argument after it, and its narrow overload decodes UTF-8 as
+// the ANSI code page. Works on UTF-8 bytes, since no continuation
+// byte can be a quote or backslash; callers convert the joined line
+// with FromUTF8. Compiled everywhere so it stays testable off Windows.
+std::string msw_quote_arg(const std::string &arg)
+{
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos)
+        return arg;
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            backslashes++;
+            continue;
+        }
+        // Backslashes are literal except before a quote, where each
+        // one must be doubled and the quote itself escaped.
+        if (c == '"') out.append(2 * backslashes + 1, '\\');
+        else          out.append(backslashes, '\\');
+        out += c;
+        backslashes = 0;
+    }
+    out.append(2 * backslashes, '\\');
+    out += '"';
+    return out;
+}
+
 // ---- Subprocess path (yt-dlp / curl via wxProcess) -------------------
 
 namespace {
@@ -535,7 +566,12 @@ void download_enqueue(Elfeed *app, const std::string &url,
     item.url = url;
     item.title = title;
     item.is_video = is_video;
-    item.directory = app->download_dir;
+    // Same default as the enclosure path. Without one yt-dlp wrote
+    // into the app's working directory, which is / when launched
+    // from Finder.
+    item.directory = app->download_dir.empty()
+                         ? user_home_dir() + "/Downloads"
+                         : app->download_dir;
     item.kind = DownloadKind::Subprocess;
     app->downloads.push_back(std::move(item));
 }
@@ -585,6 +621,12 @@ void download_tick(Elfeed *app)
     if (next->is_video) {
         argv_owned.push_back(app->ytdlp_program);
         argv_owned.push_back("--newline");
+        // Its output is decoded as UTF-8 here, but on Windows Python
+        // may write the ANSI code page to a pipe, which made non-ASCII
+        // error lines show up blank in the Log. Placed before the
+        // user's args so a yt-dlp-arg can override it.
+        argv_owned.push_back("--encoding");
+        argv_owned.push_back("utf-8");
         for (auto &a : app->ytdlp_args) argv_owned.push_back(a);
         if (next->slow) argv_owned.push_back("--rate-limit=2M");
         argv_owned.push_back("--");
@@ -596,14 +638,40 @@ void download_tick(Elfeed *app)
         argv_owned.push_back("--");
         argv_owned.push_back(next->url);
     }
+#ifdef __WXMSW__
+    std::string cmdline;
+    for (auto &s : argv_owned) {
+        if (!cmdline.empty()) cmdline += ' ';
+        cmdline += msw_quote_arg(s);
+    }
+#else
     std::vector<const char *> argv;
     argv.reserve(argv_owned.size() + 1);
     for (auto &s : argv_owned) argv.push_back(s.c_str());
     argv.push_back(nullptr);
+#endif
 
     wxExecuteEnv env;
-    if (!next->directory.empty())
+    if (!next->directory.empty()) {
+        // A missing cwd isn't an error to wx on POSIX: the child just
+        // stays in the app's directory. On Windows CreateProcess fails
+        // with a misleading "failed to start". Create it, or say why.
+        bool ok;
+        {
+            wxLogNull quiet;
+            ok = make_directory(next->directory);
+        }
+        if (!ok) {
+            note_failure(*next);
+            elfeed_log(app, LOG_ERROR,
+                       "%s: cannot create download directory: %s",
+                       (next->title.empty() ? next->url
+                                            : next->title).c_str(),
+                       next->directory.c_str());
+            return;
+        }
         env.cwd = wxString::FromUTF8(next->directory);
+    }
 
     // On POSIX, wxExecute runs OnTerminate before returning when the
     // child has already exited (say, a failed exec), which finishes
@@ -619,7 +687,11 @@ void download_tick(Elfeed *app)
         // On Windows a failed CreateProcess goes to wxLogSysError, a
         // modal popup per retry; the failure is logged below instead.
         wxLogNull quiet;
+#ifdef __WXMSW__
+        pid = wxExecute(wxString::FromUTF8(cmdline),
+#else
         pid = wxExecute(argv.data(),
+#endif
                         wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE |
                         wxEXEC_MAKE_GROUP_LEADER,
                         proc, &env);
