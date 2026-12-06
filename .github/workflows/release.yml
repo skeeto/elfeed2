@@ -28,17 +28,25 @@ jobs:
       - uses: actions/checkout@v4
 
       # Cache the FetchContent output (wxWidgets, mbedTLS, sqlite,
-      # pugixml, cpp-httplib) so the slow first-build cost amortizes
-      # across runs. ImageVersion is GitHub's per-runner-image
-      # identifier — bumps when the macos-26 image is refreshed
-      # (toolchain version moves with it).
+      # pugixml, cpp-httplib). GitHub scopes a cache to the ref that
+      # saved it, and this workflow runs only on tags, so it pays off
+      # only when the same tag runs again (a re-run, or the delete-
+      # and-re-push -rc flow); each new tag starts cold.
+      # ImageVersion is GitHub's per-runner-image identifier and bumps
+      # when the macos-26 image is refreshed (toolchain version moves
+      # with it), so a stale toolchain's objects are never restored.
+      # It's a runner process variable, absent from the `env`
+      # expression context until copied into GITHUB_ENV.
+      - name: Expose runner image version
+        run: echo "IMAGE_VERSION=$ImageVersion" >> "$GITHUB_ENV"
+
       - name: Cache _deps
         uses: actions/cache@v4
         with:
           path: build/_deps
-          key: deps-macos-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('cmake/Fetch*.cmake') }}
+          key: deps-macos-${{ runner.os }}-${{ env.IMAGE_VERSION }}-${{ hashFiles('cmake/Fetch*.cmake') }}
           restore-keys: |
-            deps-macos-${{ runner.os }}-${{ env.ImageVersion }}-
+            deps-macos-${{ runner.os }}-${{ env.IMAGE_VERSION }}-
 
       - name: Configure
         run: |
@@ -49,9 +57,8 @@ jobs:
 
       - name: Build
         # -j 2 keeps memory pressure manageable on the macOS
-        # runner; cached _deps means second-run cost is small even
-        # at low parallelism. See build-windows for the swap-
-        # thrashing failure mode this avoids.
+        # runner. See build-windows for the swap-thrashing failure
+        # mode this avoids.
         run: cmake --build build --config Release -j 2
 
       # Unsigned beyond the linker's ad-hoc signature: sign-macos signs
@@ -171,14 +178,18 @@ jobs:
       # Toolchain file is part of the cache key — changing the
       # mingw flags would otherwise silently reuse incompatible
       # objects. ImageVersion bumps when the ubuntu image rolls
-      # (apt-installed mingw moves with it).
+      # (apt-installed mingw moves with it). As in build-macos, the
+      # cache only serves re-runs of the same tag.
+      - name: Expose runner image version
+        run: echo "IMAGE_VERSION=$ImageVersion" >> "$GITHUB_ENV"
+
       - name: Cache _deps
         uses: actions/cache@v4
         with:
           path: build/_deps
-          key: deps-mingw-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('cmake/Fetch*.cmake', 'cmake/Toolchain-Mingw64.cmake') }}
+          key: deps-mingw-${{ runner.os }}-${{ env.IMAGE_VERSION }}-${{ hashFiles('cmake/Fetch*.cmake', 'cmake/Toolchain-Mingw64.cmake') }}
           restore-keys: |
-            deps-mingw-${{ runner.os }}-${{ env.ImageVersion }}-
+            deps-mingw-${{ runner.os }}-${{ env.IMAGE_VERSION }}-
 
       - name: Configure
         run: |
