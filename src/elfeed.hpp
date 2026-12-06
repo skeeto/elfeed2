@@ -392,8 +392,9 @@ void db_feed_newest_entry_dates(
 void db_feed_unread_counts(
     Elfeed *app, std::unordered_map<std::string, int64_t> &out);
 // Remove `unread` from every entry stored under `url`, the configured
-// feed URL. Returns the number of entries changed. Touches only the
-// DB: callers must requery app->entries.
+// feed URL. Returns the number of entries changed, or -1 after
+// logging if the write failed. Touches only the DB: callers must
+// requery app->entries.
 int64_t db_feed_mark_read(Elfeed *app, const std::string &url);
 // Count of unread entries per tag (each entry counts once under every
 // tag it carries), for the Feeds panel's category headers. Tags with
@@ -401,18 +402,20 @@ int64_t db_feed_mark_read(Elfeed *app, const std::string &url);
 void db_tag_unread_counts(
     Elfeed *app, std::unordered_map<std::string, int64_t> &out);
 // Remove `unread` from every entry tagged `tag`. Returns the number
-// of entries changed. Touches only the DB, like db_feed_mark_read.
+// of entries changed, or -1 after logging on failure. Touches only
+// the DB, like db_feed_mark_read.
 int64_t db_tag_mark_read(Elfeed *app, const std::string &tag);
 // Add each configured feed's autotags to all of its existing entries,
 // which the fetch path tags only on first sight. Returns the number
 // of distinct entries that gain at least one tag; with `dry_run` the
 // DB is left untouched and the count is what would happen. A failure
-// is logged and returns 0. Touches only the DB: callers must requery
-// app->entries.
+// is logged and returns -1, with the DB unchanged. Touches only the
+// DB: callers must requery app->entries.
 int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 // Empty the image cache and VACUUM the DB. Returns approximate
 // bytes freed (file-size delta before → after), or -1 after logging
-// if VACUUM failed (the image cache is gone either way). Blocks on the
+// if clearing the image cache or VACUUM failed (in the latter case
+// the image cache is gone anyway). Blocks on the
 // UI thread while running — VACUUM rebuilds the whole file, so
 // call under a wxBusyInfo for visible feedback.
 int64_t db_reclaim_space(Elfeed *app);

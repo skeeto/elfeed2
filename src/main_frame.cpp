@@ -1545,6 +1545,10 @@ void MainFrame::on_apply_autotags(wxCommandEvent &)
     // on every reload would put back tags the user deliberately
     // removed with `-`.
     int64_t n = db_apply_autotags(app_, true);
+    if (n < 0) {
+        flash_status("Apply Feed Tags failed; see Log");
+        return;
+    }
     if (n == 0) {
         flash_status("All entries already have their feeds' tags");
         return;
@@ -1561,6 +1565,11 @@ void MainFrame::on_apply_autotags(wxCommandEvent &)
     // Recounted rather than reusing n: a fetch drained while the
     // dialog was up may have added or tagged entries.
     n = db_apply_autotags(app_, false);
+    if (n < 0) {
+        // Rolled back, so the entries in memory still match the DB.
+        flash_status("Apply Feed Tags failed; see Log");
+        return;
+    }
     // requery re-renders the preview, so its tag subtitle picks up
     // the new tags, and feed counts cover an autotag of `unread`.
     entries_changed();
@@ -1661,8 +1670,8 @@ void MainFrame::on_reclaim_space(wxCommandEvent &)
             "Freed %s of disk space",
             wxFileName::GetHumanReadableSize(wxULongLong(saved))));
     } else if (saved < 0) {
-        // VACUUM failed, typically SQLITE_FULL on the very disk the
-        // user is trying to free; db_reclaim_space logs the reason.
+        // Typically VACUUM's SQLITE_FULL on the very disk the user
+        // is trying to free; db_reclaim_space logs the reason.
         flash_status(wxT("Could not compact the database; see the Log"));
     } else {
         flash_status(wxT("Database already compact"));
@@ -2065,7 +2074,7 @@ void MainFrame::preview_tags_changed(const Entry &e)
     if (detail_) detail_->refresh_tags(preview_entry_);
 }
 
-static void strip_unread(Entry &e, Elfeed *app);
+static bool strip_unread(Entry &e, Elfeed *app);
 
 void MainFrame::on_list_activated(wxDataViewEvent &event)
 {
@@ -2078,7 +2087,7 @@ void MainFrame::on_list_activated(wxDataViewEvent &event)
     long row = list_->row_of(event.GetItem());
     if (row >= 0 && (size_t)row < app_->entries.size()) {
         Entry &e = app_->entries[(size_t)row];
-        strip_unread(e, app_);
+        if (!strip_unread(e, app_)) tags_not_saved();
         list_->refresh_row(row);
         preview_tags_changed(e);
         update_status();
@@ -2613,7 +2622,7 @@ void MainFrame::advance_from(long row)
     Entry &e = app_->entries[(size_t)next];
     show_preview(&e);
     if (in_reader_key_ && next != row) {
-        strip_unread(e, app_);
+        if (!strip_unread(e, app_)) tags_not_saved();
         list_->refresh_row(next);
         preview_tags_changed(e);
     }
@@ -2640,7 +2649,7 @@ void MainFrame::step_entry(long delta)
     // SELECTION_CHANGED, and show_entry skips a re-show of the same
     // entry, so the subtitle needs refresh_tags.
     Entry &e = app_->entries[(size_t)target];
-    strip_unread(e, app_);
+    if (!strip_unread(e, app_)) tags_not_saved();
     list_->refresh_row(target);
     show_preview(&e);
     preview_tags_changed(e);
@@ -2650,13 +2659,30 @@ void MainFrame::step_entry(long delta)
 
 // ---- Actions -------------------------------------------------------
 
-static void strip_unread(Entry &e, Elfeed *app)
+// Returns false if the DB write failed, leaving `e` out of step with
+// it; the caller then owes a tags_not_saved.
+static bool strip_unread(Entry &e, Elfeed *app)
 {
     auto it = std::find(e.tags.begin(), e.tags.end(), "unread");
-    if (it != e.tags.end()) {
-        e.tags.erase(it);
-        db_untag(app, e.namespace_, e.id, "unread");
-    }
+    if (it == e.tags.end()) return true;
+    e.tags.erase(it);
+    return db_untag(app, e.namespace_, e.id, "unread");
+}
+
+void MainFrame::tags_not_saved()
+{
+    // Deferred to after the current command: its callers still hold
+    // row indices and Entry references into app->entries, which a
+    // requery refills, and they finish with update_status, which
+    // would overwrite the flash. The requery shows the entries as
+    // the DB has them, so a failed mark-read doesn't look read.
+    if (tags_requery_pending_) return;
+    tags_requery_pending_ = true;
+    CallAfter([this] {
+        tags_requery_pending_ = false;
+        entries_changed();
+        flash_status("Saving tags failed; see Log");
+    });
 }
 
 void MainFrame::entries_changed()
@@ -2696,7 +2722,8 @@ void MainFrame::set_unread(const std::vector<long> &rows, bool unread)
         changed.push_back(&e);
         list_->refresh_row(i);
     }
-    db_tag_entries(app_, changed, {"unread"}, unread);
+    if (!db_tag_entries(app_, changed, {"unread"}, unread))
+        tags_not_saved();
     // The preview may show one of these rows and stay on it: a multi-
     // row selection doesn't advance, and the last row advances onto
     // itself.
@@ -2864,7 +2891,12 @@ void MainFrame::action_edit_tags(bool add)
         // Tag colors may have changed along with unread's bold.
         list_->refresh_row(i);
     }
-    db_tag_entries(app_, changed, tags, add);
+    if (!db_tag_entries(app_, changed, tags, add)) {
+        // Skip the success flash below, which would claim the tags
+        // were written until the queued one replaces it.
+        tags_not_saved();
+        return;
+    }
 
     visual_anchor_ = -1;
     update_status();

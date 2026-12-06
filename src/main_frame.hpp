@@ -204,6 +204,9 @@ private:
     // Remove (unread=false) or add `unread` on the given rows in one
     // DB transaction, and repaint their rows and the preview subtitle.
     void set_unread(const std::vector<long> &rows, bool unread);
+    // A tag write failed after the in-memory tags were already
+    // changed: requery so memory matches the DB again, and say so.
+    void tags_not_saved();
     void action_mark_read();
     void action_mark_unread();
     // Prompt for whitespace-separated tags and add them to (or with
@@ -314,6 +317,8 @@ private:
     // than read from IsRunning(), whose state inside and after a
     // one-shot's notification isn't something to lean on.
     bool flashing_ = false;
+    // tags_not_saved has a requery queued.
+    bool tags_requery_pending_ = false;
     // Shown by update_status in place of the regular line, so a wake
     // or the minute tick can't erase it the way they would a plain
     // SetStatusText. Set by Edit Config; cleared by Reload Config or

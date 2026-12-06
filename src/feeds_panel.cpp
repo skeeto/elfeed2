@@ -416,10 +416,15 @@ void FeedsPanel::mark_all_read(Row r)
     int64_t n = r.header ? db_tag_mark_read(app_, r.category)
                          : db_feed_mark_read(app_, r.url);
     if (frame) {
+        // Requery even after a failure: other tag edits may have
+        // landed since the last one, and it costs nothing to be sure.
         frame->entries_changed();
-        frame->flash_status(wxString::Format(
-            "Marked %lld %s as read", (long long)n,
-            n == 1 ? "entry" : "entries"));
+        if (n < 0)
+            frame->flash_status("Mark as read failed; see Log");
+        else
+            frame->flash_status(wxString::Format(
+                "Marked %lld %s as read", (long long)n,
+                n == 1 ? "entry" : "entries"));
     }
 }
 

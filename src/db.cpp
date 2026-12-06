@@ -1463,13 +1463,18 @@ int64_t db_reclaim_space(Elfeed *app)
     // it before VACUUM lets the rewrite skip all those blob rows
     // and gives the freed pages back to the OS rather than parking
     // them on SQLite's freelist.
-    sqlite3_exec(app->db, "DELETE FROM image_cache",
-                 nullptr, nullptr, nullptr);
+    char *err = nullptr;
+    if (sqlite3_exec(app->db, "DELETE FROM image_cache",
+                     nullptr, nullptr, &err) != SQLITE_OK) {
+        elfeed_log(app, LOG_ERROR, "Reclaim space: clear image cache: %s",
+                   err ? err : sqlite3_errmsg(app->db));
+        sqlite3_free(err);
+        return -1;
+    }
     // VACUUM rebuilds the DB file in place — repacks every page,
     // recomputes indexes, and truncates the trailing freelist.
     // Holds a write lock for the duration. Caller must not have
     // any in-flight prepared statements on the connection.
-    char *err = nullptr;
     if (sqlite3_exec(app->db, "VACUUM", nullptr, nullptr, &err)
         != SQLITE_OK) {
         // Most likely SQLITE_FULL: VACUUM needs room for a temporary
@@ -1547,9 +1552,9 @@ int64_t db_feed_mark_read(Elfeed *app, const std::string &url)
         "  AND e.id=entry_tag.entry_id AND e.feed_url=?)";
     sqlite3_stmt *stmt;
     if (!prepare_logged(app, "db mark feed read", sql, &stmt))
-        return 0;
+        return -1;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
-    if (!step_logged(app, "db mark feed read", stmt)) return 0;
+    if (!step_logged(app, "db mark feed read", stmt)) return -1;
     return sqlite3_changes(app->db);
 }
 
@@ -1585,9 +1590,9 @@ int64_t db_tag_mark_read(Elfeed *app, const std::string &tag)
         "  AND t.entry_id=entry_tag.entry_id AND t.tag=?)";
     sqlite3_stmt *stmt;
     if (!prepare_logged(app, "db mark tag read", sql, &stmt))
-        return 0;
+        return -1;
     sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
-    if (!step_logged(app, "db mark tag read", stmt)) return 0;
+    if (!step_logged(app, "db mark tag read", stmt)) return -1;
     return sqlite3_changes(app->db);
 }
 
@@ -1605,17 +1610,17 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run)
     // redirect, and rows under the canonical URL belong to whatever
     // feed is subscribed there.
     //
-    // Any failure returns 0 after logging. The caller has no error
-    // path, and 0 at least never claims tags that weren't written.
-    // The error text is captured at the failing call because the
-    // ROLLBACK that follows resets sqlite3_errmsg.
+    // Any failure returns -1 after logging, so the dry run doesn't
+    // read as "nothing to do". The error text is captured at the
+    // failing call because the ROLLBACK that follows resets
+    // sqlite3_errmsg.
     auto fail = [app](const char *what, char *err) -> int64_t {
         elfeed_log(app, LOG_ERROR, "db apply feed tags: %s: %s", what,
                    err ? err : sqlite3_errmsg(app->db));
         sqlite3_free(err);
         if (!sqlite3_get_autocommit(app->db))
             sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
-        return 0;
+        return -1;
     };
     char *err = nullptr;
     if (sqlite3_exec(app->db, "BEGIN IMMEDIATE", nullptr, nullptr, &err)
