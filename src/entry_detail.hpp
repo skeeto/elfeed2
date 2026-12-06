@@ -2,7 +2,9 @@
 #define ELFEED_ENTRY_DETAIL_HPP
 
 #include <wx/panel.h>
+#include <wx/timer.h>
 #include "elfeed.hpp"
+#include "image_cache.hpp"
 
 class wxStaticText;
 class wxHtmlWindow;
@@ -62,6 +64,7 @@ private:
     void on_link_click(wxMouseEvent &);
     void render();  // rebuild HTML from current_ and push to body_
     void set_subtitle(const Entry &e);
+    int fit_width() const;  // widest image body_ shows unshrunk
 
     Elfeed *app_;
     wxStaticText *title_ = nullptr;
@@ -84,6 +87,13 @@ private:
     bool          shown_ = false;
     std::string   shown_ns_;
     std::string   shown_id_;
+    // Which images the last render shrank to the pane depends on its
+    // width then. A resize re-renders, debounced by fit_timer_, only
+    // if the new width puts any of fit_.widths on the other side, or
+    // changes at all when fit_.pinned.
+    int      fit_width_ = 0;
+    ImageFit fit_;
+    wxTimer  fit_timer_;
 };
 
 #endif

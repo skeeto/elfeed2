@@ -331,6 +331,11 @@ read. Entries skipped by a count (`3n`) are never shown and stay unread.
 Stepping back to an entry just marked with `u` marks it read again; use
 `u` from the listing to leave an entry for later.
 
+Images in the body are fetched in the background and cached. Those
+wider than the preview shrink to fit it, and clicking a shrunk image
+opens the original in the browser. `inline-images no` in the config
+skips fetching them altogether.
+
 ### Zoom
 
 The View menu scales the text of the entry list and the preview pane,

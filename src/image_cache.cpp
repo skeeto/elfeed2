@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -79,6 +80,72 @@ std::string sniff_mime(const std::string &b)
     if (prefix.find("<svg") != std::string::npos)
         return "image/svg+xml";
     return "";  // unknown
+}
+
+// ---- Image dimensions ---------------------------------------------
+
+struct Dims {
+    int w = 0, h = 0;  // 0: unknown
+};
+
+static int clamp_dim(long long v)
+{
+    return v > 0 && v <= INT_MAX ? (int)v : 0;
+}
+
+// Natural pixel size from an image's header, zeros if the format is
+// unknown or the header is malformed. Only formats wxWidgets 3.2 can
+// decode matter: anything else draws as a broken image anyway. The
+// bytes come straight off the network, so every read is bounds-
+// checked against the buffer.
+Dims natural_size(const std::string &b)
+{
+    auto u = [&](size_t i) { return (unsigned char)b[i]; };
+    auto be16 = [&](size_t i) { return (long)u(i) << 8 | u(i + 1); };
+    auto be32 = [&](size_t i) {
+        return (long long)u(i) << 24 | u(i + 1) << 16 | u(i + 2) << 8 |
+               u(i + 3);
+    };
+    long long w = 0, h = 0;
+    if (b.size() >= 24 && u(0) == 0x89 && b.compare(1, 3, "PNG") == 0 &&
+        b.compare(12, 4, "IHDR") == 0) {
+        // IHDR is always the first chunk; width and height lead it.
+        w = be32(16);
+        h = be32(20);
+    } else if (b.size() >= 10 && b.compare(0, 3, "GIF") == 0) {
+        // Logical screen width and height, little-endian.
+        w = u(7) << 8 | u(6);
+        h = u(9) << 8 | u(8);
+    } else if (b.size() >= 4 && u(0) == 0xFF && u(1) == 0xD8) {
+        // Walk the marker segments up to the first SOFn frame header.
+        // APPn (Exif thumbnails, ICC profiles) and the rest are
+        // skipped by their length field.
+        size_t i = 2;
+        for (;;) {
+            if (i >= b.size() || u(i) != 0xFF) return {};
+            while (i < b.size() && u(i) == 0xFF) i++;  // fill bytes
+            if (i >= b.size()) return {};
+            int m = u(i++);
+            if (m == 0x01 || (m >= 0xD0 && m <= 0xD8))
+                continue;  // standalone markers carry no length
+            if (m == 0xD9 || m == 0xDA)
+                return {};  // end of image, or scan data before a frame
+            if (i + 2 > b.size()) return {};
+            long len = be16(i);
+            if (len < 2) return {};
+            bool sof = m >= 0xC0 && m <= 0xCF &&
+                       m != 0xC4 && m != 0xC8 && m != 0xCC;
+            if (sof) {
+                // length(2) precision(1) height(2) width(2)
+                if (len < 7 || i + 7 > b.size()) return {};
+                h = be16(i + 3);
+                w = be16(i + 5);
+                break;
+            }
+            i += len;
+        }
+    }
+    return {clamp_dim(w), clamp_dim(h)};
 }
 
 // ---- DB helpers (UI thread) --------------------------------------
@@ -266,19 +333,44 @@ static bool iequals_at(const std::string &s, size_t pos,
     return true;
 }
 
-// Locate the next "<img" (case-insensitive) starting at `from`.
-// Returns npos if none. We don't try to parse HTML generally; we just
-// skip to a literal `<img` that's a tag start.
-size_t find_img(const std::string &s, size_t from)
+enum class Tag { img, a, a_end, table, table_end };
+
+// Locate the next <img>, <a>, </a>, <table> or </table> (case-
+// insensitive) starting at `from`. Returns npos if none. We don't try
+// to parse HTML generally; we just skip to a literal tag start.
+// Anchors are tracked only so a shrunk image already inside a link
+// doesn't get a second one, tables because a shrunk image inside one
+// has to be sized differently.
+size_t find_tag(const std::string &s, size_t from, Tag *kind)
 {
-    for (size_t i = from; i + 4 <= s.size(); i++) {
+    // Must be followed by whitespace or '>' to count as a tag, so
+    // <abbr> and <address> don't pass for <a>.
+    auto name_ends = [&](size_t j) {
+        if (j >= s.size()) return true;
+        char c = s[j];
+        return std::isspace((unsigned char)c) || c == '>' || c == '/';
+    };
+    for (size_t i = from; i + 1 < s.size(); i++) {
         if (s[i] != '<') continue;
-        if (iequals_at(s, i + 1, "img", 3)) {
-            // Must be followed by whitespace or '>' to count as a tag.
-            if (i + 4 >= s.size()) return i;
-            char c = s[i + 4];
-            if (std::isspace((unsigned char)c) || c == '>' || c == '/')
-                return i;
+        if (iequals_at(s, i + 1, "img", 3) && name_ends(i + 4)) {
+            *kind = Tag::img;
+            return i;
+        }
+        if (iequals_at(s, i + 1, "a", 1) && name_ends(i + 2)) {
+            *kind = Tag::a;
+            return i;
+        }
+        if (iequals_at(s, i + 1, "/a", 2) && name_ends(i + 3)) {
+            *kind = Tag::a_end;
+            return i;
+        }
+        if (iequals_at(s, i + 1, "table", 5) && name_ends(i + 6)) {
+            *kind = Tag::table;
+            return i;
+        }
+        if (iequals_at(s, i + 1, "/table", 6) && name_ends(i + 7)) {
+            *kind = Tag::table_end;
+            return i;
         }
     }
     return std::string::npos;
@@ -286,10 +378,11 @@ size_t find_img(const std::string &s, size_t from)
 
 // Locate attribute `name` (lowercase, case-insensitive match) in a
 // complete tag, quoted or not. On success [*beg, *end) spans the value
-// without its quotes. A malformed first match (no value, unterminated
-// quote) counts as absent rather than scanning on.
+// without its quotes, and *at, if given, is where the name starts. A
+// malformed first match (no value, unterminated quote) counts as
+// absent rather than scanning on.
 bool find_attr(const std::string &tag, const char *name,
-               size_t *beg, size_t *end)
+               size_t *beg, size_t *end, size_t *at = nullptr)
 {
     size_t n = std::strlen(name);
     for (size_t i = 0; i + n < tag.size(); i++) {
@@ -313,6 +406,7 @@ bool find_attr(const std::string &tag, const char *name,
             if (e == std::string::npos) return false;
             *beg = j + 1;
             *end = e;
+            if (at) *at = i;
             return true;
         }
         // Unquoted attribute value — reads until whitespace or '>'.
@@ -322,9 +416,25 @@ bool find_attr(const std::string &tag, const char *name,
                tag[e] != '>') e++;
         *beg = j;
         *end = e;
+        if (at) *at = i;
         return true;
     }
     return false;
+}
+
+// Drop every `name` attribute from `tag`, with its leading whitespace.
+// Every one, since wx honors the first and a later duplicate would
+// take its place.
+void remove_attr(std::string &tag, const char *name)
+{
+    size_t at, beg, end;
+    while (find_attr(tag, name, &beg, &end, &at)) {
+        char q = tag[beg - 1];
+        if ((q == '"' || q == '\'') && end < tag.size() && tag[end] == q)
+            end++;
+        while (at > 0 && std::isspace((unsigned char)tag[at - 1])) at--;
+        tag.erase(at, end - at);
+    }
 }
 
 // Extract the src value from a complete <img> tag. Returns empty
@@ -372,6 +482,75 @@ std::string format_bytes(size_t n)
     return buf;
 }
 
+// Make an attribute value lifted from feed HTML safe inside a double-
+// quoted attribute of ours. It's still source text, entities and all,
+// so '&' stays as-is or it would be escaped twice. But it may have
+// been single-quoted or unquoted, where a bare '"' is legal and would
+// end our attribute early. No '>' can occur: the scanner ends a tag
+// at the first one.
+std::string attr_escape(const std::string &v)
+{
+    std::string out;
+    out.reserve(v.size());
+    for (char c : v) {
+        if (c == '"') out += "&quot;";
+        else          out += c;
+    }
+    return out;
+}
+
+// The size, in HTML pixels, at which wxHtmlImageCell would draw `tag`.
+// Each of WIDTH and HEIGHT, if an integer as wxHtmlTag parses it,
+// stands alone; the other dimension stays natural (from `bytes`)
+// rather than following the aspect ratio. WIDTH may carry a "px"
+// suffix, HEIGHT may not. Width zero when unknown or when WIDTH is a
+// percentage, which already follows the pane.
+Dims display_size(const std::string &tag, const std::string &bytes)
+{
+    Dims d = natural_size(bytes);
+    auto parse = [](std::string v, int *out) {
+        char *e;
+        long n = std::strtol(v.c_str(), &e, 10);
+        if (e == v.c_str() || *e != 0) return false;
+        *out = clamp_dim(n);
+        return true;
+    };
+    size_t beg, end;
+    if (find_attr(tag, "width", &beg, &end) && end > beg) {
+        std::string v = tag.substr(beg, end - beg);
+        if (v.back() == '%') return {};
+        if (v.size() > 2 && v.compare(v.size() - 2, 2, "px") == 0)
+            v.resize(v.size() - 2);
+        parse(v, &d.w);  // unparseable (e.g. "auto"): natural size
+    }
+    if (find_attr(tag, "height", &beg, &end))
+        parse(tag.substr(beg, end - beg), &d.h);
+    return d;
+}
+
+// Rewrite `tag` to fill the width of its container. wxHtmlImageCell
+// derives a percent width's height from the bitmap's aspect ratio
+// only when HEIGHT is absent, so the original height has to go too
+// or the image would be squashed.
+std::string fit_tag(std::string tag)
+{
+    remove_attr(tag, "width");
+    remove_attr(tag, "height");
+    tag.insert(4, " width=\"100%\"");  // after "<img"
+    return tag;
+}
+
+// Rewrite `tag`, drawn at `d`, to `w` pixels wide in proportion.
+std::string pin_tag(std::string tag, Dims d, int w)
+{
+    remove_attr(tag, "width");
+    remove_attr(tag, "height");
+    long long h = std::max(1LL, (long long)d.h * w / d.w);
+    tag.insert(4, " width=\"" + std::to_string(w) + "\" height=\"" +
+                  std::to_string(h) + "\"");  // after "<img"
+    return tag;
+}
+
 // Replace the src value in `tag` with `new_src`, keeping the rest of
 // the tag intact.
 std::string replace_src(const std::string &tag, const std::string &new_src)
@@ -416,16 +595,46 @@ std::string placeholder_tag(const std::string &tag)
 
 // ---- Public API ---------------------------------------------------
 
-std::string image_cache_inline(Elfeed *app, const std::string &html)
+std::string image_cache_inline(Elfeed *app, const std::string &html,
+                               int max_width, ImageFit *fit)
 {
     std::string out;
     out.reserve(html.size());
     std::vector<std::string> to_fetch;
     int64_t now = time(nullptr);
+    *fit = {};
+    bool in_link = false;
+    int table_depth = 0;
+
+    // Shrink `tag`, drawn at `d`, if it overflows the pane, and say
+    // whether it did. Every width that could be shrunk is recorded so
+    // the caller can tell when a resize changes the answer for any.
+    //
+    // A percent width follows the pane by itself, but not inside a
+    // table: wxHtmlTableCell sizes a table without a width from its
+    // columns' widest content, measured with each cell laid out a few
+    // pixels wide, where a percent image is a few pixels too. The
+    // table would collapse around it (Blogger puts every captioned
+    // image in one). There it gets the pane width in pixels instead,
+    // which needs a height to keep its shape, and a re-render on any
+    // resize.
+    auto shrink = [&](std::string &tag, Dims d) {
+        if (d.w <= 0 || (table_depth && d.h <= 0)) return false;
+        fit->widths.push_back(d.w);
+        if (max_width <= 0 || d.w <= max_width) return false;
+        if (table_depth) {
+            tag = pin_tag(tag, d, max_width);
+            fit->pinned = true;
+        } else {
+            tag = fit_tag(tag);
+        }
+        return true;
+    };
 
     size_t i = 0;
     while (i < html.size()) {
-        size_t tag_start = find_img(html, i);
+        Tag kind;
+        size_t tag_start = find_tag(html, i, &kind);
         if (tag_start == std::string::npos) {
             out.append(html, i, std::string::npos);
             break;
@@ -440,6 +649,21 @@ std::string image_cache_inline(Elfeed *app, const std::string &html)
         out.append(html, i, tag_start - i);
 
         std::string tag = html.substr(tag_start, tag_end - tag_start + 1);
+        if (kind == Tag::table) {
+            table_depth++;
+        } else if (kind == Tag::table_end) {
+            table_depth -= table_depth > 0;
+        } else if (kind != Tag::img) {
+            // Links don't nest: a new <a> ends the previous one. An
+            // <a name=...> target isn't clickable, so it doesn't count.
+            size_t beg, end;
+            in_link = kind == Tag::a && find_attr(tag, "href", &beg, &end);
+        }
+        if (kind != Tag::img) {
+            out.append(tag);
+            i = tag_end + 1;
+            continue;
+        }
         std::string src = extract_src(tag);
 
         if (!src.empty() && is_http_url(src)) {
@@ -452,10 +676,25 @@ std::string image_cache_inline(Elfeed *app, const std::string &html)
                     // expensive render, user can open the real
                     // image in a browser if they want.
                     out.append("<a href=\"");
-                    out.append(src);
+                    out.append(attr_escape(src));
                     out.append("\">[Image: ");
                     out.append(format_bytes(bytes.size()));
                     out.append("]</a>");
+                } else if (shrink(tag, display_size(tag, bytes))) {
+                    // wx scales it down to the pane, losing detail, so
+                    // link the original for the browser unless a link
+                    // already surrounds it.
+                    std::string img = replace_src(tag,
+                        make_data_uri(mime, bytes));
+                    if (in_link) {
+                        out.append(img);
+                    } else {
+                        out.append("<a href=\"");
+                        out.append(attr_escape(src));
+                        out.append("\">");
+                        out.append(img);
+                        out.append("</a>");
+                    }
                 } else {
                     out.append(replace_src(tag,
                         make_data_uri(mime, bytes)));
@@ -469,7 +708,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html)
                 // the re-render the failure itself triggered, which
                 // would fetch every failing URL twice back to back.
                 out.append("<a href=\"");
-                out.append(src);
+                out.append(attr_escape(src));
                 out.append("\">[Image unavailable]</a>");
                 if (now - f->second >= kFailRetrySeconds)
                     to_fetch.push_back(src);
@@ -478,7 +717,10 @@ std::string image_cache_inline(Elfeed *app, const std::string &html)
                 // would draw its red-X broken-image icon, which reads
                 // as an error while the fetch is merely pending. A
                 // transparent pixel keeps any width/height attributes
-                // reserving layout space until the re-render lands.
+                // reserving layout space until the re-render lands,
+                // though no wider than the pane, or a horizontal
+                // scrollbar would come and go with the fetch.
+                shrink(tag, display_size(tag, {}));
                 out.append(placeholder_tag(tag));
                 to_fetch.push_back(src);
             }

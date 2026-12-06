@@ -100,6 +100,38 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
             e.Skip();
         }
     });
+    // Percent widths follow the pane by themselves; what doesn't is
+    // the choice of which images get one. Most resizes leave every
+    // image on the same side of the pane width, so re-render only
+    // when one crosses, and only once a drag pauses.
+    body_->Bind(wxEVT_SIZE, [this](wxSizeEvent &e) {
+        e.Skip();  // wxHtmlWindow lays out the current page on resize
+        int w = fit_width();
+        auto shrunk = [](int img, int pane) {
+            return pane > 0 && img > pane;
+        };
+        bool crossed = fit_.pinned && w != fit_width_;
+        for (int img : fit_.widths)
+            crossed |= shrunk(img, fit_width_) != shrunk(img, w);
+        if (crossed || fit_timer_.IsRunning())
+            fit_timer_.StartOnce(150);
+    });
+    fit_timer_.SetOwner(this);
+    Bind(wxEVT_TIMER,
+         [this](wxTimerEvent &) {
+             if (!current_) return;
+             // Resizing images above the reading spot moves it, so
+             // keep it at the same fraction of the document, as
+             // set_zoom does, rather than at the same offset.
+             int vx = 0, vy = 0;
+             body_->GetViewStart(&vx, &vy);
+             int old_h = body_->GetVirtualSize().GetHeight();
+             render();
+             int new_h = body_->GetVirtualSize().GetHeight();
+             if (old_h > 0) vy = (int)((long long)vy * new_h / old_h);
+             body_->Scroll(vx, vy);
+         },
+         fit_timer_.GetId());
 
     auto *sz = new wxBoxSizer(wxVERTICAL);
     int pad = FromDIP(6);
@@ -326,6 +358,9 @@ void EntryDetail::render()
         body += "<p><i>(no content)</i></p>";
     }
 
+    fit_width_ = fit_width();
+    fit_ = {};
+
     // Swap external http(s) image URLs for cached data: URIs in the
     // same pass that queues fetches for the ones we don't have yet.
     // Cheap for a document with no images; only the fetched-and-not-
@@ -335,7 +370,7 @@ void EntryDetail::render()
     // leaves the http(s) src untouched so wxHtmlWindow shows its
     // broken-image placeholder without fetching.
     if (app_->inline_images)
-        body = image_cache_inline(app_, body);
+        body = image_cache_inline(app_, body, fit_width_, &fit_);
 
     // Wrap in a body tag whose colors track the system theme so the
     // preview pane reads correctly in dark mode. wxHtmlWindow has
@@ -363,4 +398,35 @@ void EntryDetail::render()
     body_->SetBackgroundColour(bg);
 
     body_->SetPage(wxString::FromUTF8(body));
+}
+
+int EntryDetail::fit_width() const
+{
+    // wxHtmlWindow::CreateLayout first lays out at the client width
+    // with the vertical scrollbar forced on, and any page taller than
+    // the pane keeps that width. Derive it from the outer size, never
+    // the client size: CreateLayout toggles the scrollbar, and on MSW
+    // that sends size events, synchronously, whose client width
+    // depends on the scrollbar state of the moment. Measured from
+    // that, render() and the size handler disagree, and each
+    // re-render would schedule the next. A short page gets the
+    // scrollbar's width back, so its shrunk images can stretch a few
+    // pixels past their natural width, which beats a horizontal
+    // scrollbar on long ones. Overlay scrollbars (macOS) take no
+    // width, so there the last 16 px before an image fits shrink it
+    // slightly.
+    int w = body_->GetSize().GetWidth() -
+            body_->GetWindowBorderSize().GetWidth() -
+            wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, body_);
+    // Content is indented by wxHtmlWindow's borders on both sides:
+    // 10 px, set by its constructor (SetBorders has no getter).
+    w -= 2 * 10;
+    // Image cells scale HTML pixels by the parser's pixel scale, which
+    // wxHtmlWindow::DoSetPage sets to this only where window
+    // coordinates are physical pixels (MSW). The borders aren't scaled.
+    double scale = 1.0;
+#ifndef wxHAS_DPI_INDEPENDENT_PIXELS
+    scale = body_->GetDPIScaleFactor();
+#endif
+    return w > 0 ? (int)(w / scale) : 0;
 }

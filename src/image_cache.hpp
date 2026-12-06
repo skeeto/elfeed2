@@ -2,6 +2,7 @@
 #define ELFEED_IMAGE_CACHE_HPP
 
 #include <string>
+#include <vector>
 
 struct Elfeed;
 
@@ -11,7 +12,18 @@ struct Elfeed;
 // failed fetch, a link to the original) and are queued for
 // background fetch; once the fetch lands, the UI thread re-renders
 // the entry and the data URI takes over. UI-thread only.
-std::string image_cache_inline(Elfeed *app, const std::string &html);
+//
+// Images wider than `max_width` HTML pixels are set to fill their
+// container instead (inside a table: max_width pixels), and linked to
+// the original if not already in a link; max_width <= 0 means unknown
+// and fits nothing. `fit` reports what the result depends on, so the
+// caller can tell which pane resizes would change it.
+struct ImageFit {
+    std::vector<int> widths;  // display width of each shrinkable image
+    bool pinned = false;      // some image is sized to max_width itself
+};
+std::string image_cache_inline(Elfeed *app, const std::string &html,
+                               int max_width, ImageFit *fit);
 
 // Drain the worker->UI inbox and write any newly-downloaded image
 // bytes into the DB cache table. Returns true if at least one new
