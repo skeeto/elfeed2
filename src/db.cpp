@@ -347,11 +347,25 @@ void db_load_feeds(Elfeed *app)
     sqlite3_finalize(stmt);
 }
 
-void db_add_entries(Elfeed *app, std::vector<Entry> &entries)
-{
-    if (!app->db || entries.empty()) return;
+namespace {
 
-    sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
+// Owns a prepared statement so every return path finalizes it. A
+// leaked statement keeps the connection busy (sqlite3_close then
+// fails with SQLITE_BUSY). sqlite3_finalize(nullptr) is a no-op.
+struct Stmt {
+    sqlite3_stmt *p = nullptr;
+    Stmt() = default;
+    Stmt(const Stmt &) = delete;
+    Stmt &operator=(const Stmt &) = delete;
+    ~Stmt() { sqlite3_finalize(p); }
+    operator sqlite3_stmt *() const { return p; }
+};
+
+} // namespace
+
+bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
+{
+    if (!app->db || entries.empty()) return true;
 
     // Main row upsert. title/link/content can change on refetch; the
     // primary key (namespace,id) is stable. Date is deliberately NOT
@@ -361,14 +375,31 @@ void db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     // to the top of date-sorted views. Preserving first-sight date
     // also ignores the rare case where a feed corrects a published
     // date, which is an acceptable trade-off.
+    //
+    // NULL content never replaces stored content: the classic
+    // importer carries none, and importing after a fetch would blank
+    // every entry the two have in common. content_type follows
+    // content so the pair stays consistent.
+    //
+    // The WHERE skips the write when nothing changed. Without it
+    // SQLite rewrites the row anyway and entry_fts_au re-tokenizes
+    // the whole document, for every entry of every feed that answers
+    // 200 instead of 304. IS NOT rather than != because empty
+    // content and content_type are bound as NULL.
     const char *upsert =
         "INSERT INTO entry (namespace,id,feed_url,title,link,date,"
         "content,content_type)"
         " VALUES (?,?,?,?,?,?,?,?)"
         " ON CONFLICT(namespace,id) DO UPDATE SET"
         " title=excluded.title,link=excluded.link,"
-        " content=excluded.content,"
-        " content_type=excluded.content_type";
+        " content=COALESCE(excluded.content,content),"
+        " content_type=CASE WHEN excluded.content IS NULL"
+        "  THEN content_type ELSE excluded.content_type END"
+        " WHERE title IS NOT excluded.title"
+        "  OR link IS NOT excluded.link"
+        "  OR (excluded.content IS NOT NULL AND"
+        "   (content IS NOT excluded.content"
+        "    OR content_type IS NOT excluded.content_type))";
 
     // Existence probe so we can tell INSERT from UPDATE on the upsert
     // above. SQLite reports the same `changes()` count for both paths,
@@ -400,44 +431,63 @@ void db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         "INSERT INTO entry_enclosure (namespace,entry_id,seq,url,type,length)"
         " VALUES (?,?,?,?,?,?)";
 
-    sqlite3_stmt *stmt = nullptr;
-    sqlite3_stmt *exists_stmt = nullptr;
-    sqlite3_stmt *tag_stmt = nullptr;
-    sqlite3_stmt *auth_del_stmt = nullptr;
-    sqlite3_stmt *auth_ins_stmt = nullptr;
-    sqlite3_stmt *enc_del_stmt = nullptr;
-    sqlite3_stmt *enc_ins_stmt = nullptr;
+    Stmt stmt, exists_stmt, tag_stmt;
+    Stmt auth_del_stmt, auth_ins_stmt, enc_del_stmt, enc_ins_stmt;
 
-    auto prep = [&](const char *sql, sqlite3_stmt **out) {
-        return sqlite3_prepare_v2(app->db, sql, -1, out, nullptr) == SQLITE_OK;
+    // A database created with FTS5 can't compile the entry_fts
+    // triggers on a library without it, so every write here fails to
+    // prepare. Say so rather than dropping every entry silently.
+    auto prep = [&](const char *sql, Stmt &out) {
+        if (sqlite3_prepare_v2(app->db, sql, -1, &out.p, nullptr)
+            == SQLITE_OK)
+            return true;
+        elfeed_log(app, LOG_ERROR, "db add entries: prepare: %s",
+                   sqlite3_errmsg(app->db));
+        return false;
     };
-    if (!prep(upsert, &stmt) ||
-        !prep(exists_sql, &exists_stmt) ||
-        !prep(tag_sql, &tag_stmt) ||
-        !prep(author_del, &auth_del_stmt) || !prep(author_ins, &auth_ins_stmt) ||
-        !prep(enc_del, &enc_del_stmt) || !prep(enc_ins, &enc_ins_stmt)) {
-        if (stmt)          sqlite3_finalize(stmt);
-        if (exists_stmt)   sqlite3_finalize(exists_stmt);
-        if (tag_stmt)      sqlite3_finalize(tag_stmt);
-        if (auth_del_stmt) sqlite3_finalize(auth_del_stmt);
-        if (auth_ins_stmt) sqlite3_finalize(auth_ins_stmt);
-        if (enc_del_stmt)  sqlite3_finalize(enc_del_stmt);
-        if (enc_ins_stmt)  sqlite3_finalize(enc_ins_stmt);
-        sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
-        return;
-    }
+    if (!prep(upsert, stmt) ||
+        !prep(exists_sql, exists_stmt) ||
+        !prep(tag_sql, tag_stmt) ||
+        !prep(author_del, auth_del_stmt) || !prep(author_ins, auth_ins_stmt) ||
+        !prep(enc_del, enc_del_stmt) || !prep(enc_ins, enc_ins_stmt))
+        return false;
+
+    // The batch is all or nothing. On SQLITE_FULL, SQLITE_IOERR and
+    // the like SQLite may already have rolled the transaction back
+    // and dropped to autocommit; carrying on would commit the rest
+    // statement by statement, leaving entry rows without their
+    // first-sight tags, which the existence probe then makes
+    // permanent.
+    auto fail = [&](const char *what) {
+        elfeed_log(app, LOG_ERROR, "db add entries: %s: %s",
+                   what, sqlite3_errmsg(app->db));
+        if (!sqlite3_get_autocommit(app->db))
+            sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return false;
+    };
+    auto step = [](sqlite3_stmt *s) {
+        int rc = sqlite3_step(s);
+        sqlite3_reset(s);
+        return rc == SQLITE_DONE || rc == SQLITE_ROW;
+    };
+
+    if (sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr)
+        != SQLITE_OK)
+        return fail("begin");
 
     for (auto &e : entries) {
         // First-sight check: tags only flow through on INSERT, not on
         // UPDATE. Once a tag set exists for an entry, it's the user's
         // (and the database's) — fetched tags from a refetch are
         // discarded so the user's read state is preserved.
-        sqlite3_reset(exists_stmt);
         sqlite3_bind_text(exists_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(exists_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
-        bool existed = (sqlite3_step(exists_stmt) == SQLITE_ROW);
+        int erc = sqlite3_step(exists_stmt);
+        sqlite3_reset(exists_stmt);
+        if (erc != SQLITE_ROW && erc != SQLITE_DONE)
+            return fail("lookup");
+        bool existed = erc == SQLITE_ROW;
 
-        sqlite3_reset(stmt);
         sqlite3_bind_text(stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 3, e.feed_url.c_str(), -1, SQLITE_TRANSIENT);
@@ -452,65 +502,67 @@ void db_add_entries(Elfeed *app, std::vector<Entry> &entries)
             sqlite3_bind_text(stmt, 8, e.content_type.c_str(), -1, SQLITE_TRANSIENT);
         else
             sqlite3_bind_null(stmt, 8);
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
-            elfeed_log(app, LOG_ERROR, "db insert entry [%s %s]: %s",
-                       e.namespace_.c_str(), e.id.c_str(),
-                       sqlite3_errmsg(app->db));
+        int urc = sqlite3_step(stmt);
+        sqlite3_reset(stmt);
+        if (urc != SQLITE_DONE) {
+            // A constraint failure (say, a feed row that isn't there)
+            // only aborts this statement, so skip the one entry and
+            // keep the batch; its side-table rows would fail the
+            // foreign key anyway.
+            if ((urc & 0xff) == SQLITE_CONSTRAINT &&
+                !sqlite3_get_autocommit(app->db)) {
+                elfeed_log(app, LOG_ERROR, "db insert entry [%s %s]: %s",
+                           e.namespace_.c_str(), e.id.c_str(),
+                           sqlite3_errmsg(app->db));
+                continue;
+            }
+            return fail("insert entry");
         }
 
         if (!existed) {
             for (auto &tag : e.tags) {
-                sqlite3_reset(tag_stmt);
                 sqlite3_bind_text(tag_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(tag_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(tag_stmt, 3, tag.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(tag_stmt);
+                if (!step(tag_stmt)) return fail("insert tag");
             }
         }
 
         // Refresh authors: delete existing, insert current list.
-        sqlite3_reset(auth_del_stmt);
         sqlite3_bind_text(auth_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(auth_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(auth_del_stmt);
+        if (!step(auth_del_stmt)) return fail("delete authors");
         for (size_t i = 0; i < e.authors.size(); i++) {
             const Author &a = e.authors[i];
-            sqlite3_reset(auth_ins_stmt);
             sqlite3_bind_text(auth_ins_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(auth_ins_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int (auth_ins_stmt, 3, (int)i);
             sqlite3_bind_text(auth_ins_stmt, 4, a.name.c_str(),  -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(auth_ins_stmt, 5, a.email.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(auth_ins_stmt, 6, a.uri.c_str(),   -1, SQLITE_TRANSIENT);
-            sqlite3_step(auth_ins_stmt);
+            if (!step(auth_ins_stmt)) return fail("insert author");
         }
 
         // Refresh enclosures.
-        sqlite3_reset(enc_del_stmt);
         sqlite3_bind_text(enc_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(enc_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(enc_del_stmt);
+        if (!step(enc_del_stmt)) return fail("delete enclosures");
         for (size_t i = 0; i < e.enclosures.size(); i++) {
             const Enclosure &enc = e.enclosures[i];
-            sqlite3_reset(enc_ins_stmt);
             sqlite3_bind_text (enc_ins_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text (enc_ins_stmt, 2, e.id.c_str(),         -1, SQLITE_TRANSIENT);
             sqlite3_bind_int  (enc_ins_stmt, 3, (int)i);
             sqlite3_bind_text (enc_ins_stmt, 4, enc.url.c_str(),  -1, SQLITE_TRANSIENT);
             sqlite3_bind_text (enc_ins_stmt, 5, enc.type.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(enc_ins_stmt, 6, (sqlite3_int64)enc.length);
-            sqlite3_step(enc_ins_stmt);
+            if (!step(enc_ins_stmt)) return fail("insert enclosure");
         }
     }
 
-    sqlite3_finalize(stmt);
-    sqlite3_finalize(exists_stmt);
-    sqlite3_finalize(auth_del_stmt);
-    sqlite3_finalize(auth_ins_stmt);
-    sqlite3_finalize(enc_del_stmt);
-    sqlite3_finalize(enc_ins_stmt);
-    sqlite3_finalize(tag_stmt);
-    sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr);
+    if (sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr)
+        != SQLITE_OK)
+        return fail("commit");
+    return true;
 }
 
 void db_query_entries(Elfeed *app, const Filter &filter,

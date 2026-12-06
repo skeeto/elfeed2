@@ -308,7 +308,11 @@ void elfeed_shutdown(Elfeed *app);
 // Database
 void db_open(Elfeed *app);
 void db_close(Elfeed *app);
-void db_add_entries(Elfeed *app, std::vector<Entry> &entries);
+// Upsert a batch of entries in one transaction, all or nothing.
+// Returns false (after logging) when nothing was stored, e.g. on a
+// full disk, so callers can avoid recording validators for a batch
+// that never landed.
+bool db_add_entries(Elfeed *app, std::vector<Entry> &entries);
 // `default_limit > 0` caps result rows when the filter itself
 // doesn't specify `#N`. Used by the live-listing path to bound
 // work to the visible viewport (plus scroll buffer) — classic
