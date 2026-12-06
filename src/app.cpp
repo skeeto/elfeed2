@@ -157,7 +157,7 @@ bool config_write_sample(const std::string &path)
 #endif
 }
 
-void elfeed_init(Elfeed *app)
+std::string elfeed_init(Elfeed *app)
 {
     // First-launch: write the embedded sample config if the
     // default-path config doesn't exist yet. Skip when --config
@@ -178,7 +178,7 @@ void elfeed_init(Elfeed *app)
     // regex) into app->log itself, so no wxLogNull here: that would
     // also blank the regex error text.
     config_load(app);
-    db_open(app);
+    std::string db_error = db_open(app);
     db_load_feeds(app);
 
     // Sync user-set titles into the DB. Each feed listed in config gets
@@ -273,6 +273,7 @@ void elfeed_init(Elfeed *app)
     }
 
     app->current_filter = filter_parse(app->default_filter);
+    return db_error;
 }
 
 void log_drain_to_db(Elfeed *app)
@@ -532,10 +533,17 @@ bool ElfeedApp::OnInit()
         elfeed_log(&state_, LOG_ERROR, "%s",
                    instance_lock_.warning().c_str());
 
-    elfeed_init(&state_);
+    std::string db_error = elfeed_init(&state_);
 
     main_frame_ = new MainFrame(&state_);
     main_frame_->Show(true);
+    // Run on rather than quit: the user can still read feeds, and the
+    // Log panel holds the details. But say so up front, since a GUI
+    // launch has no visible stderr and an empty window with
+    // working fetches would otherwise hide that nothing persists.
+    if (!db_error.empty())
+        wxMessageBox(wxString::FromUTF8(db_error), "Elfeed2",
+                     wxOK | wxICON_WARNING, main_frame_);
     return true;
 }
 

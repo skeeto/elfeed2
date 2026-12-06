@@ -333,7 +333,8 @@ struct Elfeed {
 };
 
 // Lifecycle
-void elfeed_init(Elfeed *app);
+// Returns db_open's message: empty, or why the DB is unusable.
+std::string elfeed_init(Elfeed *app);
 void elfeed_shutdown(Elfeed *app);
 
 // Database
