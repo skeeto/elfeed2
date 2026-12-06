@@ -247,31 +247,39 @@ static std::string strip_ns(const char *name)
     return colon ? std::string(colon + 1) : std::string(name);
 }
 
-// Get text content of first matching child element (namespace-stripped)
-static std::string child_text(pugi::xml_node node, const char *tag)
+static bool is_xml_space(char c)
 {
-    for (auto child : node.children()) {
-        if (strip_ns(child.name()) == tag)
-            return child.child_value();
-    }
-    return {};
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-// Get all text content of matching children concatenated
-static std::string child_text_all(pugi::xml_node node, const char *tag)
+// Text of one element: all its PCDATA and CDATA children joined, not
+// just the first (pugixml's child_value), so "a<![CDATA[b]]>" is "ab".
+// Whitespace-only PCDATA is skipped: the document keeps those nodes
+// for XHTML content (see parse_feed), but everywhere else they are
+// indentation around a CDATA section and must not change titles,
+// ids or the content hashed into fallback ids.
+static std::string node_text(pugi::xml_node node)
 {
     std::string result;
     for (auto child : node.children()) {
-        if (strip_ns(child.name()) == tag) {
-            // Concatenate all text children
-            for (auto text : child.children()) {
-                if (text.type() == pugi::node_pcdata ||
-                    text.type() == pugi::node_cdata)
-                    result += text.value();
-            }
+        if (child.type() == pugi::node_cdata) {
+            result += child.value();
+        } else if (child.type() == pugi::node_pcdata) {
+            const char *v = child.value();
+            const char *p = v;
+            while (*p && is_xml_space(*p)) p++;
+            if (*p) result += v;
         }
     }
     return result;
+}
+
+static pugi::xml_node find_child(pugi::xml_node node, const char *tag);
+
+// Get text content of first matching child element (namespace-stripped)
+static std::string child_text(pugi::xml_node node, const char *tag)
+{
+    return node_text(find_child(node, tag));
 }
 
 // Find first child element with given tag (namespace-stripped)
@@ -310,22 +318,113 @@ static std::string attr_val(pugi::xml_node node, const char *attr_name)
     return {};
 }
 
+// Namespace URI of an element: the nearest xmlns (or xmlns:prefix)
+// declaration in scope. An undeclared prefix stands for itself, so
+// it still differs from every declared namespace.
+static std::string node_ns(pugi::xml_node node)
+{
+    const char *name = node.name();
+    const char *colon = strrchr(name, ':');
+    std::string decl = colon ? "xmlns:" + std::string(name, colon) : "xmlns";
+    for (auto n = node; n.type() == pugi::node_element; n = n.parent()) {
+        auto a = n.attribute(decl.c_str());
+        if (a) return a.value();
+    }
+    return colon ? decl : std::string();
+}
+
+// pugixml has already decoded entities in text and attribute values,
+// so re-escape them or "&lt;stdio.h&gt;" becomes a tag the renderer
+// swallows. Quotes are escaped because attributes are written
+// single-quoted, and '>' because the URL rewriter and image cache cut
+// tags at the first '>'.
+//
+// In attributes, '&' is escaped only where it would otherwise read as
+// a reference ("&lt;", "&#60;"). The image cache takes src values
+// verbatim, without decoding entities, so "?w=1&amp;h=2" would be
+// fetched as written; a bare '&' in a query string must stay bare.
+static bool looks_like_reference(const char *s)
+{
+    const char *p = s + 1;
+    while (std::isalnum((unsigned char)*p) || *p == '#') p++;
+    return p > s + 1 && *p == ';';
+}
+
+static void append_escaped(std::string &out, const char *s, bool attr)
+{
+    for (; *s; s++) {
+        switch (*s) {
+        case '&':
+            if (!attr || looks_like_reference(s)) out += "&amp;";
+            else out += '&';
+            break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '\'':
+            if (attr) out += "&#39;";
+            else out += '\'';
+            break;
+        default: out += *s;
+        }
+    }
+}
+
+// Text of a whole subtree, walked iteratively because it only runs on
+// subtrees too deep to recurse into.
+static void append_subtree_text(pugi::xml_node root, std::string &out)
+{
+    auto n = root.first_child();
+    while (n) {
+        if (n.type() == pugi::node_pcdata || n.type() == pugi::node_cdata)
+            append_escaped(out, n.value(), false);
+        if (n.first_child()) {
+            n = n.first_child();
+            continue;
+        }
+        while (n != root && !n.next_sibling()) n = n.parent();
+        if (n == root) break;
+        n = n.next_sibling();
+    }
+}
+
+// Deeper markup than this is flattened to its text. pugixml builds
+// arbitrarily deep trees without complaint, and both this function
+// and wxHtml's parser recurse per level on the UI thread, so a
+// hostile feed nesting tens of thousands of <b> would overflow the
+// stack. Real content is a few dozen levels at most.
+static constexpr int max_unparse_depth = 256;
+
 // Serialize XML node back to string (for XHTML content)
-static void xml_unparse(pugi::xml_node node, std::string &out)
+static void xml_unparse(pugi::xml_node node, std::string &out, int depth = 0)
 {
     if (node.type() == pugi::node_pcdata || node.type() == pugi::node_cdata) {
-        out += node.value();
+        append_escaped(out, node.value(), false);
         return;
     }
     if (node.type() != pugi::node_element) return;
+    if (depth >= max_unparse_depth) {
+        append_subtree_text(node, out);
+        return;
+    }
+
+    // RFC 4287 allows prefixed XHTML (<xhtml:p>), but wxHtml and the
+    // image cache only know bare tag names. Other namespaces keep
+    // their prefix so svg:title doesn't turn into an HTML title.
+    const char *name = node.name();
+    const char *colon = strrchr(name, ':');
+    if (colon && node_ns(node) == "http://www.w3.org/1999/xhtml")
+        name = colon + 1;
 
     out += '<';
-    out += node.name();
+    out += name;
     for (auto a : node.attributes()) {
+        // Namespace declarations mean nothing to the renderer.
+        const char *an = a.name();
+        if (!strcmp(an, "xmlns") || !strncmp(an, "xmlns:", 6)) continue;
         out += ' ';
-        out += a.name();
+        out += an;
         out += "='";
-        out += a.value();
+        append_escaped(out, a.value(), true);
         out += '\'';
     }
     if (!node.first_child()) {
@@ -334,9 +433,9 @@ static void xml_unparse(pugi::xml_node node, std::string &out)
     }
     out += '>';
     for (auto child : node.children())
-        xml_unparse(child, out);
+        xml_unparse(child, out, depth + 1);
     out += "</";
-    out += node.name();
+    out += name;
     out += '>';
 }
 
@@ -433,14 +532,17 @@ static std::string atom_content(pugi::xml_node entry)
         return result;
     }
 
-    // Concatenate all text content
-    std::string result;
-    for (auto child : content_node.children()) {
-        if (child.type() == pugi::node_pcdata ||
-            child.type() == pugi::node_cdata)
-            result += child.value();
+    std::string text = node_text(content_node);
+    // The preview renders every body as HTML, so declared plain text
+    // must be escaped or "p<0.05" loses everything up to the next '>'.
+    // Untyped content is text per RFC 4287 too, but sloppy publishers
+    // put escaped HTML there, and it has always rendered as HTML.
+    if (type == "text") {
+        std::string escaped;
+        append_escaped(escaped, text.c_str(), false);
+        return escaped;
     }
-    return result;
+    return text;
 }
 
 static std::string atom_text_construct(pugi::xml_node node,
@@ -451,10 +553,10 @@ static std::string atom_text_construct(pugi::xml_node node,
 
     std::string type = attr_val(text_node, "type");
     if (type.empty() || type == "text")
-        return text_node.child_value();
+        return node_text(text_node);
 
     if (type == "html")
-        return html_strip(text_node.child_value());
+        return html_strip(node_text(text_node));
 
     if (type == "xhtml") {
         std::string result;
@@ -465,7 +567,7 @@ static std::string atom_text_construct(pugi::xml_node node,
 
     // Unknown Atom text construct types are non-conforming; defaulting
     // to text preserves data instead of guessing it is markup.
-    return text_node.child_value();
+    return node_text(text_node);
 }
 
 static std::vector<Author> atom_authors(pugi::xml_node node)
@@ -483,7 +585,7 @@ static std::vector<Author> atom_authors(pugi::xml_node node)
     for (auto child : node.children()) {
         if (strip_ns(child.name()) == "creator") {
             Author a;
-            a.name = elfeed_cleanup(child.child_value());
+            a.name = elfeed_cleanup(node_text(child));
             if (!a.name.empty()) result.push_back(std::move(a));
         }
     }
@@ -656,7 +758,7 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         for (auto child : item.children()) {
             if (strip_ns(child.name()) == "creator") {
                 Author a;
-                a.name = elfeed_cleanup(child.child_value());
+                a.name = elfeed_cleanup(node_text(child));
                 if (!a.name.empty()) e.authors.push_back(std::move(a));
             }
         }
@@ -666,8 +768,8 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         // the content against the feed URL itself, which matches
         // what a browser would do if the user loaded the feed
         // directly.
-        std::string content = child_text_all(item, "encoded");
-        if (content.empty()) content = child_text_all(item, "description");
+        std::string content = child_text(item, "encoded");
+        if (content.empty()) content = child_text(item, "description");
         e.content = rewrite_relative_urls_in_html(content, url);
 
         // ID
@@ -724,7 +826,7 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
         if (e.date <= 0) e.date = (double)time(nullptr);
 
         e.content = rewrite_relative_urls_in_html(
-            child_text_all(item, "description"), url);
+            child_text(item, "description"), url);
 
         std::string id_str = e.link;
         if (id_str.empty()) id_str = generate_id(e.content);
@@ -754,9 +856,13 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
     FeedParseResult result;
 
     pugi::xml_document doc;
+    // parse_ws_pcdata keeps the whitespace between inline elements in
+    // XHTML content ("<b>a</b> <i>b</i>"); node_text skips those
+    // nodes everywhere else.
     auto parse_result = doc.load_buffer(xml_body.data(), xml_body.size(),
                                         pugi::parse_default |
-                                        pugi::parse_cdata);
+                                        pugi::parse_cdata |
+                                        pugi::parse_ws_pcdata);
     if (!parse_result) {
         // Expose the pugixml failure as a "parse_error" pseudo-title so
         // it shows up in the fetch log instead of silently giving 0
@@ -773,7 +879,7 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
         return result;
     }
 
-    auto root = doc.first_child();
+    auto root = doc.document_element();
     if (!root) return result;
 
     switch (detect_feed_type(root)) {
