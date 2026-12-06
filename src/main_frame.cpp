@@ -1474,16 +1474,28 @@ void MainFrame::on_reset_layout(wxCommandEvent &)
         db_save_ui_state(app_, "layout",
                          default_perspective_.utf8_string().c_str());
     }
+    // Each panel reset rebuilds its columns with ClearColumns, which
+    // on macOS replaces the native view: the window loses its first
+    // responder and the entry list its selection, as in set_zoom.
+    // Put the primary row back before requery, which re-homes it by
+    // entry id; afterwards the old row index means nothing.
+    wxWindow *focus = wxWindow::FindFocus();
+    long cur = list_ ? list_->primary() : -1;
     if (feeds_)     feeds_->reset_layout();
     if (log_)       log_->reset_layout();
     if (downloads_) downloads_->reset_layout();
     if (list_) {
+        restoring_selection_ = true;
         list_->reset_layout();
+        if (cur >= 0 && list_->primary() != cur)
+            list_->select_only(cur);
+        restoring_selection_ = false;
         // Re-run the query so entries come back in SQL order (date
         // DESC) rather than whatever the previous sort produced.
         requery();
         update_status();
     }
+    if (focus && wxWindow::FindFocus() != focus) focus->SetFocus();
     update_menu_checks();
 }
 
