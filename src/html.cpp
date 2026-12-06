@@ -329,22 +329,58 @@ static size_t decode_entity(const char *s, size_t len, std::string &out)
     return ent_len;
 }
 
+// Elements that break a line or start a block when rendered. A tag
+// must leave a space behind only for these: "a<br>b" reads as two
+// words, but "H<sub>2</sub>O" and "<b>W</b>ord" must not split.
+static bool is_breaking_tag(const std::string &name)
+{
+    static const char *const names[] = {
+        "address", "article", "aside", "blockquote", "br", "caption",
+        "dd", "div", "dl", "dt", "figcaption", "figure", "footer",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li",
+        "main", "nav", "ol", "p", "pre", "section", "table", "td",
+        "th", "tr", "ul",
+    };
+    for (const char *n : names)
+        if (name == n) return true;
+    return false;
+}
+
 // Strip HTML tags and decode entities
 std::string html_strip(const std::string &html)
 {
     std::string result;
     result.reserve(html.size());
 
-    bool in_tag = false;
+    // Position of the next '>', cached so a run of '<' with no '>'
+    // after it doesn't rescan the tail once per '<'.
+    size_t next_gt = 0;
+    bool gt_valid = false;
     size_t i = 0;
     while (i < html.size()) {
         char c = html[i];
-        if (in_tag) {
-            if (c == '>') in_tag = false;
-            i++;
-        } else if (c == '<') {
-            in_tag = true;
-            i++;
+        // Callers pass decoded text, so "I &lt;3 Rust" arrives with a
+        // bare '<'. Only what could open a tag in a browser starts
+        // one; anything else, or a '<' never closed, is literal text.
+        unsigned char n = i + 1 < html.size() ? html[i + 1] : 0;
+        if (c == '<' && (std::isalpha(n) || n == '/' || n == '!' ||
+                         n == '?')) {
+            if (!gt_valid || (next_gt != std::string::npos && next_gt <= i)) {
+                next_gt = html.find('>', i);
+                gt_valid = true;
+            }
+            if (next_gt == std::string::npos) {
+                result += c;
+                i++;
+                continue;
+            }
+            size_t p = i + 1;
+            if (html[p] == '/') p++;
+            std::string name;
+            while (p < next_gt && std::isalnum((unsigned char)html[p]))
+                name += (char)std::tolower((unsigned char)html[p++]);
+            if (is_breaking_tag(name)) result += ' ';
+            i = next_gt + 1;
         } else if (c == '&') {
             size_t consumed = decode_entity(html.data() + i,
                                             html.size() - i, result);

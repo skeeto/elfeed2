@@ -829,9 +829,9 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
     if (!channel) return;
 
     // RSS titles have no explicit type attribute; some publishers
-    // embed HTML, some don't. html_strip is safe for plain text
-    // (no entities + no tags = no-op) and decodes the ones that
-    // do contain HTML, matching what browsers render.
+    // embed HTML, some don't. html_strip leaves plain text alone
+    // except where it looks like markup: "I <3 Rust" survives, but
+    // "Vec<T>" loses its "<T>", the price of the ambiguity.
     result.feed_title = elfeed_cleanup(html_strip(child_text(channel, "title")));
 
     std::string protocol = url_protocol(url);
@@ -910,12 +910,10 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
 {
     auto rdf = root;
     auto channel = find_child(rdf, "channel");
+    // Titles are ambiguous as in parse_rss2.
     if (channel)
-        // RSS titles have no explicit type attribute; some publishers
-    // embed HTML, some don't. html_strip is safe for plain text
-    // (no entities + no tags = no-op) and decodes the ones that
-    // do contain HTML, matching what browsers render.
-    result.feed_title = elfeed_cleanup(html_strip(child_text(channel, "title")));
+        result.feed_title =
+            elfeed_cleanup(html_strip(child_text(channel, "title")));
 
     std::string ns = url_to_namespace(url);
 
