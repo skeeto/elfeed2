@@ -19,6 +19,10 @@ struct Elfeed;
 // if not already in a link; max_width <= 0 means unknown and fits
 // nothing. `fit` reports what the result depends on, so the caller can
 // tell which pane resizes would change it.
+//
+// Under `inline-images no` nothing is fetched or inlined, and the only
+// change is to WIDTH and HEIGHT attributes that would make wx scale a
+// bitmap into an absurdly large box.
 struct ImageFit {
     std::vector<int> widths;  // pane width each shrinkable image needs
     bool pinned = false;      // some image is sized from max_width itself

@@ -45,6 +45,15 @@ static constexpr int64_t kInlineMaxPixels = 32LL * 1000 * 1000;
 static constexpr int64_t kPageMaxPixels = 100LL * 1000 * 1000;
 static constexpr int64_t kPageMaxBytes = 24LL * 1024 * 1024;
 
+// Largest box, in HTML pixels, an <img> may be drawn in other than at
+// its natural size. On MSW, wxHtmlImageCell::Draw rescales its bitmap
+// to the cell with a bicubic filter whenever the two differ, and the
+// cell comes from WIDTH and HEIGHT as written: a 1x1 GIF given
+// height="1000000" took 15 s and 2.5 GB. A box over these limits loses
+// both attributes. Leaves headroom for the DPI scale wx multiplies in.
+static constexpr int kCellMaxSide = 8192;
+static constexpr int64_t kCellMaxPixels = 8LL * 1000 * 1000;
+
 // Image fetch threads at once. 4 matches our fetch workers; beyond
 // that the benefit tapers off and publishers' CDNs dislike it.
 static constexpr size_t kMaxConcurrent = 4;
@@ -850,6 +859,42 @@ Dims display_size(const std::string &tag, const std::string &bytes)
     return d;
 }
 
+// Whether wxHtmlImageCell would draw `tag` scaled into a box over the
+// kCellMax limits. `nat` is the bitmap's size, `pane` the container
+// width a percent WIDTH is taken of (wx caps the percentage at 100),
+// unknown when <= 0. A bitmap left at its natural size is never
+// rescaled, so only a box differing from it counts.
+bool cell_too_big(const std::string &tag, Dims nat, int pane)
+{
+    long long w = nat.w, h = nat.h;
+    size_t beg, end;
+    bool has_h = find_attr(tag, "height", &beg, &end);
+    long long attr_h = 0;
+    if (has_h) {
+        std::string v = tag.substr(beg, end - beg);
+        char *e;
+        attr_h = std::strtoll(v.c_str(), &e, 10);
+        has_h = e != v.c_str() && *e == 0;
+    }
+    if (find_attr(tag, "width", &beg, &end) && end > beg &&
+        tag[end - 1] == '%') {
+        long long p = std::strtoll(tag.substr(beg, end - beg).c_str(),
+                                   nullptr, 10);
+        p = std::clamp(p, 0LL, 100LL);
+        if (pane <= 0) pane = nat.w;
+        w = (long long)pane * p / 100;
+        if (has_h) h = attr_h;
+        else if (nat.w > 0) h = (long long)nat.h * w / nat.w;
+    } else {
+        Dims d = display_size(tag, {});
+        if (d.w > 0) w = d.w;
+        if (has_h) h = attr_h;
+    }
+    if (w == nat.w && h == nat.h) return false;
+    return w < 0 || h < 0 || w > kCellMaxSide || h > kCellMaxSide ||
+           w * h > kCellMaxPixels;
+}
+
 // Rewrite `tag` to fill the width of its container. wxHtmlImageCell
 // derives a percent width's height from the bitmap's aspect ratio
 // only when HEIGHT is absent, so the original height has to go too
@@ -929,7 +974,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     bool in_link = false;
     int table_depth = 0;
     int list_depth = 0;
-    CacheBatch batch(app->db);
+    CacheBatch batch(app->inline_images ? app->db : nullptr);
 
     // Whether an image of `size` bytes, `bytes` if we have them, may
     // be inlined, charging it to the page if so. The empty string means
@@ -987,6 +1032,28 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
         return true;
     };
 
+    // Shrink `tag` as above, then make sure the box it ends up in is
+    // within the kCellMax limits, falling back to the bitmap's natural
+    // size, which over_budget has bounded, shrunk if need be. Fitting
+    // can be what overflows: a percent width takes its height from the
+    // bitmap's shape, which a too-wide WIDTH may have hidden.
+    auto bound = [&](std::string &tag, const std::string &bytes, Dims nat,
+                     bool shrinkable) {
+        std::string t = tag;
+        size_t nwidths = fit->widths.size();
+        bool pinned = fit->pinned;
+        bool shrunk = shrinkable && shrink(t, display_size(t, bytes));
+        if (!cell_too_big(t, nat, max_width)) {
+            tag = std::move(t);
+            return shrunk;
+        }
+        fit->widths.resize(nwidths);
+        fit->pinned = pinned;
+        remove_attr(tag, "width");
+        remove_attr(tag, "height");
+        return shrinkable && shrink(tag, display_size(tag, bytes));
+    };
+
     size_t i = 0;
     while (i < html.size()) {
         Tag kind;
@@ -1026,7 +1093,15 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
         }
         std::string src = extract_src(tag);
 
-        if (!src.empty() && is_http_url(src)) {
+        if (!app->inline_images) {
+            // Left for wx, which shows its broken-image bitmap for
+            // anything but data:, scaled to the attributes.
+            if (!iequals_at(src, 0, "data:", 5))
+                bound(tag, {}, Dims{29, 31}, false);
+            else if (std::string bytes; decode_data_uri(src, bytes))
+                bound(tag, bytes, natural_size(bytes), false);
+            out.append(tag);
+        } else if (!src.empty() && is_http_url(src)) {
             std::string mime, bytes;
             size_t size = 0;
             if (cache_get(app, src, mime, bytes, &size)) {
@@ -1040,7 +1115,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                     out.append("\">[Image: ");
                     out.append(over);
                     out.append("]</a>");
-                } else if (shrink(tag, display_size(tag, bytes))) {
+                } else if (bound(tag, bytes, natural_size(bytes), true)) {
                     // wx scales it down to the pane, losing detail, so
                     // link the original for the browser unless a link
                     // already surrounds it.
@@ -1081,7 +1156,12 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                 // though no wider than the pane, or a horizontal
                 // scrollbar would come and go with the fetch.
                 shrink(tag, display_size(tag, {}));
-                out.append(placeholder_tag(tag));
+                std::string ph = placeholder_tag(tag);
+                if (cell_too_big(ph, Dims{1, 1}, max_width)) {
+                    remove_attr(ph, "width");
+                    remove_attr(ph, "height");
+                }
+                out.append(ph);
                 to_fetch.push_back(src);
             }
         } else if (iequals_at(src, 0, "data:", 5)) {
@@ -1094,20 +1174,22 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                 if (!over.empty()) {
                     out.append("[Image: " + over + "]");
                 } else {
-                    shrink(tag, display_size(tag, bytes));
+                    bound(tag, bytes, natural_size(bytes), true);
                     out.append(tag);
                 }
             } else {
+                bound(tag, {}, Dims{29, 31}, false);
                 out.append(tag);
             }
         } else {
+            bound(tag, {}, Dims{29, 31}, false);
             out.append(tag);
         }
 
         i = tag_end + 1;
     }
 
-    prefetch(app, to_fetch);
+    if (app->inline_images) prefetch(app, to_fetch);
 
     return out;
 }

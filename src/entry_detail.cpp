@@ -774,11 +774,10 @@ void EntryDetail::render()
     // `inline-images no` config directive — for slow hardware where
     // wx's image decoding stalls the UI, running with this off
     // leaves the http(s) src untouched so wxHtmlWindow shows its
-    // broken-image placeholder without fetching.
+    // broken-image placeholder without fetching. image_cache_inline
+    // still runs then, to bound the size wx draws each image at.
     body = bound_html(body);
-    if (app_->inline_images)
-        body = image_cache_inline(app_, body, fit_width_, list_indent(),
-                                  &fit_);
+    body = image_cache_inline(app_, body, fit_width_, list_indent(), &fit_);
 
     // Wrap in a body tag whose colors track the system theme so the
     // preview pane reads correctly in dark mode. wxHtmlWindow has
