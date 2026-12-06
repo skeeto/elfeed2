@@ -202,13 +202,16 @@ pipes or `$VAR` doesn't apply, and the link arrives as one argument.
 That protection is lost if the program is itself a shell or command
 interpreter, such as `cmd /c start`, `powershell -Command` or `sh -c`:
 it re-parses the link, and a link containing `&` or `;` can run a
-command of the feed's choosing. Avoid such handlers. Double quotes
-group a path containing spaces:
+command of the feed's choosing. Double quotes group a path containing
+spaces:
 
     handler video "C:\Program Files\mpv\mpv.exe" --fs {}
 
-On Windows a `.bat` or `.cmd` handler is refused: Windows runs batch
-files through `cmd.exe`, which would re-parse the link as shell syntax.
+On Windows a handler is refused if its program is `cmd`, `powershell`
+or `pwsh`, or a `.bat` or `.cmd` file, which Windows runs through
+`cmd.exe`; `yt-dlp-program` is checked the same way. That list can't
+name every interpreter (`wscript`, `wsl`, `sh -c` elsewhere), so don't
+point a handler at any program that treats its arguments as a script.
 A GUI app launched from Finder or a desktop menu may have a sparse
 `PATH`, so if the program isn't found, give its full path or extend
 `PATH` with `setenv` (below).

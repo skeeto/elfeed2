@@ -113,7 +113,8 @@ preset h             @1-month +unread
 # last if absent). First match wins. Run directly, not via a shell;
 # double quotes group a path with spaces. Don't make PROGRAM a shell
 # (cmd, powershell, sh -c): it would re-parse the link, and a link
-# containing `&` could run a command.
+# containing `&` could run a command. On Windows, cmd, powershell,
+# pwsh and .bat/.cmd files are refused outright.
 
 # tag-link youtube\.com video
 # handler video       mpv {}
