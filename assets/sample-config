@@ -94,6 +94,15 @@ preset h             @1-month +unread
 # color youtube       #ff99ff
 # color hn            #d08770
 
+# ---- Handlers -----------------------------------------------------
+# `handler TAG PROGRAM ARGS...` makes `b` run PROGRAM instead of the
+# browser for entries tagged TAG. `{}` stands for the link (appended
+# last if absent). First match wins. Run directly, not via a shell;
+# double quotes group a path with spaces.
+
+# tag-link youtube\.com video
+# handler video       mpv {}
+
 # ---- Aliases (URL macros) -----------------------------------------
 # An `alias NAME TEMPLATE` directive defines a shortcut. Using the
 # alias name in place of a URL expands `{}` in the template with the

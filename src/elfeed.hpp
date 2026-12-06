@@ -192,6 +192,17 @@ struct Elfeed {
     // wxWidgets dependencies.
     std::vector<std::pair<std::string, uint32_t>> tag_colors;
 
+    // `handler TAG PROGRAM ARGS...` directives, in config order so
+    // the first match wins like tag_colors. 'b' on an entry carrying
+    // TAG runs argv instead of the browser. argv is split at load
+    // time so the feed-supplied link only ever fills a "{}" within an
+    // element and can never add arguments of its own.
+    struct Handler {
+        std::string tag;
+        std::vector<std::string> argv;
+    };
+    std::vector<Handler> handlers;
+
     // `tag-title` / `tag-link` rules written before the first feed
     // stanza apply to every feed, ahead of the feed's own rules.
     std::vector<TagRule> tag_rules;

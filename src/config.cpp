@@ -22,6 +22,8 @@
 //   preset h @1-month +unread            # press 'h' in the list to
 //   preset v @1-month +youtube           # jump the filter to this
 //
+//   handler video mpv --no-terminal {}   # 'b' on +video runs mpv
+//
 //   setenv PATH /opt/local/bin:$PATH     # exported to subprocesses;
 //   setenv REQUESTS_CA_BUNDLE …          # $NAME / ${NAME} expand
 //
@@ -99,6 +101,34 @@ std::string value_after_tokens(const std::string &line, size_t n)
     std::string v = line.substr(i);
     while (!v.empty() && std::isspace((unsigned char)v.back())) v.pop_back();
     return v;
+}
+
+// Split a `handler` command line into argv. Whitespace separates,
+// and double quotes group so a Windows path like
+// "C:\Program Files\mpv\mpv.exe" stays one element. There are no
+// escapes: backslash is a path separator there, and a literal `"`
+// inside an argument isn't worth a quoting language. Returns false
+// on an unterminated quote.
+bool split_command(const std::string &s, std::vector<std::string> &argv)
+{
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace((unsigned char)s[i])) ++i;
+        if (i >= s.size()) break;
+        std::string arg;
+        bool quoted = false;
+        while (i < s.size() &&
+               (quoted || !std::isspace((unsigned char)s[i]))) {
+            if (s[i] == '"')
+                quoted = !quoted;
+            else
+                arg += s[i];
+            ++i;
+        }
+        if (quoted) return false;
+        argv.push_back(std::move(arg));
+    }
+    return true;
 }
 
 std::string value_after_directive(const std::string &line)
@@ -321,6 +351,45 @@ void config_load(Elfeed *app)
                 continue;
             }
             app->presets[tokens[1][0]] = value_after_tokens(line, 2);
+            continue;
+        }
+
+        // --- external program for 'b' on tagged entries -------------
+        if (dir0 == "handler") {
+            if (tokens.size() < 3) {
+                warn("handler needs a tag and a program", ln);
+                continue;
+            }
+            Elfeed::Handler h;
+            h.tag = tokens[1];
+            if (!split_command(value_after_tokens(line, 2), h.argv) ||
+                h.argv.empty() || h.argv[0].empty()) {
+                warn("handler: unterminated quote or empty program", ln);
+                continue;
+            }
+#ifdef _WIN32
+            // CreateProcess runs a batch file as `cmd.exe /c LINE`, and
+            // cmd re-parses that line: a raw `&` or `|` in the link (legal
+            // in a URL) would run a command of the feed's choosing, and
+            // `%VAR%` expands. No quoting survives cmd, so refuse. A batch
+            // file must be named with its extension (CreateProcess only
+            // supplies .exe), and Windows ignores trailing dots/spaces.
+            {
+                std::string prog = h.argv[0];
+                while (!prog.empty() &&
+                       (prog.back() == '.' || prog.back() == ' '))
+                    prog.pop_back();
+                std::string ext =
+                    prog.size() >= 4 ? prog.substr(prog.size() - 4) : "";
+                for (auto &c : ext) c = (char)std::tolower((unsigned char)c);
+                if (ext == ".bat" || ext == ".cmd") {
+                    warn("handler: batch files run through cmd.exe, which "
+                         "the link could inject commands into; refusing", ln);
+                    continue;
+                }
+            }
+#endif
+            app->handlers.push_back(std::move(h));
             continue;
         }
 

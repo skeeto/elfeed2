@@ -153,6 +153,34 @@ entry wins, so order them by priority.
 Foreground only (not background), applied on top of the default styling
 including bold for unread entries.
 
+### Handlers
+
+A `handler TAG PROGRAM ARGS...` directive makes `b` (and Open in
+Browser) run `PROGRAM` instead of the browser for entries tagged `TAG`.
+`{}` in an argument stands for the entry's link; with no `{}` the link
+is appended as the last argument. The first directive matching an entry
+wins, so order them by priority. Combined with a tag rule, this sends
+links matching a pattern to a program:
+
+    tag-link youtube\.com video
+    handler  video mpv {}
+
+The program is run directly, not through a shell, so shell syntax like
+pipes or `$VAR` doesn't apply, and the link can't inject commands.
+Double quotes group a path containing spaces:
+
+    handler video "C:\Program Files\mpv\mpv.exe" --fs {}
+
+On Windows a `.bat` or `.cmd` handler is refused: Windows runs batch
+files through `cmd.exe`, which would re-parse the link as shell syntax.
+A GUI app launched from Finder or a desktop menu may have a sparse
+`PATH`, so if the program isn't found, give its full path or extend
+`PATH` with `setenv` (below).
+
+Only `http` and `https` links are passed to a handler. Entries are
+marked read as with the browser. If the program can't be started, the
+status bar and log say so; Elfeed2 does not fall back to the browser.
+
 ### Environment
 
 A `setenv NAME VALUE` directive sets a process-wide environment
@@ -221,7 +249,7 @@ feed also moves focus to the entry list.
 | `j` / `k`   | Move cursor down / up                   |
 | `g` / `G`   | Jump to first / last entry               |
 | `Enter`     | Mark read, focus preview (reader mode)   |
-| `b`         | Open entry link in browser               |
+| `b`         | Open link in browser, or its handler     |
 | `y`         | Copy entry link to clipboard             |
 | `u`         | Mark unread (advances cursor)            |
 | `r`         | Mark read (advances cursor)              |
@@ -274,7 +302,7 @@ that digit away from counting.
 | `q` / `Escape` | Return to listing                        |
 | `j` / `k`      | Scroll body down / up                    |
 | `n` / `p`      | Next / previous entry (marks it read)    |
-| `b`            | Open link in browser                     |
+| `b`            | Open link in browser, or its handler     |
 | `y`            | Copy link to clipboard                   |
 | `d`            | Download enclosure, else link via yt-dlp |
 | `r` / `u`      | Mark read / unread (advances)            |

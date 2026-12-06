@@ -11,6 +11,7 @@
 #include "feeds_panel.hpp"
 #include "log_panel.hpp"
 
+#include <wx/app.h>
 #include <wx/aui/framemanager.h>
 #include <wx/busyinfo.h>
 #include <wx/clipbrd.h>
@@ -27,12 +28,14 @@
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
 #include <wx/msgdlg.h>
+#include <wx/process.h>
 #include <wx/srchctrl.h>
 #include <wx/sizer.h>
 #include <wx/statusbr.h>
 #include <wx/utils.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <set>
 
@@ -2080,16 +2083,180 @@ void MainFrame::action_edit_tags(bool add)
     flash_status(wxString::FromUTF8(msg));
 }
 
+namespace {
+
+// On POSIX wxExecute can't see an execvp failure, which is the usual
+// one here (a GUI app launched from Finder or a desktop menu has a
+// sparse PATH): the forked child just exits 255. Watching the exit
+// status is the only way that failure reaches the user.
+class HandlerProcess : public wxProcess {
+public:
+    HandlerProcess(Elfeed *app, const wxString &name)
+        : app_(app), name_(name) {}
+
+    void OnTerminate(int /*pid*/, int status) override
+    {
+        if (status != 0) {
+            wxString msg;
+#ifndef __WXMSW__
+            // wx's forked child exits 255 when execvp fails, which
+            // wx 3.2 hands over through a signed char as -1. A program
+            // could exit 255 itself, hence "probably".
+            if (status == -1 || status == 255)
+                msg = wxString::Format(
+                    "Could not run %s (probably not found; use a full path "
+                    "or setenv PATH)", name_);
+            else
+#endif
+                msg = wxString::Format("%s exited with status %d",
+                                       name_, status);
+            elfeed_log(app_, LOG_ERROR, "handler: %s",
+                       msg.utf8_string().c_str());
+            auto *frame = dynamic_cast<MainFrame *>(wxTheApp->GetTopWindow());
+            if (frame) frame->flash_status(msg);
+        }
+        delete this;
+    }
+
+private:
+    Elfeed *app_;
+    wxString name_;
+};
+
+const Elfeed::Handler *find_handler(const Elfeed *app, const Entry &e)
+{
+    for (auto &h : app->handlers)
+        if (std::find(e.tags.begin(), e.tags.end(), h.tag) != e.tags.end())
+            return &h;
+    return nullptr;
+}
+
+// The link comes from the feed, so it gets stricter treatment than
+// the browser path. http(s) only: it can never begin with '-' and be
+// read as an option, nor aim the program at a local file. Then
+// percent-encode the ASCII a URL can't legally contain raw (space,
+// '"', '\', controls, <>|^`). That matters on Windows, where wxExecute
+// flattens argv into one command line with a naive quoting rule that
+// a crafted `\"` in the link could break out of to add arguments.
+// Batch files, where cmd.exe re-parses even legal URL characters like
+// `&`, are refused at config load.
+bool handler_uri(const std::string &link, std::string &out)
+{
+    std::string uri = iri_to_uri(link);
+    std::string lower = uri.substr(0, 8);
+    for (auto &c : lower) c = (char)std::tolower((unsigned char)c);
+    if (lower.compare(0, 7, "http://") != 0 && lower != "https://")
+        return false;
+    out.clear();
+    for (unsigned char c : uri) {
+        if (c <= 0x20 || c == 0x7f || c == '"' || c == '\\' ||
+            c == '<' || c == '>' || c == '|' || c == '^' || c == '`') {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", c);
+            out += buf;
+        } else {
+            out += (char)c;
+        }
+    }
+    return true;
+}
+
+// Launch `h` for `link`. On success `msg` is the program's display
+// name; on failure it's the error, already logged.
+bool run_handler(Elfeed *app, const Elfeed::Handler &h,
+                 const std::string &link, wxString &msg)
+{
+    wxString name = wxFileName(wxString::FromUTF8(h.argv[0])).GetName();
+    if (name.empty()) name = wxString::FromUTF8(h.argv[0]);
+
+    std::string uri;
+    if (!handler_uri(link, uri)) {
+        elfeed_log(app, LOG_ERROR, "handler %s: refusing non-http link %s",
+                   name.utf8_string().c_str(), link.c_str());
+        msg = wxString::Format("Not passing non-http link to %s", name);
+        return false;
+    }
+
+    // Substitute after splitting, so the link lands inside exactly
+    // one element. With no {} the link goes last, which is what
+    // nearly every player and downloader expects, so the common
+    // `handler video mpv` needs no placeholder.
+    std::vector<std::string> args;
+    bool placed = false;
+    for (auto &a : h.argv) {
+        std::string s = a;
+        for (size_t p = 0; (p = s.find("{}", p)) != std::string::npos;) {
+            s.replace(p, 2, uri);
+            p += uri.size();
+            placed = true;
+        }
+        args.push_back(std::move(s));
+    }
+    if (!placed) args.push_back(uri);
+
+    // Narrow argv on Windows goes through the CRT locale, which would
+    // mangle a non-ASCII program path, so convert from UTF-8 there.
+#ifdef __WXMSW__
+    std::vector<wxString> wide;
+    for (auto &s : args) wide.push_back(wxString::FromUTF8(s));
+    std::vector<const wchar_t *> argv;
+    for (auto &s : wide) argv.push_back(s.wc_str());
+#else
+    std::vector<const char *> argv;
+    for (auto &s : args) argv.push_back(s.c_str());
+#endif
+    argv.push_back(nullptr);
+
+    // No wxEXEC_HIDE_CONSOLE: on Windows it sets SW_HIDE in the
+    // STARTUPINFO, which a GUI program like mpv applies to its own
+    // first window. No wxEXEC_MAKE_GROUP_LEADER either, since that
+    // makes a console child ignore Ctrl+C on Windows.
+    auto *proc = new HandlerProcess(app, name);
+    long pid;
+    {
+        // wx reports a failed CreateProcess with a modal error box;
+        // the status bar and log say it instead.
+        wxLogNull quiet;
+        pid = wxExecute(argv.data(), wxEXEC_ASYNC, proc);
+    }
+    if (pid <= 0) {
+        delete proc;
+        elfeed_log(app, LOG_ERROR, "handler: could not run %s",
+                   h.argv[0].c_str());
+        msg = wxString::Format("Could not run %s", name);
+        return false;
+    }
+    msg = name;
+    return true;
+}
+
+} // namespace
+
 void MainFrame::action_open_in_browser()
 {
     auto sel = list_->selection();
     if (sel.empty()) return;
+    int handled = 0;
+    wxString opened_with, error;
     for (long i : sel) {
         if (i < 0 || (size_t)i >= app_->entries.size()) continue;
         Entry &e = app_->entries[(size_t)i];
-        if (!e.link.empty())
+        const Elfeed::Handler *h = find_handler(app_, e);
+        if (!e.link.empty() && !h) {
             wxLaunchDefaultBrowser(
                 wxString::FromUTF8(iri_to_uri(e.link)));
+        } else if (!e.link.empty()) {
+            // No fallback to the browser when a handler fails: the
+            // user asked for the program, and a quiet browser tab
+            // would hide that the handler is broken.
+            wxString msg;
+            if (run_handler(app_, *h, e.link, msg)) {
+                handled++;
+                opened_with = msg;
+            } else {
+                error = msg;
+            }
+        }
         // Opening in the browser counts as reading it — match 'r'.
         strip_unread(e, app_);
         list_->refresh_row(i);
@@ -2098,6 +2265,14 @@ void MainFrame::action_open_in_browser()
     visual_anchor_ = -1;
     update_status();
     refresh_feed_counts();
+    // After update_status, which would otherwise overwrite the flash.
+    if (!error.empty())
+        flash_status(error);
+    else if (handled == 1)
+        flash_status("Opened with " + opened_with);
+    else if (handled > 1)
+        flash_status(wxString::Format("Opened %d entries with handlers",
+                                      handled));
 }
 
 void MainFrame::action_copy_link()
