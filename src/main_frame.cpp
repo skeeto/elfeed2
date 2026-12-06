@@ -2958,6 +2958,59 @@ static std::string download_path(const Elfeed *app, const std::string &dir,
     return compose(0);
 }
 
+// Extension of the URL's path, or "bin" when it has none. Only the
+// path counts: mime_to_extension's fallback scans the whole string,
+// so a bare "https://evil.com" or "www.example.zip" would yield the
+// host's TLD.
+static std::string url_path_extension(const std::string &url)
+{
+    size_t scheme_end = url.find("://");
+    size_t host_start = scheme_end == std::string::npos ? 0
+                                                        : scheme_end + 3;
+    size_t path_start = url.find_first_of("/?#", host_start);
+    if (path_start == std::string::npos || url[path_start] != '/')
+        return "bin";
+    return mime_to_extension("", url.substr(path_start));
+}
+
+// Media and document types worth fetching directly over HTTP when
+// a pasted URL ends in one; anything else goes to yt-dlp.
+static bool is_direct_download_ext(const std::string &ext)
+{
+    static const char *known[] = {
+        "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "webm",
+        "mp4", "mpeg", "mov", "mkv",
+        "pdf", "zip", "epub",
+        "jpg", "jpeg", "png", "gif", "webp",
+    };
+    for (const char *k : known)
+        if (ext == k) return true;
+    return false;
+}
+
+// Extension for an enclosure whose MIME type mime_to_extension
+// doesn't know. The rest of the name is ours, but this part comes
+// from the feed, and the app's own downloads carry no quarantine
+// mark or Zone.Identifier: an ".exe" or ".scr" enclosure would open
+// without the warning a browser download gets. Keep the URL's
+// extension only for media and documents a podcast plausibly ships.
+static std::string enclosure_extension(const Enclosure &enc)
+{
+    std::string ext = mime_to_extension(enc.type, "");
+    if (ext != "bin") return ext;
+    ext = url_path_extension(enc.url);
+    if (is_direct_download_ext(ext)) return ext;
+    static const char *also[] = {
+        "m4b", "m4v", "mka", "oga", "ogv", "spx", "wma", "aif", "aiff",
+        "avi", "wmv", "flv", "3gp", "mpg", "ts",
+        "mobi", "azw3", "cbz", "cbr", "txt", "srt", "vtt",
+        "tar", "gz", "svg",
+    };
+    for (const char *k : also)
+        if (ext == k) return ext;
+    return "bin";
+}
+
 void MainFrame::action_download()
 {
     auto sel = list_->selection();
@@ -2990,7 +3043,7 @@ void MainFrame::action_download()
             std::string et = sanitize_filename(e.title);
             if (!ft.empty()) base += "-" + ft;
             if (!et.empty()) base += "-" + et;
-            std::string ext = mime_to_extension(enc.type, enc.url);
+            std::string ext = enclosure_extension(enc);
             std::string dir = app_->download_dir.empty()
                                   ? user_home_dir() + "/Downloads"
                                   : app_->download_dir;
@@ -3035,26 +3088,15 @@ void MainFrame::action_download()
 namespace {
 
 // Does the URL's path end in a media / document extension we can
-// download directly via HTTP, bypassing yt-dlp? `mime_to_extension`
-// with an empty content-type falls back to a URL-trailing-alnum
-// extractor, which returns "bin" when nothing recognizable is
-// there — that's our "not a direct download" signal. Everything
-// else (plain http(s), query strings, fragment tails) is fine —
-// `mime_to_extension` already peels them off before looking at
-// the dot.
+// download directly via HTTP, bypassing yt-dlp? Only http(s): the
+// HTTP backends speak nothing else, while yt-dlp may.
 bool url_is_direct_download(const std::string &url)
 {
-    static const char *known[] = {
-        "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "webm",
-        "mp4", "mpeg", "mov", "mkv",
-        "pdf", "zip", "epub",
-        "jpg", "jpeg", "png", "gif", "webp",
-        nullptr,
-    };
-    std::string ext = mime_to_extension("", url);
-    for (const char **p = known; *p; p++)
-        if (ext == *p) return true;
-    return false;
+    size_t n = url.find("://");
+    std::string scheme = n == std::string::npos ? "" : url.substr(0, n);
+    for (auto &c : scheme) c = (char)std::tolower((unsigned char)c);
+    if (scheme != "http" && scheme != "https") return false;
+    return is_direct_download_ext(url_path_extension(url));
 }
 
 // Extract (host, basename-without-extension) from a URL for the
@@ -3166,6 +3208,23 @@ void MainFrame::action_download_url()
     while (!url.empty() && is_ascii_space(url.back()))
         url.pop_back();
     if (url.empty()) return;
+    // The clipboard prefill accepts "www." text, and people type bare
+    // hosts. yt-dlp copes with those but the HTTP backends require a
+    // scheme, so without this the route, and whether the download
+    // works at all, would hinge on the extension. Only text shaped
+    // like host[:port][/path] gets one: yt-dlp also takes inputs with
+    // no "://" that must pass through, like "ytsearch5:cats" and bare
+    // video IDs.
+    if (url.find("://") == std::string::npos) {
+        std::string host = url.substr(0, url.find('/'));
+        size_t colon = host.rfind(':');
+        bool port_ok = colon == std::string::npos ||
+            (colon + 1 < host.size() &&
+             host.find_first_not_of("0123456789", colon + 1)
+                 == std::string::npos);
+        if (port_ok && host.substr(0, colon).find('.') != std::string::npos)
+            url = "https://" + url;
+    }
 
     if (url_is_direct_download(url)) {
         std::string host, basename;
@@ -3177,7 +3236,7 @@ void MainFrame::action_download_url()
         std::string base = format_date_compact((double)::time(nullptr));
         if (!host.empty())     base += "-" + sanitize_filename(host);
         if (!basename.empty()) base += "-" + sanitize_filename(basename);
-        std::string ext = mime_to_extension("", url);
+        std::string ext = url_path_extension(url);
         std::string dir = app_->download_dir.empty()
                               ? user_home_dir() + "/Downloads"
                               : app_->download_dir;
