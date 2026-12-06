@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef __WXMAC__
@@ -313,10 +315,67 @@ void EntryList::apply_sort()
     // tiebreak — meaningful for Tags/Feed sorts where many entries
     // share the key. Preserves intuitive "within this group, newer
     // first" behavior at no cost.
-    auto *app = app_;
+    auto &entries = app_->entries;
+    if (s.col == 2 || s.col == 3) {
+        // Feed and Tags keys come from a hash lookup or a join, and
+        // a listing holds only a handful of distinct values. Rank the
+        // distinct keys once, then sort on integer ranks, rather
+        // than rebuilding both keys on every one of the N log N
+        // comparisons.
+        std::vector<std::string> keys(entries.size());
+        for (size_t i = 0; i < entries.size(); i++) {
+            const Entry &e = entries[i];
+            if (s.col == 2) {
+                auto it = app_->feed_titles.find(e.feed_url);
+                keys[i] = it != app_->feed_titles.end() ? it->second
+                                                        : e.feed_url;
+            } else {
+                for (auto &t : e.tags) { keys[i] += t; keys[i] += ','; }
+            }
+        }
+        std::vector<const std::string *> distinct;
+        {
+            std::unordered_set<std::string_view> seen;
+            for (auto &k : keys)
+                if (seen.insert(k).second) distinct.push_back(&k);
+        }
+        std::sort(distinct.begin(), distinct.end(),
+                  [](const std::string *a, const std::string *b) {
+                      return ci_compare(*a, *b) < 0;
+                  });
+        // Keys equal under ci_compare share a rank so that they
+        // remain ties, as they were with the direct comparison.
+        std::unordered_map<std::string_view, int> rank;
+        int r = 0;
+        for (size_t i = 0; i < distinct.size(); i++) {
+            if (i > 0 && ci_compare(*distinct[i - 1], *distinct[i]) != 0)
+                r++;
+            rank.emplace(*distinct[i], r);
+        }
+        std::vector<int> key_rank(entries.size());
+        for (size_t i = 0; i < entries.size(); i++)
+            key_rank[i] = rank[keys[i]];
+
+        std::vector<size_t> perm(entries.size());
+        for (size_t i = 0; i < perm.size(); i++) perm[i] = i;
+        bool asc = s.ascending;
+        std::stable_sort(perm.begin(), perm.end(),
+                         [&](size_t a, size_t b) {
+                             return asc ? key_rank[a] < key_rank[b]
+                                        : key_rank[a] > key_rank[b];
+                         });
+        // Move back into the same buffer, as stable_sort would have:
+        // the preview holds a pointer into app->entries.
+        std::vector<Entry> sorted;
+        sorted.reserve(entries.size());
+        for (size_t i : perm) sorted.push_back(std::move(entries[i]));
+        std::move(sorted.begin(), sorted.end(), entries.begin());
+        return;
+    }
+
     std::stable_sort(
-        app->entries.begin(), app->entries.end(),
-        [col = s.col, asc = s.ascending, app]
+        entries.begin(), entries.end(),
+        [col = s.col, asc = s.ascending]
         (const Entry &a, const Entry &b) {
             int c = 0;
             switch (col) {
@@ -326,25 +385,6 @@ void EntryList::apply_sort()
             case 1:
                 c = ci_compare(a.title, b.title);
                 break;
-            case 2: {
-                auto at = app->feed_titles.find(a.feed_url);
-                auto bt = app->feed_titles.find(b.feed_url);
-                const std::string &as = at != app->feed_titles.end()
-                                            ? at->second : a.feed_url;
-                const std::string &bs = bt != app->feed_titles.end()
-                                            ? bt->second : b.feed_url;
-                c = ci_compare(as, bs);
-                break;
-            }
-            case 3: {
-                // Join tags for a stable lex compare; small and
-                // cheap for the typical 0–4 tags per entry.
-                std::string ta, tb;
-                for (auto &t : a.tags) { ta += t; ta += ','; }
-                for (auto &t : b.tags) { tb += t; tb += ','; }
-                c = ci_compare(ta, tb);
-                break;
-            }
             }
             return asc ? c < 0 : c > 0;
         });
