@@ -10,6 +10,7 @@ class MainFrame;
 
 class ElfeedApp : public wxApp {
 public:
+    ElfeedApp();
     bool OnInit() override;
     int OnExit() override;
 

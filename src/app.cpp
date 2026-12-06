@@ -29,6 +29,9 @@ extern const char embedded_welcome_html[];
 #include <ctime>
 
 wxDEFINE_EVENT(wxEVT_ELFEED_WAKE, wxThreadEvent);
+// The app-level half of app_wake_ui, kept distinct from the frame's
+// type so an unhandled forward could never come back to the app.
+wxDEFINE_EVENT(wxEVT_ELFEED_APP_WAKE, wxThreadEvent);
 
 wxIMPLEMENT_APP(ElfeedApp);
 
@@ -116,14 +119,27 @@ void app_wake_ui(Elfeed *app)
     // every joined worker, and event_sink is then touched only on the
     // UI thread. Clearing wake_pending before on_wake drains the
     // inboxes means a wake racing the drain posts a fresh one.
+    //
+    // A wxThreadEvent rather than CallAfter: its THREAD category keeps
+    // it out of SafeYieldFor(wxEVT_CATEGORY_UI) (on_reclaim_space),
+    // whereas CallAfter's event is UI-category and would run all of
+    // on_wake inside the yield.
     if (app->wake_pending.exchange(true)) return;
     wxAppConsole *a = wxTheApp;
     if (!a) return;
-    a->CallAfter([app] {
-        app->wake_pending = false;
-        if (!app->event_sink) return;
+    wxQueueEvent(a, new wxThreadEvent(wxEVT_ELFEED_APP_WAKE));
+}
+
+ElfeedApp::ElfeedApp()
+{
+    // Bound here, not in OnInit, so a wake queued before OnInit gets
+    // this far still clears wake_pending; otherwise every later
+    // app_wake_ui would return early and no wake would ever arrive.
+    Bind(wxEVT_ELFEED_APP_WAKE, [this](wxThreadEvent &) {
+        state_.wake_pending = false;
+        if (!state_.event_sink) return;
         wxThreadEvent event(wxEVT_ELFEED_WAKE);
-        app->event_sink->ProcessEvent(event);
+        state_.event_sink->ProcessEvent(event);
     });
 }
 
