@@ -7,9 +7,10 @@
 #include <ctime>
 
 // Parse a time duration string into seconds.
-// Supports: "6-months-ago", "1-year-old", "2-weeks-ago", "3-days",
-// and ISO 8601 dates (which are converted to seconds-from-now).
-// Units: s/sec, m/min, h/hour, d/day, w/week, M/month, y/year
+// Supports: "6-months-ago", "1-year-old", "2-weeks-ago", "3-days".
+// Units: s/sec, min, h/hour, d/day, w/week, M/month, y/year. A number
+// with no unit, or one not listed, counts as seconds, and there are
+// no absolute dates: "2024-01-01" is 2024+1+1 seconds.
 static double parse_duration(const std::string &s)
 {
     if (s.empty()) return 0;
@@ -64,7 +65,7 @@ static double parse_duration(const std::string &s)
         }
 
         // Advance past unit
-        while (*p && *p != ' ' && !isdigit(*p)) p++;
+        while (*p && *p != ' ' && !isdigit((unsigned char)*p)) p++;
 
         total += num * multiplier;
     }
@@ -72,23 +73,35 @@ static double parse_duration(const std::string &s)
     return total;
 }
 
+// Token separator for filter_parse and filter_replace_scope, which
+// must agree. Tabs count: config.cpp splits its own directives on any
+// whitespace, so a preset aligned with tabs otherwise reached the
+// parser as one token. Not isspace, whose answer depends on locale.
+static bool is_filter_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 Filter filter_parse(const std::string &expr)
 {
     Filter f;
 
-    // Tokenize on whitespace
     std::vector<std::string> tokens;
     size_t pos = 0;
     while (pos < expr.size()) {
-        while (pos < expr.size() && expr[pos] == ' ') pos++;
+        while (pos < expr.size() && is_filter_space(expr[pos])) pos++;
         if (pos >= expr.size()) break;
         size_t start = pos;
-        while (pos < expr.size() && expr[pos] != ' ') pos++;
+        while (pos < expr.size() && !is_filter_space(expr[pos])) pos++;
         tokens.push_back(expr.substr(start, pos - start));
     }
 
     for (auto &tok : tokens) {
         if (tok.empty()) continue;
+        // A bare prefix is what the live filter sees right after the
+        // user types it. Taken as an empty pattern, "!" or "~" matches
+        // everything and so hides every row, and "+" demands tag "".
+        if (tok.size() == 1 && std::strchr("+-=~!", tok[0])) continue;
 
         switch (tok[0]) {
         case '+':
@@ -104,6 +117,12 @@ Filter filter_parse(const std::string &expr)
             if (sep != std::string::npos) {
                 f.after = parse_duration(age_str.substr(0, sep));
                 f.before = parse_duration(age_str.substr(sep + 2));
+                // Either order, as in classic Elfeed: nearer bound
+                // first made the range contradictory and the list
+                // empty. A zero bound means open-ended, so leave
+                // "@--1-week" (older than a week) alone.
+                if (f.after > 0 && f.before > f.after)
+                    std::swap(f.after, f.before);
             } else {
                 f.after = parse_duration(age_str);
             }
@@ -146,15 +165,15 @@ std::string filter_replace_scope(const std::string &expr,
                                  const std::vector<std::string> &categories,
                                  const std::string &token)
 {
-    // Tokenize exactly as filter_parse does (spaces only, no quoting)
-    // so what counts as an `=` or `+` token here is what the parser saw.
+    // Tokenize exactly as filter_parse does (no quoting) so what
+    // counts as an `=` or `+` token here is what the parser saw.
     std::string out;
     size_t pos = 0;
     while (pos < expr.size()) {
-        while (pos < expr.size() && expr[pos] == ' ') pos++;
+        while (pos < expr.size() && is_filter_space(expr[pos])) pos++;
         if (pos >= expr.size()) break;
         size_t start = pos;
-        while (pos < expr.size() && expr[pos] != ' ') pos++;
+        while (pos < expr.size() && !is_filter_space(expr[pos])) pos++;
         if (expr[start] == '=') continue;
         // Category tags AND together, and each feed carries only one
         // as its category, so a leftover one would intersect the new
