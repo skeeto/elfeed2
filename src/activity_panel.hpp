@@ -9,21 +9,25 @@
 #include "elfeed.hpp"
 
 // Bottom-dockable AUI pane rendering entry cadence as a
-// GitHub-contributions-style heatmap: one 53-column × 7-row grid
-// per calendar year, one cell per day, color intensity scaled
-// from the entry count. Years stack top (most recent, partial
-// through today) to bottom (oldest). Driven by app->entries, so
-// the view respects whatever filter is active.
+// GitHub-contributions-style heatmap: a single 53-column × 7-row
+// grid covering the trailing 53 weeks through today, one cell per
+// day, colour scaled from the entry count. Counts come from a DB
+// query over all entries, so the view ignores the active filter.
 class ActivityPanel : public wxPanel {
 public:
     ActivityPanel(wxWindow *parent, Elfeed *app);
 
-    // Re-bin from app->entries and repaint. Linear in entry count.
-    // Called after every requery and on wake ticks while the pane
-    // is visible.
+    // Re-query the grid's date range, re-bin and repaint. Linear in
+    // the number of entries in the window. MainFrame calls it when
+    // the pane is shown, after fetch results land and after an
+    // import, but not on requery: the filter doesn't affect it.
     void refresh();
 
 private:
+    // refresh() without the repaint; also run lazily by on_paint
+    // while dirty_ is set.
+    void rebuild();
+
     void on_paint(wxPaintEvent &);
     void on_motion(wxMouseEvent &);
     void on_size(wxSizeEvent &);
@@ -55,6 +59,9 @@ private:
     // freeze. Paint is now just lookups + rectangle fills.
     int64_t cell_day_[53][7] = {};
     int     col_month_[53]   = {};
+    // Set until the first rebuild(), which the constructor skips
+    // because the pane is usually hidden.
+    bool    dirty_ = true;
 };
 
 #endif

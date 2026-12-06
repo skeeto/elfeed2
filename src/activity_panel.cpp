@@ -6,7 +6,9 @@
 #include <wx/tooltip.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <vector>
 
 ActivityPanel::ActivityPanel(wxWindow *parent, Elfeed *app)
     : wxPanel(parent, wxID_ANY)
@@ -18,7 +20,9 @@ ActivityPanel::ActivityPanel(wxWindow *parent, Elfeed *app)
     Bind(wxEVT_MOTION, &ActivityPanel::on_motion, this);
     Bind(wxEVT_SIZE,   &ActivityPanel::on_size,   this);
 
-    refresh();
+    // No refresh() here: the pane starts hidden in the default
+    // layout, and dirty_ makes the first paint build the data if a
+    // saved layout shows it.
 }
 
 int64_t ActivityPanel::day_start_of(double epoch)
@@ -34,11 +38,13 @@ int64_t ActivityPanel::day_start_of(double epoch)
     return (int64_t)dt.GetTicks();
 }
 
-// Sunday-of-this-week minus 52 weeks, at local midnight. This is
-// the anchor for column 0 of the heatmap; cell (col,row) represents
+// Sunday-of-this-week minus 52 weeks, at local noon. This is the
+// anchor for column 0 of the heatmap; cell (col,row) represents
 // `anchor + col*7 + row` days (row 0 = Sun, 6 = Sat). Putting Sun
 // on top bookends the weekend days at the edges of the grid, which
 // makes the weekly-cadence pattern easier to pick out visually.
+// Noon, not midnight: where DST starts at 00:00 that midnight does
+// not exist, and wx would carry the resulting 01:00 into every cell.
 static int64_t heatmap_anchor()
 {
     wxDateTime dt = wxDateTime::Now();
@@ -49,16 +55,18 @@ static int64_t heatmap_anchor()
     int dow_sun0 = (int)dt.GetWeekDay();
     dt.Subtract(wxDateSpan::Days(dow_sun0 + 52 * 7));
     dt.ResetTime();
+    dt.SetHour(12);
     return (int64_t)dt.GetTicks();
 }
 
-// Resolve cell (col, row) to the local-midnight epoch of the day it
-// represents, given a heatmap anchor. Uses wxDateSpan::Days so DST
-// transitions don't drift the result.
+// Resolve cell (col, row) to the day start of the day it represents,
+// given a heatmap anchor. Ends in ResetTime() like day_start_of, so
+// cell keys and bin keys agree even on days without a local midnight.
 static int64_t day_at(int64_t anchor, int col, int row)
 {
     wxDateTime dt((time_t)anchor);
     dt.Add(wxDateSpan::Days(col * 7 + row));
+    dt.ResetTime();
     return (int64_t)dt.GetTicks();
 }
 
@@ -135,30 +143,16 @@ static wxColour colour_for_count(wxColour bg,
 
 void ActivityPanel::refresh()
 {
+    rebuild();
+    Refresh();
+}
+
+void ActivityPanel::rebuild()
+{
+    dirty_ = false;
     counts_.clear();
     min_count_ = 0;
     max_count_ = 0;
-
-    // Pull *every* entry's date, unfiltered — the heatmap shows
-    // reading cadence as a whole, independent of whatever filter
-    // the user has active in the listing. Bound the query to the
-    // last ~58 weeks (the heatmap's 53-week window rounded up so
-    // we include the full Sunday-anchored leading week) to avoid
-    // shipping the full history across for large DBs.
-    double now = (double)wxDateTime::Now().GetTicks();
-    double cutoff = now - (int64_t)58 * 7 * 86400;
-    std::vector<double> dates;
-    db_entry_dates_since(app_, cutoff, dates);
-
-    for (double d : dates) {
-        if (d <= 0) continue;
-        counts_[day_start_of(d)]++;
-    }
-    for (auto &[_, c] : counts_) {
-        if (c <= 0) continue;
-        max_count_ = std::max(max_count_, c);
-        if (min_count_ == 0 || c < min_count_) min_count_ = c;
-    }
 
     // Pre-compute day_at / month for every grid cell once here,
     // instead of running 400+ mktime calls on every paint. The
@@ -166,15 +160,51 @@ void ActivityPanel::refresh()
     // so refreshing these at the same cadence as the data is
     // plenty current in practice.
     int64_t anchor = heatmap_anchor();
+    std::vector<int64_t> bounds;  // ascending day starts, then the end
+    bounds.reserve(53 * 7 + 1);
     for (int col = 0; col < 53; col++) {
-        for (int row = 0; row < 7; row++)
+        for (int row = 0; row < 7; row++) {
             cell_day_[col][row] = day_at(anchor, col, row);
+            bounds.push_back(cell_day_[col][row]);
+        }
         // wxDateTime::Month: Jan=0 … Dec=11, matching struct tm.
         wxDateTime dt((time_t)cell_day_[col][0]);
         col_month_[col] = (int)dt.GetMonth();
     }
+    bounds.push_back(day_at(anchor, 53, 0));
 
-    Refresh();
+    // Pull *every* entry's date, unfiltered — the heatmap shows
+    // reading cadence as a whole, independent of whatever filter
+    // the user has active in the listing. Only the grid's own days
+    // are queried.
+    std::vector<double> dates;
+    db_entry_dates_since(app_, (double)bounds.front(), dates);
+
+    // Bin by binary search over the cells' day starts rather than
+    // calendar math per entry (a localtime + mktime each), which
+    // cost hundreds of ms per refresh at 100k entries. Dates past
+    // the grid are dropped so they can't skew the colour range.
+    std::vector<int> bins(bounds.size() - 1, 0);
+    for (double d : dates) {
+        if (d < (double)bounds.front() || d >= (double)bounds.back())
+            continue;
+        auto it = std::upper_bound(bounds.begin(), bounds.end(),
+                                   (int64_t)std::floor(d));
+        bins[(it - bounds.begin()) - 1]++;
+    }
+
+    // Days after today exist in the grid but are never drawn, so
+    // they don't count toward the colour range either.
+    int64_t today_start =
+        day_start_of((double)wxDateTime::Now().GetTicks());
+    for (size_t i = 0; i < bins.size(); i++) {
+        int c = bins[i];
+        if (c <= 0) continue;
+        counts_[bounds[i]] = c;
+        if (bounds[i] > today_start) continue;
+        max_count_ = std::max(max_count_, c);
+        if (min_count_ == 0 || c < min_count_) min_count_ = c;
+    }
 }
 
 void ActivityPanel::on_size(wxSizeEvent &e)
@@ -214,6 +244,7 @@ static Geom compute_geom(wxDC &dc, const wxSize &sz)
 
 void ActivityPanel::on_paint(wxPaintEvent &)
 {
+    if (dirty_) rebuild();
     wxAutoBufferedPaintDC dc(this);
 
     wxColour bg    = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW);
@@ -247,18 +278,31 @@ void ActivityPanel::on_paint(wxPaintEvent &)
     // Month labels across the top, one per column where the
     // column's Sunday falls in a new month. The col_month_ array
     // is pre-computed in refresh() so paint avoids tzdata lookups.
+    // A label that would overprint its neighbour is skipped; when
+    // the first column's month is cut short by the next one, its
+    // label is the one dropped, since that month is barely shown.
     static const char *month_names[12] = {
         "Jan","Feb","Mar","Apr","May","Jun",
         "Jul","Aug","Sep","Oct","Nov","Dec"
     };
+    const int label_pad = 4;
     int prev_month = -1;
+    int last_right = INT_MIN;
     for (int col = 0; col < 53; col++) {
         int month = col_month_[col];
-        if (month != prev_month) {
-            int x = g.grid_x + col * (g.cell + g.gap);
-            dc.DrawText(month_names[month], x, 0);
-            prev_month = month;
+        if (month == prev_month) continue;
+        prev_month = month;
+        int x = g.grid_x + col * (g.cell + g.gap);
+        int right = x + dc.GetTextExtent(month_names[month]).x + label_pad;
+        if (col == 0) {
+            int next = 1;
+            while (next < 53 && col_month_[next] == month) next++;
+            if (next < 53 && g.grid_x + next * (g.cell + g.gap) < right)
+                continue;
         }
+        if (x < last_right) continue;
+        dc.DrawText(month_names[month], x, 0);
+        last_right = right;
     }
 
     // Cells, using the pre-computed day_start array.
@@ -280,6 +324,7 @@ void ActivityPanel::on_paint(wxPaintEvent &)
 
 void ActivityPanel::on_motion(wxMouseEvent &e)
 {
+    if (dirty_) { UnsetToolTip(); return; }
     wxClientDC dc(this);
     Geom g = compute_geom(dc, GetClientSize());
 
