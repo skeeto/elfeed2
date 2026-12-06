@@ -27,7 +27,9 @@ are fetched automatically (pinned versions, hermetic build):
     $ cmake --build build
 
 Distribution packagers use system-installed dependencies (wxWidgets 3.2,
-SQLite3, pugixml, OpenSSL, cpp-httplib) with `-DDEPS=LOCAL`:
+SQLite3, pugixml, OpenSSL, cpp-httplib) with `-DDEPS=LOCAL`. On Linux
+the build also needs pkg-config and the GTK 3 development headers,
+since keyboard handling calls GTK directly:
 
     $ cmake -B build -DDEPS=LOCAL
     $ cmake --build build
@@ -42,7 +44,7 @@ cpp-httplib is packaged); the bundled `DEPS=FETCH` build uses a pinned
 mbedTLS to keep the self-contained binary smaller and avoid an OpenSSL
 runtime dependency. On Debian or Ubuntu install these dependencies:
 
-    $ apt install libcpp-httplib-dev libpugixml-dev libsqlite3-dev libwxgtk3.2-dev
+    $ apt install libcpp-httplib-dev libgtk-3-dev libpugixml-dev libsqlite3-dev libwxgtk3.2-dev
 
 To cross-compile a self-contained Windows binary on Linux or macOS using
 Mingw-w64:

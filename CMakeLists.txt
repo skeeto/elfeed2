@@ -188,8 +188,10 @@ endif()
 
 if(APPLE)
   # Key translation calls Carbon's UCKeyTranslate, and the
-  # input-method check asks AppKit's field editor. OBJCXX takes CXX_STANDARD when it has
-  # no standard of its own.
+  # input-method check asks AppKit's field editor, hence one
+  # Objective-C++ file. It needs no standard set: OBJCXX_STANDARD
+  # falls back to CXX_STANDARD, so the wx headers parse there as
+  # C++20, exactly as in the .cpp files.
   enable_language(OBJCXX)
   list(APPEND elfeed_sources src/keys_mac.mm)
   # The .icns file ships inside the bundle's Resources directory and
@@ -285,8 +287,10 @@ else()
   target_link_libraries(elfeed2 PRIVATE tls cpp-httplib)
   if(NOT APPLE)
     # src/keys.cpp calls GTK directly (keyvals, AltGr state, the
-    # entry's pre-edit signal). wxGTK already requires it, but
-    # neither wx-config nor the static wx targets export its headers.
+    # entry's pre-edit signal). wxGTK links GTK, but neither
+    # wx-config nor the static wx targets export its headers, and a
+    # wx dev package needn't pull them in, so the build needs GTK 3
+    # headers and pkg-config of its own.
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
     target_link_libraries(elfeed2 PRIVATE PkgConfig::GTK3)

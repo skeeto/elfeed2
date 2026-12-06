@@ -73,6 +73,13 @@ real publishers for testing.
 - **`src/http.hpp`** + `http_posix.cpp` / `http_win.cpp` — HTTP
   client. cpp-httplib + mbedTLS (or OpenSSL with `-DDEPS=LOCAL`)
   on POSIX; WinHTTP on Windows.
+- **`src/keys.{hpp,cpp}`** + `keys_mac.mm` — keyboard layout
+  translation. `command_char` is the one place a `wxEVT_CHAR_HOOK`
+  event becomes the character typed (GDK keyval, `ToUnicodeEx`,
+  `UCKeyTranslate`); single-key commands, counts and presets switch
+  on it, while named keys and Ctrl/Cmd chords stay on the key code.
+  `text_composing` tells whether an input method owns Return/Escape
+  in a text control.
 - **`src/util.{hpp,cpp}`** — paths, time formatting, filename
   sanitization, MIME helpers, wxDataView column persistence + sort
   helpers.
@@ -237,6 +244,8 @@ value at launch (`env_restore`).
 - `wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW)` follows the
   OS appearance setting at runtime; subscribe to
   `wxEVT_SYS_COLOUR_CHANGED` for live theme switches.
+- `src/keys_mac.mm` is the one Objective-C++ file, so the Apple
+  build enables OBJCXX and links AppKit and Carbon.
 
 ### Windows
 
@@ -253,6 +262,9 @@ value at launch (`env_restore`).
 - DEPS=LOCAL is the typical packager path. Debian's
   `libcpp-httplib.so` is the split-mode library (must be linked,
   not just headers).
+- `src/keys.cpp` calls GTK directly, so the build finds `gtk+-3.0`
+  through pkg-config: Debian needs `libgtk-3-dev`, which
+  `libwxgtk3.2-dev` doesn't pull in.
 - mbedTLS support in older distro `cpp-httplib` packages (≤ 0.18) is
   incomplete, so DEPS=LOCAL uses OpenSSL instead.
 - No standard "reveal in folder" verb — fall back to opening the
