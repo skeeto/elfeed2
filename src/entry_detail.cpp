@@ -607,7 +607,13 @@ void EntryDetail::show_entry(Entry *e)
     // throw away the reading position or show stale content.
     bool same = e ? e->namespace_ == shown_ns_ && e->id == shown_id_
                   : !shown_;
-    if (e == current_ && same) return;
+    if (e == current_ && same) {
+        // A requery rebuilds the Entry at the same address, but without
+        // the authors and enclosures the listing query skips, so the
+        // next relayout() would drop the Enclosure strip.
+        if (e) db_entry_load_details(app_, *e);
+        return;
+    }
     current_ = e;
 
     if (!e) {
