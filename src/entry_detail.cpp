@@ -67,7 +67,8 @@ public:
 // the tags past each limit (their content stays). The limits sit far
 // above what real feed content uses, so for everything but hostile or
 // broken markup the page comes back unchanged, apart from script and
-// style elements, which wxHtml never shows anyway. This is a filter in
+// style elements, which wxHtml never shows anyway, and the content's
+// own <body> tags, whose colours fight the theme. This is a filter in
 // front of the display, not at ingest, so it also covers entries
 // already in the database and -DDEPS=LOCAL builds against system wx.
 
@@ -316,6 +317,11 @@ std::string bound_html(const std::string &s)
         }
 
         std::string base = t.name.substr(0, t.name.find('/'));
+        // The page's colours are the themed wrapper's (render). wx
+        // gives a nested <body> BGCOLOR to the whole window but keeps
+        // the wrapper's text colour unless it sets TEXT too, so a
+        // newsletter's white page came out white on white in dark mode.
+        if (base == "BODY") t.drop = true;
         bool recurses = t.pair >= 0 || parses_inner(base);
         bool list = base == "UL" || base == "OL";
         if (recurses && (int)stack.size() >= kMaxNesting) t.drop = true;
@@ -399,6 +405,33 @@ std::string html_escape(const std::string &s)
     return out;
 }
 
+// The <body> tag every page is wrapped in, with colors that track the
+// system theme so the preview reads correctly in dark mode. wxHtml has
+// very limited CSS but honors the legacy bgcolor/text/link/vlink
+// attributes. It's also the only way to color the window: SetPage
+// resets the background to white, and only a BODY BGCOLOR changes it
+// afterwards, so even the empty page needs the wrapper.
+std::string themed_body()
+{
+    wxColour bg   = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW);
+    wxColour fg   = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT);
+    wxColour link = wxSystemSettings::GetColour(wxSYS_COLOUR_HOTLIGHT);
+    char wrapper[256];
+    snprintf(wrapper, sizeof(wrapper),
+             "<body bgcolor='#%02x%02x%02x' text='#%02x%02x%02x' "
+             "link='#%02x%02x%02x' vlink='#%02x%02x%02x'>",
+             bg.Red(), bg.Green(), bg.Blue(),
+             fg.Red(), fg.Green(), fg.Blue(),
+             link.Red(), link.Green(), link.Blue(),
+             link.Red(), link.Green(), link.Blue());
+    return wrapper;
+}
+
+void show_blank(wxHtmlWindow *w)
+{
+    w->SetPage(wxString::FromUTF8(themed_body() + "</body>"));
+}
+
 } // namespace
 
 EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
@@ -470,7 +503,8 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     // bind on the panel and forward to relayout (which preserves
     // scroll position).
     Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent &e) {
-        relayout();
+        if (current_) relayout();
+        else          show_blank(body_);
         e.Skip();
     });
     // Forward keypresses to MainFrame's on_detail_key, which
@@ -529,7 +563,9 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     sz->Add(body_,     1, wxEXPAND);
     SetSizer(sz);
 
-    show_entry(nullptr);
+    // Not show_entry(nullptr): with nothing shown yet it returns early,
+    // and the page wxHtmlWindow::Create set is unthemed.
+    show_blank(body_);
 }
 
 void EntryDetail::on_link_click(wxMouseEvent &)
@@ -641,7 +677,7 @@ void EntryDetail::show_entry(Entry *e)
         title_->SetLabel("(no entry selected)");
         subtitle_->SetLabel("");
         link_->Hide();
-        body_->SetPage("");
+        show_blank(body_);
         body_->Scroll(0, 0);
         Layout();
         return;
@@ -779,30 +815,9 @@ void EntryDetail::render()
     body = bound_html(body);
     body = image_cache_inline(app_, body, fit_width_, list_indent(), &fit_);
 
-    // Wrap in a body tag whose colors track the system theme so the
-    // preview pane reads correctly in dark mode. wxHtmlWindow has
-    // very limited CSS but does honor legacy <body bgcolor= text=
-    // link= vlink=> attributes — exactly what we need. Sites that
-    // set their own colors inline will still override these, which
-    // is fine: this is a baseline, not a theme enforcement.
-    wxColour bg   = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW);
-    wxColour fg   = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT);
-    wxColour link = wxSystemSettings::GetColour(wxSYS_COLOUR_HOTLIGHT);
-    char wrapper[256];
-    snprintf(wrapper, sizeof(wrapper),
-             "<body bgcolor='#%02x%02x%02x' text='#%02x%02x%02x' "
-             "link='#%02x%02x%02x' vlink='#%02x%02x%02x'>",
-             bg.Red(), bg.Green(), bg.Blue(),
-             fg.Red(), fg.Green(), fg.Blue(),
-             link.Red(), link.Green(), link.Blue(),
-             link.Red(), link.Green(), link.Blue());
-    body = std::string(wrapper) + body + "</body>";
-
-    // Match the wxHtmlWindow's own background to the system color
-    // too — without this, the area outside the rendered HTML
-    // (margins around content) keeps the wxWidgets default white
-    // and looks wrong in dark mode.
-    body_->SetBackgroundColour(bg);
+    // Inline colors on <font>, <span>, <a> and table cells still
+    // override the wrapper's: it's a baseline, not a theme enforcement.
+    body = themed_body() + body + "</body>";
 
     // wx decodes images while parsing and reports a corrupt or
     // truncated one through wxLogGui, a modal dialog at the next idle
