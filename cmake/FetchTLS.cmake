@@ -10,7 +10,7 @@
 #              in distro cpp-httplib (e.g. Debian's 0.18.7) has API
 #              gaps — methods like set_ca_cert_path were gated on
 #              CPPHTTPLIB_OPENSSL_SUPPORT only until later versions.
-# DEPS=FETCH — mbedTLS, pinned 3.6.2. We chose mbedTLS over OpenSSL
+# DEPS=FETCH — mbedTLS, pinned 3.6.8. We chose mbedTLS over OpenSSL
 #              for the bundled build because it's smaller, simpler,
 #              and avoids dragging an OpenSSL dep into self-
 #              contained Windows / macOS bundles.
@@ -36,8 +36,8 @@ set(MBEDTLS_FATAL_WARNINGS  OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
   mbedtls
-  URL      https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2
-  URL_HASH SHA256=8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
+  URL      https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
+  URL_HASH SHA256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
 )
 FetchContent_MakeAvailable(mbedtls)
 
