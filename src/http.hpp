@@ -1,6 +1,8 @@
 #ifndef ELFEED_HTTP_HPP
 #define ELFEED_HTTP_HPP
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -10,8 +12,17 @@ struct HttpRequest {
     std::string etag;            // If-None-Match
     std::string last_modified;   // If-Modified-Since
     std::string user_agent;
+    // Bounds each connect / network wait. The whole request, redirects
+    // included, is abandoned after 10x this, so a server trickling
+    // bytes can't hold a worker indefinitely.
     int timeout_seconds = 30;
     int max_redirects = 5;
+    // Decompressed body cap; larger responses fail ("response too
+    // large") instead of growing until allocation fails.
+    size_t max_body_bytes = (size_t)100 << 20;
+    // Optional. Once this reads false the request fails as
+    // "cancelled"; http_abort interrupts one already blocked.
+    const std::atomic<bool> *active = nullptr;
 };
 
 struct HttpResponse {
@@ -26,9 +37,17 @@ struct HttpResponse {
 // Perform a single HTTP GET. Synchronous; call from a worker thread.
 HttpResponse http_fetch(const HttpRequest &req);
 
+// Interrupt every in-flight http_fetch / http_download whose `active`
+// is this pointer, so a quitting app needn't wait out the timeouts.
+// Store false into *active first: that also stops requests not yet
+// started. Thread-safe.
+void http_abort(const std::atomic<bool> *active);
+
 // Initialize the HTTP subsystem (loads CA bundle on POSIX, etc.).
 // Returns empty string on success, or an error message on failure.
-// Safe to call multiple times (only the first call does work).
+// Safe to call multiple times; only the first call reports. The
+// request functions initialize on demand, so this exists to surface
+// the error, not as a precondition.
 std::string http_init();
 
 // Streaming HTTP GET. Bytes are delivered via `write`; callers stream
@@ -37,8 +56,10 @@ std::string http_init();
 struct HttpDownloadRequest {
     std::string url;
     std::string user_agent;
-    int timeout_seconds = 0;   // 0 = no timeout (good for large files)
+    // 0 = long-lived: connect capped at 30 s, a stall at 5 min.
+    int timeout_seconds = 0;
     int max_redirects = 5;
+    const std::atomic<bool> *active = nullptr;  // as in HttpRequest
     std::function<bool(const char *data, size_t n)> write;
     std::function<bool(uint64_t current, uint64_t total)> progress;
 };

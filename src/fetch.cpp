@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <exception>
 #include <mutex>
 #include <thread>
 
@@ -17,7 +18,9 @@
 
 namespace {
 
-void worker_loop(Elfeed *app, std::string user_agent)
+// timeout is copied in by fetch_all: Reload Config rewrites
+// app->fetch_timeout on the UI thread while workers run.
+void worker_loop(Elfeed *app, std::string user_agent, int timeout)
 {
     for (;;) {
         if (!app->fetch_running.load()) break;
@@ -35,8 +38,18 @@ void worker_loop(Elfeed *app, std::string user_agent)
         req.etag = job.etag;
         req.last_modified = job.last_modified;
         req.user_agent = user_agent;
-        req.timeout_seconds = app->fetch_timeout;
-        HttpResponse resp = http_fetch(req);
+        req.timeout_seconds = timeout;
+        req.active = &app->fetch_running;
+        HttpResponse resp;
+        try {
+            resp = http_fetch(req);
+        } catch (const std::exception &e) {
+            // http_fetch catches its own; this is the last line before
+            // std::terminate, and the bookkeeping below must still run
+            // or fetch_live never reaches zero.
+            resp = HttpResponse{};
+            resp.error = e.what();
+        }
 
         FetchResult r;
         r.url = std::move(job.url);
@@ -113,12 +126,16 @@ void fetch_all(Elfeed *app)
     std::string user_agent = elfeed_user_agent();
 
     for (int i = 0; i < nworkers; i++)
-        app->fetch_workers.emplace_back(worker_loop, app, user_agent);
+        app->fetch_workers.emplace_back(worker_loop, app, user_agent,
+                                        app->fetch_timeout);
 }
 
 void fetch_stop(Elfeed *app)
 {
     app->fetch_running = false;
+    // Workers blocked in a read would otherwise hold up exit (and the
+    // instance lock) until their timeouts expire.
+    http_abort(&app->fetch_running);
     for (auto &t : app->fetch_workers)
         if (t.joinable()) t.join();
     app->fetch_workers.clear();

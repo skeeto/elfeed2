@@ -3,7 +3,10 @@
 
 #include "http.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -73,11 +76,77 @@ static std::string query_header(HINTERNET req, const wchar_t *name)
     return from_wide(buf);
 }
 
-HttpResponse http_fetch(const HttpRequest &req)
-{
-    HttpResponse out;
+namespace {
 
-    auto wurl = to_wide(req.url);
+struct Handle {
+    HINTERNET h = nullptr;
+    explicit Handle(HINTERNET h) : h(h) {}
+    ~Handle() { if (h) WinHttpCloseHandle(h); }
+    Handle(const Handle &) = delete;
+    Handle &operator=(const Handle &) = delete;
+    explicit operator bool() const { return h != nullptr; }
+};
+
+// In-flight request handles, so http_abort can cancel a worker blocked
+// in a synchronous WinHTTP call (closing the request handle from
+// another thread is WinHTTP's documented way to do that) instead of
+// letting a quitting app wait out the timeouts.
+struct LiveReq {
+    HINTERNET hreq;
+    const std::atomic<bool> *active;
+    bool closed;
+};
+std::mutex g_live_mutex;
+std::vector<LiveReq *> g_live;
+
+// Owns the request handle. If http_abort closed it, it must not be
+// closed again, and after ok() turns false the handle must not be
+// used: the value may be stale.
+class LiveGuard {
+    LiveReq rec_;
+    bool registered_ = false;
+public:
+    LiveGuard(HINTERNET hreq, const std::atomic<bool> *active)
+        : rec_{hreq, active, false}
+    {
+        if (!active) return;
+        std::lock_guard lock(g_live_mutex);
+        if (!active->load()) return;
+        g_live.push_back(&rec_);
+        registered_ = true;
+    }
+    HINTERNET get() const { return rec_.hreq; }
+    bool ok() const
+    {
+        return !rec_.active || (registered_ && rec_.active->load());
+    }
+    ~LiveGuard()
+    {
+        std::lock_guard lock(g_live_mutex);
+        if (registered_) {
+            for (size_t i = 0; i < g_live.size(); i++) {
+                if (g_live[i] == &rec_) {
+                    g_live.erase(g_live.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+        if (!rec_.closed) WinHttpCloseHandle(rec_.hreq);
+    }
+    LiveGuard(const LiveGuard &) = delete;
+    LiveGuard &operator=(const LiveGuard &) = delete;
+};
+
+struct Target {
+    std::wstring host;
+    std::wstring path;
+    INTERNET_PORT port = 0;
+    bool https = false;
+};
+
+bool crack_url(const std::string &url, Target &t, std::string &error)
+{
+    auto wurl = to_wide(url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     uc.dwHostNameLength  = DWORD(-1);
@@ -85,56 +154,102 @@ HttpResponse http_fetch(const HttpRequest &req)
     uc.dwExtraInfoLength = DWORD(-1);
     uc.dwSchemeLength    = DWORD(-1);
     if (!WinHttpCrackUrl(wurl.c_str(), (DWORD)wurl.size(), 0, &uc)) {
-        out.error = "bad URL: " + win_error(GetLastError());
-        return out;
+        error = "bad URL: " + win_error(GetLastError());
+        return false;
     }
-
-    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+    t.host.assign(uc.lpszHostName, uc.dwHostNameLength);
+    t.path.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
     if (uc.dwExtraInfoLength)
-        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-    if (path.empty()) path = L"/";
-    bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    INTERNET_PORT port = uc.nPort;
+        t.path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    // The fragment is client-side only and must not reach the request
+    // line; a query straight after the host still needs its "/".
+    size_t hash = t.path.find(L'#');
+    if (hash != std::wstring::npos) t.path.erase(hash);
+    if (t.path.empty() || t.path[0] != L'/') t.path.insert(0, L"/");
+    // Anything else would be sent to the host as HTTP anyway.
+    if (uc.nScheme != INTERNET_SCHEME_HTTP &&
+        uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        error = "invalid URL";
+        return false;
+    }
+    t.https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    t.port = uc.nPort;
+    return true;
+}
+
+void CALLBACK on_redirect(HINTERNET, DWORD_PTR context, DWORD status,
+                          LPVOID, DWORD)
+{
+    if (status == WINHTTP_CALLBACK_STATUS_REDIRECT && context)
+        *(bool *)context = true;
+}
+
+} // namespace
+
+void http_abort(const std::atomic<bool> *active)
+{
+    std::lock_guard lock(g_live_mutex);
+    for (auto *r : g_live) {
+        if (r->active == active && !r->closed) {
+            WinHttpCloseHandle(r->hreq);
+            r->closed = true;
+        }
+    }
+}
+
+static void fetch_impl(const HttpRequest &req, HttpResponse &out)
+{
+    Target t;
+    if (!crack_url(req.url, t, out.error)) return;
 
     auto wua = to_wide(req.user_agent.empty()
                            ? std::string("elfeed2")
                            : req.user_agent);
-    HINTERNET session = WinHttpOpen(wua.c_str(),
-                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                    WINHTTP_NO_PROXY_NAME,
-                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    Handle session(WinHttpOpen(wua.c_str(),
+                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME,
+                               WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
         out.error = "WinHttpOpen: " + win_error(GetLastError());
-        return out;
+        return;
     }
 
     DWORD timeout_ms = (DWORD)req.timeout_seconds * 1000;
-    WinHttpSetTimeouts(session, timeout_ms, timeout_ms,
+    WinHttpSetTimeouts(session.h, timeout_ms, timeout_ms,
                        timeout_ms, timeout_ms);
+    // The timeouts above are per operation; a server that keeps
+    // sending would otherwise never time out. See HttpRequest.
+    // GetTickCount, not GetTickCount64, keeps the exe loadable on XP;
+    // the unsigned difference is wrap-safe.
+    bool bounded = req.timeout_seconds > 0;
+    DWORD start = GetTickCount();
+    DWORD budget_ms = 10 * timeout_ms;
 
     // Automatic redirect following (default), bound the count.
     DWORD max_redirs = (DWORD)req.max_redirects;
-    WinHttpSetOption(session, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
+    WinHttpSetOption(session.h, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
                      &max_redirs, sizeof(max_redirs));
 
-    HINTERNET conn = WinHttpConnect(session, host.c_str(), port, 0);
+    Handle conn(WinHttpConnect(session.h, t.host.c_str(), t.port, 0));
     if (!conn) {
         out.error = "WinHttpConnect: " + win_error(GetLastError());
-        WinHttpCloseHandle(session);
-        return out;
+        return;
     }
 
-    DWORD flags = is_https ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hreq = WinHttpOpenRequest(conn, L"GET", path.c_str(),
-                                        nullptr, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hreq) {
+    DWORD flags = t.https ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET h = WinHttpOpenRequest(conn.h, L"GET", t.path.c_str(),
+                                     nullptr, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!h) {
         out.error = "WinHttpOpenRequest: " + win_error(GetLastError());
-        WinHttpCloseHandle(conn);
-        WinHttpCloseHandle(session);
-        return out;
+        return;
     }
+    LiveGuard live(h, req.active);
+    if (!live.ok()) {
+        out.error = "cancelled";
+        return;
+    }
+    HINTERNET hreq = live.get();
 
     auto add_header = [&](const std::string &line) {
         auto wh = to_wide(line);
@@ -158,14 +273,25 @@ HttpResponse http_fetch(const HttpRequest &req)
     WinHttpSetOption(hreq, WINHTTP_OPTION_DECOMPRESSION,
                      &decomp, sizeof(decomp));
 
+    // WINHTTP_OPTION_URL is rebuilt from the cracked components, so it
+    // never equals some spellings of the configured URL (no path,
+    // default port, a fragment); report it only after a real redirect.
+    // In synchronous mode the callback runs on this thread.
+    bool redirected = false;
+    WinHttpSetStatusCallback(hreq, on_redirect,
+                             WINHTTP_CALLBACK_FLAG_REDIRECT, 0);
+
     BOOL ok = WinHttpSendRequest(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0,
+                                 (DWORD_PTR)&redirected);
     if (!ok || !WinHttpReceiveResponse(hreq, nullptr)) {
-        out.error = "WinHttp: " + win_error(GetLastError());
-        WinHttpCloseHandle(hreq);
-        WinHttpCloseHandle(conn);
-        WinHttpCloseHandle(session);
-        return out;
+        DWORD err = GetLastError();
+        out.error = live.ok() ? "WinHttp: " + win_error(err) : "cancelled";
+        return;
+    }
+    if (!live.ok()) {
+        out.error = "cancelled";
+        return;
     }
 
     DWORD status = 0, status_size = sizeof(status);
@@ -173,12 +299,16 @@ HttpResponse http_fetch(const HttpRequest &req)
                         WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX,
                         &status, &status_size, WINHTTP_NO_HEADER_INDEX);
-    out.status = (int)status;
-    out.etag = query_header(hreq, L"ETag");
-    out.last_modified = query_header(hreq, L"Last-Modified");
+    std::string etag = query_header(hreq, L"ETag");
+    std::string last_modified = query_header(hreq, L"Last-Modified");
+
+    // WinHTTP removes Content-Length when it decompresses, so a
+    // present one describes exactly the bytes we will read.
+    std::string content_length = query_header(hreq, L"Content-Length");
 
     // Final URL after redirects
-    {
+    std::string final_url;
+    if (redirected) {
         DWORD size = 0;
         WinHttpQueryOption(hreq, WINHTTP_OPTION_URL, nullptr, &size);
         if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && size > 0) {
@@ -187,94 +317,139 @@ HttpResponse http_fetch(const HttpRequest &req)
                                    &size)) {
                 while (!final.empty() && final.back() == L'\0')
                     final.pop_back();
-                out.final_url = from_wide(final);
+                final_url = from_wide(final);
             }
         }
     }
 
-    DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hreq, &avail) && avail) {
-        std::vector<char> buf(avail);
+    // A failure here must not look like the end of the body: a
+    // truncated 200 would be parsed, and its validators stored, so
+    // the entries it lost wouldn't come back until the feed changed.
+    // Status and validators are published only once the body is whole.
+    std::string body;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hreq, &avail)) {
+            DWORD err = GetLastError();
+            out.error = live.ok()
+                            ? "WinHttpQueryDataAvailable: " + win_error(err)
+                            : "cancelled";
+            return;
+        }
+        if (avail == 0) break;  // end of body
+        if (avail > req.max_body_bytes - body.size()) {
+            out.error = "response too large";
+            return;
+        }
+        if (bounded && GetTickCount() - start > budget_ms) {
+            out.error = "timed out";
+            return;
+        }
+        size_t old = body.size();
+        body.resize(old + avail);
         DWORD got = 0;
-        if (!WinHttpReadData(hreq, buf.data(), avail, &got)) break;
-        out.body.append(buf.data(), got);
+        if (!WinHttpReadData(hreq, body.data() + old, avail, &got)) {
+            DWORD err = GetLastError();
+            out.error = live.ok() ? "WinHttpReadData: " + win_error(err)
+                                  : "cancelled";
+            return;
+        }
+        body.resize(old + got);
+    }
+    // A peer closing early ends the body like a normal end of stream.
+    if (!content_length.empty() &&
+        std::strtoull(content_length.c_str(), nullptr, 10) != body.size()) {
+        out.error = "connection closed after " + std::to_string(body.size()) +
+                    " of " + content_length + " bytes";
+        return;
     }
 
-    WinHttpCloseHandle(hreq);
-    WinHttpCloseHandle(conn);
-    WinHttpCloseHandle(session);
+    out.status = (int)status;
+    out.body = std::move(body);
+    out.etag = std::move(etag);
+    out.last_modified = std::move(last_modified);
+    out.final_url = std::move(final_url);
+}
+
+// Nothing above the HTTP layer catches exceptions, and these run on
+// bare worker threads where an escaping one is std::terminate.
+HttpResponse http_fetch(const HttpRequest &req)
+{
+    HttpResponse out;
+    try {
+        fetch_impl(req, out);
+    } catch (const std::exception &e) {
+        out = HttpResponse{};
+        out.error = e.what();
+    }
     return out;
 }
 
 // --- Streaming download -----------------------------------------------
 
-HttpDownloadResult http_download(const HttpDownloadRequest &req)
+static void download_impl(const HttpDownloadRequest &req,
+                          HttpDownloadResult &out)
 {
-    HttpDownloadResult out;
-
-    auto wurl = to_wide(req.url);
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    uc.dwHostNameLength  = DWORD(-1);
-    uc.dwUrlPathLength   = DWORD(-1);
-    uc.dwExtraInfoLength = DWORD(-1);
-    uc.dwSchemeLength    = DWORD(-1);
-    if (!WinHttpCrackUrl(wurl.c_str(), (DWORD)wurl.size(), 0, &uc)) {
-        out.error = "bad URL: " + win_error(GetLastError());
-        return out;
-    }
-    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
-    if (uc.dwExtraInfoLength)
-        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-    if (path.empty()) path = L"/";
-    bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    INTERNET_PORT port = uc.nPort;
+    Target t;
+    if (!crack_url(req.url, t, out.error)) return;
 
     auto wua = to_wide(req.user_agent.empty() ? std::string("elfeed2")
                                               : req.user_agent);
-    HINTERNET session = WinHttpOpen(wua.c_str(),
-                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                    WINHTTP_NO_PROXY_NAME,
-                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    Handle session(WinHttpOpen(wua.c_str(),
+                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME,
+                               WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
         out.error = "WinHttpOpen: " + win_error(GetLastError());
-        return out;
+        return;
     }
     if (req.timeout_seconds > 0) {
         DWORD ms = (DWORD)req.timeout_seconds * 1000;
-        WinHttpSetTimeouts(session, ms, ms, ms, ms);
+        WinHttpSetTimeouts(session.h, ms, ms, ms, ms);
+    } else {
+        // Long-lived download: WinHTTP's 30 s receive default would
+        // fail a merely slow server. Same limits as cpp-httplib's
+        // defaults on POSIX, where the connect is capped at 30 s.
+        WinHttpSetTimeouts(session.h, 0, 30000, 30000, 300000);
     }
     DWORD max_redirs = (DWORD)req.max_redirects;
-    WinHttpSetOption(session, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
+    WinHttpSetOption(session.h, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
                      &max_redirs, sizeof(max_redirs));
 
-    HINTERNET conn = WinHttpConnect(session, host.c_str(), port, 0);
+    Handle conn(WinHttpConnect(session.h, t.host.c_str(), t.port, 0));
     if (!conn) {
         out.error = "WinHttpConnect: " + win_error(GetLastError());
-        WinHttpCloseHandle(session);
-        return out;
+        return;
     }
 
-    DWORD flags = is_https ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hreq = WinHttpOpenRequest(conn, L"GET", path.c_str(),
-                                        nullptr, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hreq) {
+    DWORD flags = t.https ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET h = WinHttpOpenRequest(conn.h, L"GET", t.path.c_str(),
+                                     nullptr, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!h) {
         out.error = "WinHttpOpenRequest: " + win_error(GetLastError());
-        WinHttpCloseHandle(conn);
-        WinHttpCloseHandle(session);
-        return out;
+        return;
     }
+    LiveGuard live(h, req.active);
+    if (!live.ok()) {
+        out.cancelled = true;
+        return;
+    }
+    HINTERNET hreq = live.get();
 
     if (!WinHttpSendRequest(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(hreq, nullptr)) {
-        out.error = "WinHttp: " + win_error(GetLastError());
-        WinHttpCloseHandle(hreq);
-        WinHttpCloseHandle(conn);
-        WinHttpCloseHandle(session);
-        return out;
+        DWORD err = GetLastError();
+        if (live.ok())
+            out.error = "WinHttp: " + win_error(err);
+        else
+            out.cancelled = true;
+        return;
+    }
+    if (!live.ok()) {
+        out.cancelled = true;
+        return;
     }
 
     DWORD status = 0, status_size = sizeof(status);
@@ -284,40 +459,65 @@ HttpDownloadResult http_download(const HttpDownloadRequest &req)
                         &status, &status_size, WINHTTP_NO_HEADER_INDEX);
     out.status = (int)status;
 
+    // Parsed from the string: WINHTTP_QUERY_FLAG_NUMBER is a DWORD,
+    // which wraps for enclosures of 4 GiB and up.
     uint64_t total = 0;
     {
-        DWORD len_bytes = 0, size = sizeof(len_bytes);
-        if (WinHttpQueryHeaders(
-                hreq,
-                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX,
-                &len_bytes, &size, WINHTTP_NO_HEADER_INDEX)) {
-            total = (uint64_t)len_bytes;
-        }
+        std::string cl = query_header(hreq, L"Content-Length");
+        if (!cl.empty()) total = std::strtoull(cl.c_str(), nullptr, 10);
     }
 
-    DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hreq, &avail)) {
+    // In synchronous mode WinHttpQueryDataAvailable is the call that
+    // waits on the network, so a reset or stall surfaces there. It
+    // used to end the loop like end-of-body, and a truncated file was
+    // reported as a finished download.
+    std::vector<char> buf;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hreq, &avail)) {
+            DWORD err = GetLastError();
+            if (live.ok())
+                out.error = "WinHttpQueryDataAvailable: " + win_error(err);
+            else
+                out.cancelled = true;
+            return;
+        }
         if (avail == 0) break;  // end of stream
-        std::vector<char> buf(avail);
+        buf.resize(avail);
         DWORD got = 0;
         if (!WinHttpReadData(hreq, buf.data(), avail, &got)) {
-            out.error = "WinHttpReadData: " + win_error(GetLastError());
-            break;
+            DWORD err = GetLastError();
+            if (live.ok())
+                out.error = "WinHttpReadData: " + win_error(err);
+            else
+                out.cancelled = true;
+            return;
         }
         if (req.write && !req.write(buf.data(), got)) {
             out.cancelled = true;
-            break;
+            return;
         }
         out.bytes += got;
         if (req.progress && !req.progress(out.bytes, total)) {
             out.cancelled = true;
-            break;
+            return;
         }
     }
+    // A close-delimited body can't be checked, but a short one with a
+    // Content-Length can (no decompression on this path).
+    if (total && out.bytes != total)
+        out.error = "connection closed after " + std::to_string(out.bytes) +
+                    " of " + std::to_string(total) + " bytes";
+}
 
-    WinHttpCloseHandle(hreq);
-    WinHttpCloseHandle(conn);
-    WinHttpCloseHandle(session);
+HttpDownloadResult http_download(const HttpDownloadRequest &req)
+{
+    HttpDownloadResult out;
+    try {
+        download_impl(req, out);
+    } catch (const std::exception &e) {
+        out.status = 0;
+        out.error = e.what();
+    }
     return out;
 }
