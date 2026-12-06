@@ -154,6 +154,17 @@ private:
     // move_selection / go_to because programmatic Select() doesn't
     // fire that event on Windows or Linux (only on macOS).
     void sync_preview();
+    // Show `e` in the preview through preview_entry_, a copy the frame
+    // owns. EntryDetail keeps the pointer for later re-renders (image
+    // arrivals, resize, theme change), and app_->entries is refilled
+    // by every requery and re-sorted in place by a column click, so a
+    // pointer into it would dangle or alias another entry. The copy is
+    // replaced only when the entry changes, keeping the authors and
+    // enclosures show_entry loaded. Returns true if that happened,
+    // i.e. the pane rendered afresh.
+    bool show_preview(const Entry *e);
+    // Pass on a tag change to an entry, if it is the one previewed.
+    void preview_tags_changed(const Entry &e);
     void on_list_context_menu(wxDataViewEvent &);
     void on_list_key(wxKeyEvent &);
     void on_filter_key(wxKeyEvent &);
@@ -185,6 +196,20 @@ private:
     LogPanel *log_ = nullptr;
     DownloadsPanel *downloads_ = nullptr;
     ActivityPanel *activity_ = nullptr;
+
+    // See show_preview. preview_shown_ is false while the pane shows
+    // no entry.
+    Entry preview_entry_;
+    bool preview_shown_ = false;
+    // Images landed while the preview was hidden. Reopening it on the
+    // same entry hits show_entry's same-entry guard, so it must
+    // re-render explicitly to pick them up.
+    bool preview_images_stale_ = false;
+    // Coalesces preview re-renders for image arrivals. Each image is
+    // fetched on its own thread with its own wake, and every render
+    // decodes every cached image again, so one render per arrival is
+    // quadratic in the entry's image count.
+    wxTimer image_relayout_timer_;
 
     int menu_feeds_id_ = 0;
     int menu_preview_id_ = 0;

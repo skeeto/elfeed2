@@ -185,6 +185,14 @@ MainFrame::MainFrame(Elfeed *app)
          [this](wxTimerEvent &) { commit_filter(/*capped=*/true); },
          filter_debounce_.GetId());
 
+    image_relayout_timer_.SetOwner(this);
+    Bind(wxEVT_TIMER,
+         [this](wxTimerEvent &) {
+             if (detail_ && pane_shown("entry_detail")) detail_->relayout();
+             else preview_images_stale_ = true;
+         },
+         image_relayout_timer_.GetId());
+
     // Focus the entry list so vi-style keys work immediately.
     CallAfter([this] { list_->SetFocus(); });
 }
@@ -590,9 +598,9 @@ void MainFrame::requery(int default_limit)
     // so the pane catches up with whatever's selected.
     if (pane_shown("entry_detail")) {
         if (new_primary >= 0 && (size_t)new_primary < app_->entries.size())
-            detail_->show_entry(&app_->entries[(size_t)new_primary]);
+            show_preview(&app_->entries[(size_t)new_primary]);
         else
-            detail_->show_entry(nullptr);
+            show_preview(nullptr);
     }
 }
 
@@ -707,10 +715,11 @@ void MainFrame::toggle_pane(const char *name)
             // reopening is the trigger to catch up with whatever's
             // currently selected.
             long p = list_ ? list_->primary() : -1;
-            if (p >= 0 && (size_t)p < app_->entries.size())
-                detail_->show_entry(&app_->entries[(size_t)p]);
-            else
-                detail_->show_entry(nullptr);
+            bool fresh = p >= 0 && (size_t)p < app_->entries.size()
+                             ? show_preview(&app_->entries[(size_t)p])
+                             : show_preview(nullptr);
+            if (preview_images_stale_ && !fresh) detail_->relayout();
+            preview_images_stale_ = false;
         }
     }
 }
@@ -777,13 +786,16 @@ void MainFrame::on_wake(wxThreadEvent &)
     // Drain the inline-image inbox: worker threads push downloaded
     // bytes, we write them to the cache table, and if anything
     // landed, re-render the preview pane so the new data: URIs
-    // replace the placeholders. Skip the re-render when
-    // the pane is hidden; reopening it does a fresh render from
-    // scratch (toggle_pane path) that naturally picks up
-    // whatever's in the cache by then.
-    if (image_cache_process_results(app_)
-        && detail_ && pane_shown("entry_detail"))
-        detail_->relayout();
+    // replace the placeholders. The timer is not restarted while
+    // pending, so a steady trickle of arrivals still renders a few
+    // times a second rather than never. With the pane hidden,
+    // toggle_pane re-renders on reopen.
+    if (image_cache_process_results(app_) && detail_) {
+        if (!pane_shown("entry_detail"))
+            preview_images_stale_ = true;
+        else if (!image_relayout_timer_.IsRunning())
+            image_relayout_timer_.StartOnce(150);
+    }
     // Note: log persistence is intentionally NOT drained here.
     // on_wake fires very often (per fetch result, per image
     // download, per download tick) and a synchronous SQLite
@@ -1350,6 +1362,10 @@ void MainFrame::on_close(wxCloseEvent &)
     // last few seconds of activity by definition.
     log_drain_to_db(app_);
 
+    // Destroy() defers the deletion, and these would otherwise run
+    // requeries and renders on a frame that is going away.
+    image_relayout_timer_.Stop();
+
     mgr_.UnInit();
     Destroy();
 }
@@ -1398,7 +1414,41 @@ void MainFrame::sync_preview()
     if (!pane_shown("entry_detail")) return;
     long p = list_->primary();
     if (p >= 0 && (size_t)p < app_->entries.size())
-        detail_->show_entry(&app_->entries[(size_t)p]);
+        show_preview(&app_->entries[(size_t)p]);
+}
+
+bool MainFrame::show_preview(const Entry *e)
+{
+    if (!e) {
+        preview_shown_ = false;
+        detail_->show_entry(nullptr);
+        return false;
+    }
+    bool same = preview_shown_ && preview_entry_.namespace_ == e->namespace_
+                && preview_entry_.id == e->id;
+    if (same) {
+        // show_entry returns early for the entry already on display,
+        // so a requery that changed its tags (Mark All as Read, Apply
+        // Feed Tags) must repaint the subtitle itself.
+        if (preview_entry_.tags != e->tags) {
+            preview_entry_.tags = e->tags;
+            detail_->refresh_tags(preview_entry_);
+        }
+        return false;
+    }
+    preview_entry_ = *e;
+    preview_shown_ = true;
+    detail_->show_entry(&preview_entry_);
+    return true;
+}
+
+void MainFrame::preview_tags_changed(const Entry &e)
+{
+    if (!preview_shown_ || preview_entry_.namespace_ != e.namespace_
+        || preview_entry_.id != e.id)
+        return;
+    preview_entry_.tags = e.tags;
+    if (detail_) detail_->refresh_tags(preview_entry_);
 }
 
 static void strip_unread(Entry &e, Elfeed *app);
@@ -1416,7 +1466,7 @@ void MainFrame::on_list_activated(wxDataViewEvent &event)
         Entry &e = app_->entries[(size_t)row];
         strip_unread(e, app_);
         list_->refresh_row(row);
-        if (detail_) detail_->refresh_tags(e);
+        preview_tags_changed(e);
         update_status();
         refresh_feed_counts();
     }
@@ -1448,7 +1498,7 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
         long p = list_->primary();
         if (p >= 0 && (size_t)p < app_->entries.size()
             && pane_shown("entry_detail"))
-            detail_->show_entry(&app_->entries[(size_t)p]);
+            show_preview(&app_->entries[(size_t)p]);
     }
 
     enum {
@@ -1898,11 +1948,11 @@ void MainFrame::advance_from(long row)
     // Callers update the status bar and feed counts afterward.
     // As in step_entry, select_only may already have shown it.
     Entry &e = app_->entries[(size_t)next];
-    detail_->show_entry(&e);
+    show_preview(&e);
     if (in_reader_key_ && next != row) {
         strip_unread(e, app_);
         list_->refresh_row(next);
-        detail_->refresh_tags(e);
+        preview_tags_changed(e);
     }
 }
 
@@ -1929,8 +1979,8 @@ void MainFrame::step_entry(long delta)
     Entry &e = app_->entries[(size_t)target];
     strip_unread(e, app_);
     list_->refresh_row(target);
-    detail_->show_entry(&e);
-    detail_->refresh_tags(e);
+    show_preview(&e);
+    preview_tags_changed(e);
     update_status();
     refresh_feed_counts();
 }
@@ -2120,8 +2170,7 @@ void MainFrame::action_edit_tags(bool add)
     if (std::binary_search(tags.begin(), tags.end(), "unread"))
         refresh_feed_counts();
     // Not gated on the pane: refresh_tags must also run while hidden.
-    if (detail_)
-        for (const Entry *e : changed) detail_->refresh_tags(*e);
+    for (const Entry *e : changed) preview_tags_changed(*e);
 
     std::string names;
     for (auto &t : tags) {
