@@ -1807,20 +1807,23 @@ std::string db_load_ui_state(Elfeed *app, const char *key)
 
 // ---- Log persistence ---------------------------------------------
 
-void db_log_load(Elfeed *app, double since_epoch,
+void db_log_load(Elfeed *app, double since_epoch, size_t max_rows,
                  std::vector<LogEntry> &out)
 {
     if (!app->db) return;
-    // ORDER BY time, rowid: workers stamp entries to second
-    // resolution so ties happen; rowid keeps insertion order
-    // stable within a tied second.
+    // Newest first so the LIMIT keeps the recent end, then reversed.
+    // Ordered by time, rowid: workers stamp entries to second
+    // resolution so ties happen; rowid keeps insertion order stable
+    // within a tied second.
     const char *sql =
         "SELECT time, kind, message FROM log_entry"
-        " WHERE time >= ? ORDER BY time, rowid";
+        " WHERE time >= ? ORDER BY time DESC, rowid DESC LIMIT ?";
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return;
     sqlite3_bind_double(stmt, 1, since_epoch);
+    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)max_rows);
+    size_t first = out.size();
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         LogEntry e;
         e.time = sqlite3_column_double(stmt, 0);
@@ -1830,6 +1833,7 @@ void db_log_load(Elfeed *app, double since_epoch,
         out.push_back(std::move(e));
     }
     sqlite3_finalize(stmt);
+    std::reverse(out.begin() + (ptrdiff_t)first, out.end());
 }
 
 bool db_log_save(Elfeed *app, const std::vector<LogEntry> &entries)

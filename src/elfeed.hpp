@@ -442,12 +442,12 @@ void db_load_feed_titles(Elfeed *app);
 void db_save_ui_state(Elfeed *app, const char *key, const char *value);
 std::string db_load_ui_state(Elfeed *app, const char *key);
 
-// Log persistence. db_log_load reads entries with time >=
-// since_epoch into `out`, ordered chronologically. db_log_save
+// Log persistence. db_log_load reads the newest `max_rows` entries
+// with time >= since_epoch into `out`, ordered chronologically. db_log_save
 // appends a batch, all or nothing, and returns false if it wasn't
 // stored (true with no database open: nothing to store). db_log_purge deletes entries older than
 // older_than_epoch. db_log_clear empties the table.
-void db_log_load(Elfeed *app, double since_epoch,
+void db_log_load(Elfeed *app, double since_epoch, size_t max_rows,
                  std::vector<LogEntry> &out);
 bool db_log_save(Elfeed *app, const std::vector<LogEntry> &entries);
 void db_log_purge(Elfeed *app, double older_than_epoch);

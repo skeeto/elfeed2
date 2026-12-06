@@ -224,9 +224,15 @@ void elfeed_init(Elfeed *app)
         // was open. Put the history ahead of them and mark only the
         // history as committed, so they sort after it and the first
         // drain saves them.
+        //
+        // Only the newest rows: the whole retention window can run to
+        // hundreds of thousands of rows (400 feeds fetched several
+        // times a day for 90 days), about 100 MiB in memory and as
+        // much again in the Log pane's snapshot. The rest stay in
+        // the DB until purged.
         std::lock_guard lock(app->log_mutex);
         std::vector<LogEntry> history;
-        db_log_load(app, cutoff, history);
+        db_log_load(app, cutoff, 50000, history);
         app->log_db_committed = history.size();
         history.insert(history.end(),
                        std::make_move_iterator(app->log.begin()),
