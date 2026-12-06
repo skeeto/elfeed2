@@ -224,6 +224,11 @@ MainFrame::MainFrame(Elfeed *app)
          log_drain_timer_.GetId());
     log_drain_timer_.Start(5 * 1000);
 
+    feed_counts_timer_.SetOwner(this);
+    Bind(wxEVT_TIMER,
+         [this](wxTimerEvent &) { refresh_feed_counts(); },
+         feed_counts_timer_.GetId());
+
     layout_save_timer_.SetOwner(this);
     // Not while minimized: MSW's IsMaximized is false for a minimized
     // window, so a tick would store a maximized window as normal. The
@@ -2101,7 +2106,7 @@ void MainFrame::on_list_activated(wxDataViewEvent &event)
         list_->refresh_row(row);
         preview_tags_changed(e);
         update_status();
-        refresh_feed_counts();
+        refresh_feed_counts_soon();
     }
 
     // Move keyboard focus into the preview pane so the reader-mode
@@ -2664,7 +2669,7 @@ void MainFrame::step_entry(long delta)
     show_preview(&e);
     preview_tags_changed(e);
     update_status();
-    refresh_feed_counts();
+    refresh_feed_counts_soon();
 }
 
 // ---- Actions -------------------------------------------------------
@@ -2708,7 +2713,16 @@ void MainFrame::refresh_feed_counts()
 {
     // The Unread column is a grouped DB query, so skip it while the
     // pane is hidden; toggle_pane refreshes it on the next show.
+    feed_counts_timer_.Stop();
     if (pane_shown("feeds") && feeds_) feeds_->refresh_counts();
+}
+
+void MainFrame::refresh_feed_counts_soon()
+{
+    // Restarted on every call, so a held key recounts once, on
+    // release. Short enough that a single r still updates the
+    // column before the eye gets there.
+    if (pane_shown("feeds") && feeds_) feed_counts_timer_.StartOnce(250);
 }
 
 void MainFrame::set_unread(const std::vector<long> &rows, bool unread)
@@ -2748,7 +2762,7 @@ void MainFrame::action_mark_read()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
-    refresh_feed_counts();
+    refresh_feed_counts_soon();
 }
 
 void MainFrame::action_mark_unread()
@@ -2759,7 +2773,7 @@ void MainFrame::action_mark_unread()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
-    refresh_feed_counts();
+    refresh_feed_counts_soon();
 }
 
 // Not std::isspace: wx sets LC_CTYPE to UTF-8 on macOS, where
@@ -2912,7 +2926,7 @@ void MainFrame::action_edit_tags(bool add)
     update_status();
     // Any tag, not just unread: the category headers count unread
     // entries per tag, so tagging an unread entry "news" moves them.
-    if (!changed.empty()) refresh_feed_counts();
+    if (!changed.empty()) refresh_feed_counts_soon();
     // Not gated on the pane: refresh_tags must also run while hidden.
     for (const Entry *e : changed) preview_tags_changed(*e);
 
@@ -3122,7 +3136,7 @@ void MainFrame::action_open_in_browser()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
-    refresh_feed_counts();
+    refresh_feed_counts_soon();
     // After update_status, which would otherwise overwrite the flash.
     if (!error.empty())
         flash_status(error);
@@ -3342,7 +3356,7 @@ void MainFrame::action_download()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
-    refresh_feed_counts();
+    refresh_feed_counts_soon();
     // After update_status, which would otherwise overwrite the flash.
     if (queued == 1)
         flash_status(what);

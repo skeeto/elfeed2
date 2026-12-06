@@ -102,6 +102,9 @@ private:
     // Re-count the Feeds panel's Unread column after unread tags
     // change. No-op while the pane is hidden.
     void refresh_feed_counts();
+    // The same, after the user pauses: for single-entry edits, which
+    // come one per keystroke.
+    void refresh_feed_counts_soon();
     void update_menu_checks();
 
     // Apply `text` to the filter bar, re-run the query, and persist
@@ -344,6 +347,11 @@ private:
     // only when the user pauses typing for ~180 ms. Enter / Escape
     // / focus-out flush the pending commit immediately.
     wxTimer filter_debounce_;
+
+    // Debounces refresh_feed_counts_soon. The recount scans every
+    // unread entry, a tenth of a second or more with a large backlog,
+    // so running it per r or n keystroke made a held key lag.
+    wxTimer feed_counts_timer_;
 };
 
 #endif
