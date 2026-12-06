@@ -205,6 +205,7 @@ std::string elfeed_init(Elfeed *app)
     // historical entry view still shows a friendly name.
     for (auto &f : app->feeds)
         db_set_user_title(app, f.url, f.user_title);
+    db_reattach_redirected(app);
 
     db_load_feed_titles(app);
 
@@ -379,6 +380,7 @@ void config_reload(Elfeed *app)
     // left alone so historical entries still show a friendly name.
     for (auto &f : app->feeds)
         db_set_user_title(app, f.url, f.user_title);
+    db_reattach_redirected(app);
 
     db_load_feed_titles(app);
 

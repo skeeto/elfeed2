@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <regex>
+#include <unordered_set>
 
 #include <sqlite3.h>
 
@@ -467,6 +468,72 @@ void db_load_feeds(Elfeed *app)
     sqlite3_finalize(stmt);
 }
 
+void db_reattach_redirected(Elfeed *app)
+{
+    if (!app->db) return;
+    // Following a "consider updating config" hint swaps the configured
+    // URL for its redirect target. db_add_entries moves the entries
+    // the new URL still serves, but older ones stay with the old,
+    // now unconfigured URL, so the feed seems to lose its history: no
+    // unread count, no Mark All as Read, absent from its == filter.
+    // The old row's canonical_url records where it redirected, which
+    // is the evidence that the two are one feed. Once moved, the old
+    // URL has no entries, so later runs find nothing to do.
+    //
+    // Entries keep their namespace, the host they were fetched from,
+    // so after a redirect across hosts whatever both URLs served is
+    // already stored twice (fetch_process_results doesn't suggest that
+    // edit, but substack-style moves happen). Those old copies stay
+    // where they are, matched by link, rather than doubling up in the
+    // feed's own listing; the rest of the history moves.
+    std::unordered_set<std::string> configured;
+    for (auto &f : app->feeds) configured.insert(f.url);
+
+    std::vector<std::pair<std::string, std::string>> moves;
+    {
+        sqlite3_stmt *q;
+        if (sqlite3_prepare_v2(app->db,
+                "SELECT url,canonical_url FROM feed"
+                " WHERE canonical_url IS NOT NULL AND canonical_url<>''"
+                "  AND canonical_url<>url",
+                -1, &q, nullptr) != SQLITE_OK)
+            return;
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            auto *u = (const char *)sqlite3_column_text(q, 0);
+            auto *c = (const char *)sqlite3_column_text(q, 1);
+            if (u && c && !configured.count(u) && configured.count(c))
+                moves.emplace_back(u, c);
+        }
+        sqlite3_finalize(q);
+    }
+    if (moves.empty()) return;
+
+    sqlite3_stmt *up;
+    if (!prepare_logged(app, "reattach entries",
+                        "UPDATE entry SET feed_url=?1 WHERE feed_url=?2"
+                        " AND NOT EXISTS (SELECT 1 FROM entry d"
+                        "  WHERE d.feed_url=?1 AND d.link=entry.link"
+                        "  AND d.namespace<>entry.namespace)", &up))
+        return;
+    for (auto &[from, to] : moves) {
+        sqlite3_bind_text(up, 1, to.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(up, 2, from.c_str(), -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(up);
+        sqlite3_reset(up);
+        if (rc != SQLITE_DONE) {
+            elfeed_log(app, LOG_ERROR, "reattach entries of %s: %s",
+                       from.c_str(), sqlite3_errmsg(app->db));
+            continue;
+        }
+        int n = sqlite3_changes(app->db);
+        if (n > 0)
+            elfeed_log(app, LOG_INFO, "%s: moved %d entries from %s,"
+                       " which redirected here", to.c_str(), n,
+                       from.c_str());
+    }
+    sqlite3_finalize(up);
+}
+
 namespace {
 
 // Owns a prepared statement so every return path finalizes it. A
@@ -532,7 +599,20 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
     // would silently restore "unread" on entries the user has read.
     // Its rowid is the entry's FTS key when the upsert updates.
     const char *exists_sql =
-        "SELECT rowid FROM entry WHERE namespace=? AND id=?";
+        "SELECT rowid,feed_url FROM entry WHERE namespace=? AND id=?";
+
+    // An existing entry moves to the fetching feed only when its
+    // stored feed is no longer configured: the user replaced that URL
+    // (a redirect target, a YouTube channel swapped for its uploads
+    // playlist), and entries left behind would be missing from the
+    // new feed's unread count, Mark All as Read and == filter. The
+    // namespace is the host, so two configured feeds on one host can
+    // share entries, and moving between those would swap ownership on
+    // every fetch; first sight keeps them stable. A separate statement
+    // rather than part of the upsert, whose changes() count decides
+    // whether the FTS document is re-tokenized, and feed_url isn't in
+    // the index.
+    const char *move_sql = "UPDATE entry SET feed_url=? WHERE rowid=?";
 
     // Tag insert is only used when an entry is new (see above).
     const char *tag_sql =
@@ -572,7 +652,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
         "INSERT OR REPLACE INTO entry_fts(rowid,title,link,content)"
         " VALUES (?,?,?,?)";
 
-    Stmt stmt, exists_stmt, tag_stmt;
+    Stmt stmt, exists_stmt, move_stmt, tag_stmt;
     Stmt auth_sel_stmt, auth_del_stmt, auth_ins_stmt;
     Stmt enc_sel_stmt, enc_del_stmt, enc_ins_stmt;
     Stmt fts_sel_stmt, fts_ins_stmt;
@@ -604,6 +684,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
     };
     if (!prep(upsert, stmt) ||
         !prep(exists_sql, exists_stmt) ||
+        !prep(move_sql, move_stmt) ||
         !prep(tag_sql, tag_stmt) ||
         !prep(author_sel, auth_sel_stmt) ||
         !prep(author_del, auth_del_stmt) || !prep(author_ins, auth_ins_stmt) ||
@@ -680,6 +761,9 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
         return same && i == e.enclosures.size() ? 1 : 0;
     };
 
+    std::unordered_set<std::string> configured;
+    for (auto &f : app->feeds) configured.insert(f.url);
+
     if (sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr)
         != SQLITE_OK)
         return fail("begin");
@@ -702,6 +786,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
         bool existed = erc == SQLITE_ROW;
         sqlite3_int64 rowid =
             existed ? sqlite3_column_int64(exists_stmt, 0) : 0;
+        std::string stored_feed = existed ? col(exists_stmt, 1) : "";
         sqlite3_reset(exists_stmt);
         if (erc != SQLITE_ROW && erc != SQLITE_DONE)
             return fail("lookup");
@@ -741,6 +826,14 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries, bool *changed)
             fts_rowids.push_back(existed ? rowid
                                          : sqlite3_last_insert_rowid(app->db));
         any_change |= written || !existed;
+
+        if (existed && stored_feed != e.feed_url &&
+            configured.count(e.feed_url) && !configured.count(stored_feed)) {
+            sqlite3_bind_text (move_stmt, 1, e.feed_url.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(move_stmt, 2, rowid);
+            if (!step(move_stmt)) return fail("move entry");
+            any_change = true;
+        }
 
         if (!existed) {
             for (auto &tag : e.tags) {

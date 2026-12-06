@@ -452,6 +452,10 @@ bool db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
 void db_all_tags(Elfeed *app, std::vector<std::string> &out);
 void db_update_feed(Elfeed *app, const Feed &feed);
 void db_load_feeds(Elfeed *app);
+// Move the entries of each feed no longer in the config whose last
+// fetch redirected to a URL the config now names over to that URL.
+// Run after the config's feeds have rows (db_set_user_title).
+void db_reattach_redirected(Elfeed *app);
 // Set or clear the user-supplied title override for `url`. An empty
 // title clears it (NULL in the DB), so the display falls back to the
 // self-declared title from the feed XML.

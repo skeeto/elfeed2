@@ -417,9 +417,10 @@ void FeedsPanel::toggle_grouped()
 }
 
 // Entries are stored under the configured URL only (parse_feed gets
-// the subscription URL, and refetches never rewrite feed_url), so a
-// redirect's canonical_url keys nothing of this feed's. If another
-// subscription is configured at that URL, the entries there are its.
+// the subscription URL, and a refetch moves an entry only away from a
+// URL no longer configured), so a redirect's canonical_url keys
+// nothing of this feed's. If another subscription is configured at
+// that URL, the entries there are its.
 static int64_t unread_for(
     const std::unordered_map<std::string, int64_t> &unread,
     const FeedsPanel::Row &r)

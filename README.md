@@ -148,6 +148,12 @@ entries carrying its tag, and its context menu offers Mark All as Read
 for them. Uncheck "Group by Category" in the panel's context menu for a
 flat list; a config without tags is always flat.
 
+An entry belongs to the feed that first fetched it, and stays with it
+while that feed is in the config. When you replace a feed's URL, an
+entry the new URL also serves moves over on its next fetch. If the old
+URL redirected to the new one (the Log's "consider updating config"),
+its whole history moves at the next launch or Reload Config.
+
 ### Tag rules
 
 `tag-title REGEX TAG` and `tag-link REGEX TAG` add `TAG` to a new entry
