@@ -306,7 +306,10 @@ void elfeed_init(Elfeed *app);
 void elfeed_shutdown(Elfeed *app);
 
 // Database
-void db_open(Elfeed *app);
+// Returns an empty string on success, else a message for the user
+// (also logged). After a failed open app->db is null; after a failed
+// schema setup or on a read-only file it stays open for reading.
+std::string db_open(Elfeed *app);
 void db_close(Elfeed *app);
 // Upsert a batch of entries in one transaction, all or nothing.
 // Returns false (after logging) when nothing was stored, e.g. on a

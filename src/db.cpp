@@ -156,7 +156,7 @@ END;
 
 // --- Database operations ---
 
-void db_open(Elfeed *app)
+std::string db_open(Elfeed *app)
 {
     // Honor a pre-set db_path (--db CLI option set it in OnInit).
     // Otherwise compute the default under user_data_dir/elfeed.db.
@@ -172,11 +172,25 @@ void db_open(Elfeed *app)
             make_directory(fn.GetPath().utf8_string());
     }
 
+    // Failures also go to the Log panel and back to the caller: a GUI
+    // launch has no visible stderr, and otherwise the app would run on
+    // with empty lists and silently drop every write.
+    auto fail = [app](std::string msg) {
+        fprintf(stderr, "elfeed: %s\n", msg.c_str());
+        elfeed_log(app, LOG_ERROR, "%s", msg.c_str());
+        return msg;
+    };
+
     int rc = sqlite3_open(app->db_path.c_str(), &app->db);
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "elfeed: sqlite3_open(%s): %s\n",
-                app->db_path.c_str(), sqlite3_errmsg(app->db));
-        return;
+        std::string msg = "Cannot open database " + app->db_path + ": " +
+                          sqlite3_errmsg(app->db);
+        // The handle of a failed open is only good for its error
+        // message. Null it so every db_* guard sees "no database"
+        // rather than failing each prepare.
+        sqlite3_close(app->db);
+        app->db = nullptr;
+        return fail(msg);
     }
 
     sqlite3_exec(app->db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
@@ -193,12 +207,21 @@ void db_open(Elfeed *app)
                  nullptr, nullptr, nullptr);
     sqlite3_exec(app->db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
 
+    // A file that isn't a database, or a system SQLite without FTS5,
+    // fails here. The handle stays open, since reads may still work.
     char *err = nullptr;
     rc = sqlite3_exec(app->db, schema_sql, nullptr, nullptr, &err);
     if (rc != SQLITE_OK) {
-        fprintf(stderr, "elfeed: schema: %s\n", err);
+        std::string msg = "Cannot set up database " + app->db_path + ": " +
+                          (err ? err : sqlite3_errmsg(app->db));
         sqlite3_free(err);
+        return fail(msg);
     }
+    // SQLite falls back to read-only when the file isn't writable, and
+    // the IF NOT EXISTS schema then succeeds without writing anything.
+    if (sqlite3_db_readonly(app->db, "main") == 1)
+        return fail("Database " + app->db_path + " is read-only;"
+                    " nothing will be saved");
 
     // One-time backfill: if the FTS table is empty but there are
     // entries, we just added FTS to a pre-existing DB. Bulk-copy
@@ -229,11 +252,14 @@ void db_open(Elfeed *app)
                 " SELECT rowid, title, link, content FROM entry",
                 nullptr, nullptr, &ferr);
             if (frc != SQLITE_OK) {
-                fprintf(stderr, "elfeed: fts backfill: %s\n", ferr);
+                std::string msg = std::string("Full-text index backfill: ") +
+                                  (ferr ? ferr : sqlite3_errmsg(app->db));
                 sqlite3_free(ferr);
+                return fail(msg);
             }
         }
     }
+    return {};
 }
 
 void db_close(Elfeed *app)
