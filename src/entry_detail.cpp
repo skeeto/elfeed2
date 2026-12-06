@@ -790,6 +790,11 @@ void EntryDetail::relayout()
     body_->Scroll(vx, vy);
 }
 
+bool EntryDetail::waits_on(const std::string &url) const
+{
+    return shown_ && fit_.waiting.count(url);
+}
+
 void EntryDetail::render()
 {
     if (!current_) return;

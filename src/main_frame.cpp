@@ -1082,10 +1082,11 @@ void MainFrame::toggle_pane(const char *name)
             // reopening is the trigger to catch up with whatever's
             // currently selected.
             long p = list_ ? list_->primary() : -1;
-            bool fresh = p >= 0 && (size_t)p < app_->entries.size()
-                             ? show_preview(&app_->entries[(size_t)p])
-                             : show_preview(nullptr);
-            if (preview_images_stale_ && !fresh) detail_->relayout();
+            if (p >= 0 && (size_t)p < app_->entries.size())
+                show_preview(&app_->entries[(size_t)p]);
+            else
+                show_preview(nullptr);
+            if (preview_images_stale_) detail_->relayout();
             preview_images_stale_ = false;
         }
     }
@@ -1147,13 +1148,20 @@ void MainFrame::on_wake(wxThreadEvent &)
     if (!fetch_resume_timer_.IsRunning())
         drain_fetch_results();
     // Drain the inline-image inbox: worker threads push downloaded
-    // bytes, we write them to the cache table, and if anything
-    // landed, re-render the preview pane so the new data: URIs
-    // replace the placeholders. The timer is not restarted while
-    // pending, so a steady trickle of arrivals still renders a few
-    // times a second rather than never. With the pane hidden,
-    // toggle_pane re-renders on reopen.
-    if (image_cache_process_results(app_) && detail_) {
+    // bytes, we write them to the cache table, and if any of them is
+    // waiting in the shown entry, re-render the preview pane so the
+    // new data: URIs replace the placeholders. Each render decodes
+    // every image on the page, so re-rendering for other entries'
+    // stragglers made image-heavy entries quadratic. The timer is not
+    // restarted while pending, so a steady trickle of arrivals still
+    // renders a few times a second rather than never. With the pane
+    // hidden, toggle_pane re-renders on reopen.
+    std::vector<std::string> landed;
+    image_cache_process_results(app_, &landed);
+    if (detail_ && std::any_of(landed.begin(), landed.end(),
+                               [this](const std::string &url) {
+                                   return detail_->waits_on(url);
+                               })) {
         if (!pane_shown("entry_detail"))
             preview_images_stale_ = true;
         else if (!image_relayout_timer_.IsRunning())
@@ -1737,6 +1745,14 @@ void MainFrame::on_reset_layout(wxCommandEvent &)
         requery();
         update_status();
     }
+    // The default perspective can show a preview pane the user had
+    // closed. requery brought it to the current entry, but if that is
+    // the entry it showed before, images that landed while it was
+    // hidden need a render of their own, as in toggle_pane.
+    if (preview_images_stale_ && detail_ && pane_shown("entry_detail")) {
+        detail_->relayout();
+        preview_images_stale_ = false;
+    }
     if (focus && wxWindow::FindFocus() != focus) focus->SetFocus();
     update_menu_checks();
 }
@@ -2057,8 +2073,11 @@ void MainFrame::sync_preview()
 
 bool MainFrame::show_preview(const Entry *e)
 {
+    // A fresh render reads the image cache as it is now, so nothing
+    // that landed while the pane was hidden is left to catch up on.
     if (!e) {
         preview_shown_ = false;
+        preview_images_stale_ = false;
         detail_->show_entry(nullptr);
         return false;
     }
@@ -2076,6 +2095,7 @@ bool MainFrame::show_preview(const Entry *e)
     }
     preview_entry_ = *e;
     preview_shown_ = true;
+    preview_images_stale_ = false;
     detail_->show_entry(&preview_entry_);
     return true;
 }

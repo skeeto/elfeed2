@@ -1208,6 +1208,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                 out.append("<a href=\"");
                 out.append(attr_escape(src));
                 out.append("\">[Image unavailable]</a>");
+                fit->waiting.insert(src);
                 if (now - f->second >= kFailRetrySeconds)
                     to_fetch.push_back(src);
             } else {
@@ -1225,6 +1226,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
                     remove_attr(ph, "height");
                 }
                 out.append(ph);
+                fit->waiting.insert(src);
                 to_fetch.push_back(src);
             }
         } else {
@@ -1240,14 +1242,14 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     return out;
 }
 
-bool image_cache_process_results(Elfeed *app)
+void image_cache_process_results(Elfeed *app,
+                                 std::vector<std::string> *changed)
 {
     std::vector<Elfeed::ImageInboxItem> drained;
     {
         std::lock_guard<std::mutex> g(app->image_mutex);
         drained.swap(app->image_inbox);
     }
-    bool any = false;
     int64_t now = time(nullptr);
     for (auto &item : drained) {
         if (item.mime.empty() || item.bytes.empty()) {
@@ -1257,7 +1259,7 @@ bool image_cache_process_results(Elfeed *app)
             // already showing.
             auto [it, fresh] = app->image_failed.try_emplace(item.url, now);
             it->second = now;
-            if (fresh) any = true;
+            if (fresh) changed->push_back(item.url);
             continue;
         }
         if (!cache_put(app, item.url, item.mime, item.bytes)) {
@@ -1267,16 +1269,15 @@ bool image_cache_process_results(Elfeed *app)
                        app->db ? sqlite3_errmsg(app->db) : "no database");
             auto [it, fresh] = app->image_failed.try_emplace(item.url, now);
             it->second = now;
-            if (fresh) any = true;
+            if (fresh) changed->push_back(item.url);
             continue;
         }
         app->image_failed.erase(item.url);
-        any = true;
+        changed->push_back(item.url);
     }
 
     // Only now is each URL in the cache or image_failed, so only now
     // may a render queue it again.
     std::lock_guard<std::mutex> g(app->image_mutex);
     for (auto &item : drained) app->image_in_flight.erase(item.url);
-    return any;
 }

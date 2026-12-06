@@ -36,6 +36,12 @@ public:
     // position is preserved so the user's reading spot doesn't jump.
     void relayout();
 
+    // True if the last render showed `url` as a placeholder or a
+    // failure link, so a fetch result for it calls for relayout().
+    // Late arrivals for an entry already left, or for an image this
+    // one shows from the cache, would re-render for nothing.
+    bool waits_on(const std::string &url) const;
+
     // Rebuild the subtitle's tag list after the caller changed e's
     // tags, if e is the entry on display. show_entry would skip it
     // as the same entry, and a full render would be wasted work.
