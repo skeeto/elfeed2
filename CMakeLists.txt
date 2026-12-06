@@ -187,7 +187,8 @@ else()
 endif()
 
 if(APPLE)
-  # Key translation calls Carbon's UCKeyTranslate. OBJCXX takes CXX_STANDARD when it has
+  # Key translation calls Carbon's UCKeyTranslate, and the
+  # input-method check asks AppKit's field editor. OBJCXX takes CXX_STANDARD when it has
   # no standard of its own.
   enable_language(OBJCXX)
   list(APPEND elfeed_sources src/keys_mac.mm)
@@ -283,7 +284,8 @@ else()
   # its INTERFACE properties — see cmake/FetchTLS.cmake.
   target_link_libraries(elfeed2 PRIVATE tls cpp-httplib)
   if(NOT APPLE)
-    # src/keys.cpp calls GTK directly (keyvals, AltGr state). wxGTK already requires it, but
+    # src/keys.cpp calls GTK directly (keyvals, AltGr state, the
+    # entry's pre-edit signal). wxGTK already requires it, but
     # neither wx-config nor the static wx targets export its headers.
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)

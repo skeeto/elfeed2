@@ -1,6 +1,7 @@
 #include "keys.hpp"
 
 #include <wx/event.h>
+#include <wx/window.h>
 
 #import <AppKit/AppKit.h>
 #include <Carbon/Carbon.h>
@@ -56,4 +57,19 @@ uint32_t key_event_char(const wxKeyEvent &e)
                          e.GetRawKeyFlags());
     CFRelease(src);
     return c;
+}
+
+void watch_composition(wxWindow *) {}
+
+// CHAR_HOOK comes from the field editor's keyDown: before the input
+// context sees the key, so marked text is still there for the Return
+// that will accept it or the Escape that will cancel it.
+bool text_composing(wxWindow *w)
+{
+    id view = (id)w->GetHandle();
+    if (![view isKindOfClass:[NSControl class]]) return false;
+    NSText *editor = [(NSControl *)view currentEditor];
+    if (![editor conformsToProtocol:@protocol(NSTextInputClient)])
+        return false;
+    return [(id<NSTextInputClient>)editor hasMarkedText];
 }

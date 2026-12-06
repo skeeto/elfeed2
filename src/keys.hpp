@@ -13,6 +13,7 @@
 #include <cstdint>
 
 class wxKeyEvent;
+class wxWindow;
 
 // The ASCII character (0x21-0x7E) that `e` types for command
 // dispatch, or 0 when it types none or a command modifier (Ctrl, Cmd,
@@ -24,6 +25,14 @@ class wxKeyEvent;
 // a letter key falls back to the Latin letter the port reports, so
 // those users keep the bindings they had.
 int command_char(const wxKeyEvent &e);
+
+// True while an input method is composing in text control `w`: the
+// Return or Escape that confirms or cancels a CJK conversion must go
+// to the IME, not to our handler. watch_composition must have been
+// called on `w` first (GTK tracks it by signal; macOS asks the field
+// editor; Windows sends no CHAR_HOOK while composing).
+void watch_composition(wxWindow *w);
+bool text_composing(wxWindow *w);
 
 // The platform half of command_char: the character `e` types with
 // its Shift/AltGr/Option state, 0 when a command modifier rules it

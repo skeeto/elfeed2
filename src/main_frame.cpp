@@ -723,6 +723,7 @@ void MainFrame::bind_events()
         filter_->Clear();
     });
     filter_->Bind(wxEVT_CHAR_HOOK, &MainFrame::on_filter_key, this);
+    watch_composition(filter_);
     // GTK's Return, after the input method has had it; see
     // on_filter_key. Not skipped, so wxSearchCtrl doesn't follow it
     // with a wxEVT_SEARCH.
@@ -2488,21 +2489,28 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
 void MainFrame::on_filter_key(wxKeyEvent &e)
 {
     int code = e.GetKeyCode();
+    bool submit = code == WXK_ESCAPE || code == WXK_RETURN ||
+                  code == WXK_NUMPAD_ENTER;
+    // On macOS and GTK this hook runs before the input method sees
+    // the key, so taking Return or Escape here stole the one that
+    // accepts or cancels a CJK conversion. wxMSW sends no CHAR_HOOK
+    // during composition.
+    if (submit && text_composing(filter_)) {
+        e.Skip();
+        return;
+    }
 #ifdef __WXGTK__
-    // On GTK this hook runs before the input method sees the key, so
-    // taking Return here stole the Return that confirms a CJK
-    // conversion. A Return the IME doesn't consume comes back as
-    // wxEVT_TEXT_ENTER (bound in bind_events). wxMSW sends no
-    // CHAR_HOOK during composition. macOS has the same problem, but
-    // its native search field turns Return into wxEVT_SEARCH, or into
-    // wxEVT_SEARCH_CANCEL when empty, never TEXT_ENTER, so it stays
-    // here for now.
+    // On GTK a Return the IME doesn't consume comes back as
+    // wxEVT_TEXT_ENTER (bound in bind_events), so it never needs
+    // taking here. macOS's native search field turns Return into
+    // wxEVT_SEARCH, or into wxEVT_SEARCH_CANCEL when empty, never
+    // TEXT_ENTER, so there it is taken here.
     if (code == WXK_RETURN) {
         e.Skip();
         return;
     }
 #endif
-    if (code == WXK_ESCAPE || code == WXK_RETURN || code == WXK_NUMPAD_ENTER) {
+    if (submit) {
         // Stop any pending debounced edit; the KILL_FOCUS handler
         // fires as we set focus away and does the final uncapped
         // commit, so we don't do one here. (Doing it here would

@@ -378,6 +378,9 @@ the Latin letter of each key.
 | `Backspace` | Delete character                         |
 | `Ctrl+W`    | Delete word                              |
 
+While an input method is composing (a CJK conversion, say), `Enter`
+and `Escape` go to it instead.
+
 ### Entry detail keys
 
 | Key            | Action                                   |

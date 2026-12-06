@@ -1,6 +1,7 @@
 #include "keys.hpp"
 
 #include <wx/event.h>
+#include <wx/window.h>
 
 #if defined(__WXMSW__)
 #include <windows.h>
@@ -77,6 +78,12 @@ uint32_t key_event_char(const wxKeyEvent &e)
     return c;
 }
 
+void watch_composition(wxWindow *) {}
+
+// wxMSW sends no CHAR_HOOK while an IME composes, so the question
+// never comes up.
+bool text_composing(wxWindow *) { return false; }
+
 #elif defined(__WXGTK__)
 
 // AltGr counts only where it changes the character, so AltGr with a
@@ -120,8 +127,35 @@ uint32_t key_event_char(const wxKeyEvent &e)
     return c;
 }
 
+static const char composing_key[] = "elfeed2-composing";
+
+static void on_preedit_changed(GtkEntry *entry, gchar *preedit, gpointer)
+{
+    g_object_set_data(G_OBJECT(entry), composing_key,
+                      GINT_TO_POINTER(preedit && *preedit));
+}
+
+// GtkEntry keeps its IM context private, so follow the pre-edit
+// string through the signal it re-emits.
+void watch_composition(wxWindow *w)
+{
+    GtkWidget *widget = w->GetHandle();
+    if (widget && GTK_IS_ENTRY(widget))
+        g_signal_connect(widget, "preedit-changed",
+                         G_CALLBACK(on_preedit_changed), nullptr);
+}
+
+bool text_composing(wxWindow *w)
+{
+    GtkWidget *widget = w->GetHandle();
+    return widget &&
+           g_object_get_data(G_OBJECT(widget), composing_key) != nullptr;
+}
+
 #elif !defined(__WXOSX__)
 
 uint32_t key_event_char(const wxKeyEvent &) { return KEY_CHAR_UNKNOWN; }
+void watch_composition(wxWindow *) {}
+bool text_composing(wxWindow *) { return false; }
 
 #endif
