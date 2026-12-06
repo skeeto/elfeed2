@@ -533,8 +533,17 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
             return pane > 0 && img > pane;
         };
         bool crossed = fit_.pinned && w != fit_width_;
-        for (int img : fit_.widths)
+        for (int img : fit_.widths) {
             crossed |= shrunk(img, fit_width_) != shrunk(img, w);
+#ifdef __WXMSW__
+            // wxMSW's image cell replaces its bitmap with the copy it
+            // scaled for the last paint, so a percent width rescales
+            // that copy from then on: narrow the pane and widen it
+            // again, and the image stays blurry. Only a re-render
+            // decodes the original again.
+            crossed |= w != fit_width_ && shrunk(img, fit_width_);
+#endif
+        }
         if (crossed || fit_timer_.IsRunning())
             fit_timer_.StartOnce(150);
     });
