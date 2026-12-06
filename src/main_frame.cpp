@@ -323,6 +323,23 @@ void MainFrame::build_menus()
     SetMenuBar(mbar);
 }
 
+// db_load_ui_state returns {} both for a missing key and for a stored
+// empty string, and an empty filter is a state the user can choose
+// (every entry). Only a never-saved filter should fall back to
+// default-filter. Query-only, so it doesn't belong in db.cpp's API.
+static bool ui_state_exists(Elfeed *app, const char *key)
+{
+    if (!app->db) return false;
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db, "SELECT 1 FROM ui_state WHERE key=?",
+                           -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
+    bool found = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return found;
+}
+
 void MainFrame::build_widgets()
 {
     auto *outer = new wxPanel(this);
@@ -330,9 +347,11 @@ void MainFrame::build_widgets()
 
     // Filter bar stays outside AUI as a fixed top strip. The initial
     // text is the last filter the user had (persisted to the DB on
-    // filter blur), falling back to the config's default_filter.
+    // filter blur), falling back to the config's default_filter
+    // when none was ever saved.
     std::string initial_filter = db_load_ui_state(app_, "filter");
-    if (initial_filter.empty()) initial_filter = app_->default_filter;
+    if (initial_filter.empty() && !ui_state_exists(app_, "filter"))
+        initial_filter = app_->default_filter;
     filter_ = new wxSearchCtrl(outer, wxID_ANY,
                                wxString::FromUTF8(initial_filter),
                                wxDefaultPosition, wxDefaultSize,
