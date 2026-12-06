@@ -3,9 +3,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <queue>
-#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -15,6 +15,7 @@
 struct sqlite3;
 class wxEvtHandler;
 class wxProcess;
+class wxRegEx;
 
 // --- Data model ---
 
@@ -44,10 +45,17 @@ struct Entry {
     std::vector<std::string> tags;
 };
 
-// A config rule that adds tag when a regex matches an entry field.
-struct EntryTagRule {
-    std::regex pattern;
+// A `tag-title` / `tag-link` config rule: when `pattern` matches the
+// entry's title (or link) on first sight, add `tag`, or remove it if
+// `remove`. Held through shared_ptr because wxRegEx is non-copyable
+// and shared_ptr tolerates the incomplete type, so this header stays
+// free of wx includes.
+struct TagRule {
+    enum Field { TITLE, LINK };
+    Field field = TITLE;
+    std::shared_ptr<const wxRegEx> pattern;
     std::string tag;
+    bool remove = false;
 };
 
 struct Feed {
@@ -61,8 +69,7 @@ struct Feed {
     int failures = 0;
     double last_update = 0;
     std::vector<std::string> autotags;
-    std::vector<EntryTagRule> title_tag_rules;
-    std::vector<EntryTagRule> url_tag_rules;
+    std::vector<TagRule> tag_rules;
 };
 
 // --- Filter ---
@@ -184,6 +191,10 @@ struct Elfeed {
     // — wxColour built at render time so this header stays free of
     // wxWidgets dependencies.
     std::vector<std::pair<std::string, uint32_t>> tag_colors;
+
+    // `tag-title` / `tag-link` rules written before the first feed
+    // stanza apply to every feed, ahead of the feed's own rules.
+    std::vector<TagRule> tag_rules;
 
     // Current view (populated by db_query_entries after filter changes)
     std::vector<Entry> entries;

@@ -13,6 +13,8 @@
 #include <mutex>
 #include <thread>
 
+#include <wx/regex.h>
+
 namespace {
 
 void worker_loop(Elfeed *app, std::string user_agent)
@@ -122,6 +124,27 @@ void fetch_stop(Elfeed *app)
     app->fetch_workers.clear();
 }
 
+// Rules run in config order after autotags, so a rule can strip a tag
+// an earlier rule or `tag` added (`-unread` marks junk read on
+// arrival). Only first sight matters: the DB upsert ignores tags for
+// entries it already has, the same as for autotags.
+static void apply_tag_rules(Entry &entry, const std::vector<TagRule> &rules)
+{
+    if (rules.empty()) return;
+    wxString title = wxString::FromUTF8(entry.title);
+    wxString link = wxString::FromUTF8(entry.link);
+    for (auto &rule : rules) {
+        const wxString &text = rule.field == TagRule::TITLE ? title : link;
+        if (!rule.pattern->Matches(text)) continue;
+        if (rule.remove)
+            entry.tags.erase(std::remove(entry.tags.begin(), entry.tags.end(),
+                                         rule.tag),
+                             entry.tags.end());
+        else
+            entry.tags.push_back(rule.tag);
+    }
+}
+
 bool fetch_process_results(Elfeed *app)
 {
     std::vector<FetchResult> results;
@@ -203,12 +226,8 @@ bool fetch_process_results(Elfeed *app)
             entry.tags.push_back("unread");
             for (auto &tag : feed->autotags)
                 entry.tags.push_back(tag);
-            for (auto &rule : feed->title_tag_rules)
-                if (std::regex_search(entry.title, rule.pattern))
-                    entry.tags.push_back(rule.tag);
-            for (auto &rule : feed->url_tag_rules)
-                if (std::regex_search(entry.link, rule.pattern))
-                    entry.tags.push_back(rule.tag);
+            apply_tag_rules(entry, app->tag_rules);
+            apply_tag_rules(entry, feed->tag_rules);
             std::sort(entry.tags.begin(), entry.tags.end());
             entry.tags.erase(std::unique(entry.tags.begin(),
                                           entry.tags.end()),

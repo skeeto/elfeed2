@@ -91,10 +91,7 @@ state.
 A line whose first token contains `://` opens a new feed stanza. Lines
 after it apply to that stanza until the next URL line. `title` overrides
 the feed's self-declared title; `tag` adds autotags (one or more per line,
-repeatable). `regex_entry_title REGEX TAG` and `regex_entry_url REGEX TAG`
-add `TAG` when the entry title or link matches `REGEX`. Patterns use C++'s
-default regex grammar. the final whitespace-delimited token is
-the tag, so patterns may contain spaces.
+repeatable).
 
     https://nullprogram.com/feed/
       title null program
@@ -103,11 +100,26 @@ the tag, so patterns may contain spaces.
     https://example.com/comic/feed/
       tag comic webcomic
 
-    https://example.com/feed/
-      regex_entry_title ^Release: release
-      regex_entry_url   /video/ video
-
 Indentation is cosmetic, and the parser doesn't require it.
+
+### Tag rules
+
+`tag-title REGEX TAG` and `tag-link REGEX TAG` add `TAG` to a new entry
+whose title or link matches `REGEX`. Write the tag as `-TAG` to remove it
+instead: `-unread` marks matching entries as read on arrival. Rules inside
+a feed stanza apply to that feed; rules before the first stanza apply to
+every feed. Matching is case-insensitive, and patterns are Perl-style
+regular expressions. The final token is the tag, so a pattern may contain
+spaces, but not a `#` set off by whitespace, which starts a comment.
+
+    tag-title \bsponsored\b junk
+
+    https://www.youtube.com/feeds/videos.xml?channel_id=UCbtwi4wK1YXd9AyV_4UcE6g
+      tag-link  /shorts/ -unread
+      tag-title ^live: live
+
+Rules run in order after `tag`, global rules first, and only when an entry
+is first seen: changing a rule doesn't retag entries already fetched.
 
 ### Aliases (macros)
 

@@ -207,6 +207,7 @@ void config_reload(Elfeed *app)
     app->feeds.clear();
     app->presets.clear();
     app->tag_colors.clear();
+    app->tag_rules.clear();
     app->download_dir.clear();
     app->ytdlp_program = "yt-dlp";
     app->ytdlp_args.clear();

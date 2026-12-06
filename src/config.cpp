@@ -1,6 +1,8 @@
 #include "elfeed.hpp"
 #include "util.hpp"
 
+#include <wx/log.h>
+#include <wx/regex.h>
 #include <wx/textfile.h>
 #include <wx/utils.h>
 
@@ -23,15 +25,17 @@
 //   setenv PATH /opt/local/bin:$PATH     # exported to subprocesses;
 //   setenv REQUESTS_CA_BUNDLE …          # $NAME / ${NAME} expand
 //
+//   tag-title \bsponsored\b junk         # before any stanza: all feeds
+//
 //   https://acoup.blog/feed/             # URL line opens a stanza
 //     title A Collection of Unmitigated Pedantry
 //     tag   blog history
-//     regex_entry_title ^Release: release
-//     regex_entry_url   /video/ video
+//     tag-title ^Fireside fireside       # regex, then tag to add
 //
 //   youtube UCbtwi4wK1YXd9AyV_4UcE6g     # alias line opens a stanza
 //     title Adrian's Digital Basement
 //     tag   retrocomputing
+//     tag-link  /shorts/ -unread         # "-tag" removes instead
 //
 // Lines following a URL/alias line apply to that "current" stanza
 // until the next URL/alias line. Blank lines are cosmetic. Comments
@@ -205,6 +209,38 @@ int64_t parse_hex_color(const std::string &s)
         return (int64_t)r;
     }
     return -1;
+}
+
+// Tag rules match case-insensitively, like the filter bar. wxRegEx is
+// PCRE2 underneath (UTF mode, so case folding covers non-ASCII), and
+// on a bad pattern it reports through wxLogError, which would pop up
+// a dialog per broken config line. Capture the message instead so it
+// lands in the log like every other config warning.
+class CaptureLog : public wxLog {
+public:
+    std::string text;
+protected:
+    void DoLogTextAtLevel(wxLogLevel, const wxString &msg) override
+    {
+        if (text.empty()) text = msg.utf8_string();
+    }
+};
+
+std::shared_ptr<const wxRegEx> compile_tag_regex(const std::string &pattern,
+                                                 std::string &error)
+{
+    auto re = std::make_shared<wxRegEx>();
+    CaptureLog capture;
+    wxLog *prev = wxLog::SetActiveTarget(&capture);
+    bool ok = re->Compile(wxString::FromUTF8(pattern),
+                          wxRE_EXTENDED | wxRE_ICASE | wxRE_NOSUB);
+    wxLog::SetActiveTarget(prev);
+    if (!ok) {
+        error = capture.text.empty() ? "invalid regex: " + pattern
+                                     : capture.text;
+        return nullptr;
+    }
+    return re;
 }
 
 } // namespace
@@ -389,33 +425,40 @@ void config_load(Elfeed *app)
                 app->feeds[(size_t)current].autotags.push_back(tokens[i]);
             continue;
         }
-        if (dir0 == "regex_entry_title" || dir0 == "regex_entry_url") {
-            if (current < 0) {
-                warn(dir0 + " line with no preceding feed URL", ln);
-                continue;
-            }
+        if (dir0 == "tag-title" || dir0 == "tag-link") {
             if (tokens.size() < 3) {
                 warn(dir0 + " needs a regex and a tag", ln);
                 continue;
             }
-            try {
-                // The tag is the final token; preserving the rest of
-                // the line lets patterns match titles containing spaces.
-                std::string pattern = value_after_directive(line);
-                size_t tag_start = pattern.find_last_of(" \t");
-                pattern.resize(tag_start);
-                while (!pattern.empty() &&
-                       std::isspace((unsigned char)pattern.back()))
-                    pattern.pop_back();
-                EntryTagRule rule{std::regex(pattern), tokens.back()};
-                auto &feed = app->feeds[(size_t)current];
-                if (dir0 == "regex_entry_title")
-                    feed.title_tag_rules.push_back(std::move(rule));
-                else
-                    feed.url_tag_rules.push_back(std::move(rule));
-            } catch (const std::regex_error &e) {
-                warn(dir0 + ": invalid regex: " + e.what(), ln);
+            TagRule rule;
+            rule.field = dir0 == "tag-title" ? TagRule::TITLE : TagRule::LINK;
+            rule.tag = tokens.back();
+            if (rule.tag[0] == '-' || rule.tag[0] == '+') {
+                rule.remove = rule.tag[0] == '-';
+                rule.tag.erase(0, 1);
             }
+            if (rule.tag.empty()) {
+                warn(dir0 + " needs a tag after the regex", ln);
+                continue;
+            }
+            // The tag is the final token, and everything between the
+            // directive and the tag is the pattern, spaces included.
+            std::string pattern = value_after_directive(line);
+            pattern.resize(pattern.find_last_of(" \t"));
+            while (!pattern.empty() &&
+                   std::isspace((unsigned char)pattern.back()))
+                pattern.pop_back();
+            std::string error;
+            rule.pattern = compile_tag_regex(pattern, error);
+            if (!rule.pattern) {
+                warn(dir0 + ": " + error, ln);
+                continue;
+            }
+            // Before the first stanza a rule covers every feed.
+            if (current < 0)
+                app->tag_rules.push_back(std::move(rule));
+            else
+                app->feeds[(size_t)current].tag_rules.push_back(std::move(rule));
             continue;
         }
 
