@@ -16,6 +16,7 @@
 #include "util.hpp"
 
 #include <functional>
+#include <iterator>
 
 // Embedded asset blobs (see CMakeLists + cmake/EmbedFile.cmake).
 extern const char embedded_sample_config[];
@@ -157,9 +158,18 @@ void elfeed_init(Elfeed *app)
     double now = (double)::time(nullptr);
     double cutoff = now - (double)app->log_retention_days * 86400.0;
     {
+        // config_load has already logged its warnings, before the DB
+        // was open. Put the history ahead of them and mark only the
+        // history as committed, so they sort after it and the first
+        // drain saves them.
         std::lock_guard lock(app->log_mutex);
-        db_log_load(app, cutoff, app->log);
-        app->log_db_committed = app->log.size();
+        std::vector<LogEntry> history;
+        db_log_load(app, cutoff, history);
+        app->log_db_committed = history.size();
+        history.insert(history.end(),
+                       std::make_move_iterator(app->log.begin()),
+                       std::make_move_iterator(app->log.end()));
+        app->log = std::move(history);
     }
     db_log_purge(app, cutoff);
 
