@@ -938,11 +938,52 @@ public:
             err = std::string("database: ") + sqlite3_errmsg(db);
             return false;
         }
+
+        // No INSERT trigger mirrors entry rows into entry_fts any more
+        // (see the schema), so new entries are indexed here or never:
+        // db_open's backfill runs only until the first success. Without
+        // FTS5 the table doesn't exist and there is nothing to index.
+        sqlite3_stmt *q = nullptr;
+        if (sqlite3_prepare_v2(db,
+                "SELECT 1 FROM sqlite_master WHERE name='entry_fts'",
+                -1, &q, nullptr) == SQLITE_OK)
+            have_fts_ = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+        if (have_fts_ &&
+            (!prep("SELECT title,link,content FROM entry WHERE rowid=?",
+                   &fts_sel_) ||
+             !prep("INSERT OR REPLACE INTO entry_fts(rowid,title,link,content)"
+                   " VALUES (?,?,?,?)", &fts_ins_))) {
+            err = std::string("database: ") + sqlite3_errmsg(db);
+            return false;
+        }
         return true;
     }
 
     bool commit(std::string &err)
     {
+        // Index after all row writes, as db_add_entries does: each
+        // statement with a statement journal flushes FTS5's pending
+        // data, so indexing per entry would cut a segment per entry.
+        for (sqlite3_int64 r : fts_rowids_) {
+            sqlite3_bind_int64(fts_sel_, 1, r);
+            bool ok = sqlite3_step(fts_sel_) == SQLITE_ROW;
+            if (ok) {
+                sqlite3_bind_int64(fts_ins_, 1, r);
+                for (int i = 0; i < 3; i++)
+                    sqlite3_bind_value(fts_ins_, i + 2,
+                                       sqlite3_column_value(fts_sel_, i));
+                ok = sqlite3_step(fts_ins_) == SQLITE_DONE;
+                sqlite3_reset(fts_ins_);
+            }
+            sqlite3_reset(fts_sel_);
+            if (!ok) {
+                err = std::string("database: full-text index: ") +
+                      sqlite3_errmsg(app_->db);
+                return false;  // the destructor rolls back
+            }
+        }
+
         in_txn_ = false;
         if (sqlite3_exec(app_->db, "COMMIT", nullptr, nullptr, nullptr)
                 != SQLITE_OK) {
@@ -1070,6 +1111,8 @@ private:
         else
             text(entry_, 7, e.content_type);
         if (!step(entry_, "entry", e.id)) return;
+        if (have_fts_)
+            fts_rowids_.push_back(sqlite3_last_insert_rowid(app_->db));
 
         for (auto &t : e.tags) add_tag(e, t);
         for (size_t i = 0; i < e.authors.size(); i++) {
@@ -1112,6 +1155,9 @@ private:
     sqlite3_stmt *feed_ = nullptr, *title_user_ = nullptr, *stub_ = nullptr;
     sqlite3_stmt *exists_ = nullptr, *entry_ = nullptr, *tag_ = nullptr;
     sqlite3_stmt *untag_ = nullptr, *author_ = nullptr, *enc_ = nullptr;
+    sqlite3_stmt *fts_sel_ = nullptr, *fts_ins_ = nullptr;
+    bool have_fts_ = false;
+    std::vector<sqlite3_int64> fts_rowids_;
 };
 
 // ---- Index walk ------------------------------------------------------

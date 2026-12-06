@@ -126,9 +126,10 @@ CREATE INDEX IF NOT EXISTS idx_log_entry_time
     ON log_entry(time);
 
 -- Full-text search index over every entry's title + link + content.
--- Shadows the main entry table via rowid. db_add_entries, the only
--- writer of entry rows, writes it at the end of each batch; the
--- DELETE trigger below covers removals. The default unicode61
+-- Shadows the main entry table via rowid. The two writers of entry
+-- rows, db_add_entries and the classic importer (elfeed_import.cpp),
+-- write it at the end of each transaction; the DELETE trigger below
+-- covers removals. The default unicode61
 -- tokenizer case-folds and splits on unicode word boundaries,
 -- which matches what a feed reader's bare keyword filter wants
 -- (no special tokenizer knobs, same behavior on every platform).
