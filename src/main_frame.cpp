@@ -3465,14 +3465,12 @@ void MainFrame::action_download_url()
                               : app_->download_dir;
         make_directory(dir);
         std::string path = download_path(app_, dir, base, ext);
-        // Title seeded with the URL; there's no better label to
-        // start with, and the Downloads panel's Name column is
-        // driven by the output filename once the download begins.
+        // Title is the URL: nothing better is known, and the
+        // Downloads panel's Name column shows the title as-is.
         download_enqueue_http(app_, url, url, path);
     } else {
-        // Title = URL for the same reason; yt-dlp will later emit
-        // a real filename we surface in the Name column as soon
-        // as its progress output begins.
+        // Title = URL for the same reason. The Name column keeps
+        // showing it; yt-dlp's output file name is never parsed.
         download_enqueue(app_, url, url, /*is_video=*/true);
     }
 

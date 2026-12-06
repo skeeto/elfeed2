@@ -501,11 +501,12 @@ bool ElfeedApp::OnInit()
     }
 
     // Install decoders for every image format wxWidgets can handle
-    // (PNG, JPEG, GIF, WebP, TIFF, BMP, PCX, etc). Without this call
-    // wxImage only knows BMP, so wxHtmlWindow pops up "Unknown image
-    // data format" dialogs for any real-world <img> it tries to
-    // render. Must run before any image decode happens, so place it
-    // here near the top of OnInit.
+    // (PNG, JPEG, GIF, TIFF, BMP, PCX, etc.; no WebP or SVG in wx
+    // 3.2, which image_cache relies on to show those as links).
+    // Without this call wxImage only knows BMP, so wxHtmlWindow pops
+    // up "Unknown image data format" dialogs for any real-world <img>
+    // it tries to render. Must run before any image decode happens,
+    // so place it here near the top of OnInit.
     wxInitAllImageHandlers();
 
     // Register the data: URI handler with wxFileSystem so wxHtmlWindow
