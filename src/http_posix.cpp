@@ -390,6 +390,16 @@ static void disable_path_encode(Client &cli)
         cli.set_path_encode(false);
 }
 
+// The receiver checks the deadline only once body bytes arrive, so a
+// server trickling the status line and headers would get past it.
+// Older distro httplib lacks the knob and keeps only that check.
+template <class Client>
+static void set_deadline(Client &cli, time_t msec)
+{
+    if constexpr (requires { cli.set_max_timeout(msec); })
+        cli.set_max_timeout(msec);
+}
+
 // Settings shared by feed fetches and downloads.
 static void configure_client(httplib::Client &cli, const UrlParts &u)
 {
@@ -595,18 +605,20 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
             return;
         }
         time_t secs = req.timeout_seconds;
+        int64_t left_ms = 0;
         if (bounded) {
-            auto left = std::chrono::duration_cast<std::chrono::seconds>(
-                            deadline - clock::now()).count();
-            if (left <= 0) {
+            left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - clock::now()).count();
+            if (left_ms < 1000) {
                 out.error = "timed out";
                 return;
             }
-            secs = std::min<time_t>(secs, (time_t)left);
+            secs = std::min<time_t>(secs, (time_t)(left_ms / 1000));
         }
         cli.set_connection_timeout(secs, 0);
         cli.set_read_timeout(secs, 0);
         cli.set_write_timeout(secs, 0);
+        if (bounded) set_deadline(cli, (time_t)left_ms);
         configure_client(cli, u);
         // The body goes through a receiver (below) so the response size
         // can be capped here, after decoding. That also skips httplib's
@@ -676,7 +688,7 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
         if (!res) {
             if (too_large)
                 out.error = "response too large";
-            else if (too_slow)
+            else if (too_slow || (bounded && clock::now() >= deadline))
                 out.error = "timed out";
             else if (bad_coding)
                 out.error = "corrupt compressed response";

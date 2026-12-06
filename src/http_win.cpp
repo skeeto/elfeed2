@@ -427,7 +427,10 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
         body.resize(old + got);
     }
     // A peer closing early ends the body like a normal end of stream.
-    if (!content_length.empty() &&
+    // A 304 may carry the Content-Length of the representation it
+    // stands for (RFC 9110 8.6) and, like 204 and 1xx, has no body.
+    bool has_body = status >= 200 && status != 204 && status != 304;
+    if (has_body && !content_length.empty() &&
         std::strtoull(content_length.c_str(), nullptr, 10) != body.size()) {
         out.error = "connection closed after " + std::to_string(body.size()) +
                     " of " + content_length + " bytes";
@@ -591,8 +594,11 @@ HttpDownloadResult http_download(const HttpDownloadRequest &req)
     try {
         download_impl(req, out);
     } catch (const std::exception &e) {
-        out.status = 0;
         out.error = e.what();
     }
+    // The status is known before the body is read, but a body cut
+    // short must not look like a 200: the image cache keys off status
+    // alone. POSIX never sets it in these cases.
+    if (!out.error.empty() || out.cancelled) out.status = 0;
     return out;
 }
