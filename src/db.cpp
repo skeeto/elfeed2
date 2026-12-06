@@ -1244,13 +1244,26 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // milliseconds of backtracking first, so retrying per row would
     // freeze instead: the pattern drops to the literal match for the
     // rest of this query.
-    auto matches_in = [app](Matcher &m,
-                            const std::string &title,
-                            const std::string &link) {
+    //
+    // A real regex sees only the first regex_span bytes of each field.
+    // std::regex_search retries at every start position, so a pattern
+    // led by an unbounded quantifier (`\w+ing`, `.+rust`) is quadratic
+    // in field length: seconds per row on a feed-supplied title tens
+    // of KB long, with the UI frozen. A title or link worth searching
+    // says what it is well within this. match_not_eol keeps `$` from
+    // matching at the cut.
+    const size_t regex_span = 512;
+    auto regex_head = [&](const std::string &s, const std::regex &re) {
+        if (s.size() <= regex_span) return std::regex_search(s, re);
+        return std::regex_search(s.begin(), s.begin() + regex_span, re,
+                                 std::regex_constants::match_not_eol);
+    };
+    auto matches_in = [app, &regex_head](Matcher &m,
+                                         const std::string &title,
+                                         const std::string &link) {
         if (m.have_regex) {
             try {
-                return std::regex_search(title, m.re) ||
-                       std::regex_search(link,  m.re);
+                return regex_head(title, m.re) || regex_head(link, m.re);
             } catch (const std::regex_error &) {
                 m.have_regex = false;
                 elfeed_log(app, LOG_ERROR,

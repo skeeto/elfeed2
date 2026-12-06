@@ -306,7 +306,10 @@ word in the entry's title, link or content. Any other bare term is a
 case-insensitive regular expression over the title and link. A `!`
 term hides entries whose title or link it matches, ignoring case: a
 substring for a plain word (`!sponsor` also hides "Sponsored"), a
-regular expression otherwise. It never looks at the content.
+regular expression otherwise. It never looks at the content. A
+regular expression sees only the first 512 bytes of the title and of
+the link, so a pattern like `\w+ing` can't stall the list on a feed
+with enormous titles.
 
 Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
 `min`, `sec`/`s`. Suffixes like `-ago` and `-old` are ignored.
