@@ -357,9 +357,8 @@ void db_feed_newest_entry_dates(
 // panel's Unread column. Feeds with no unread entries are absent.
 void db_feed_unread_counts(
     Elfeed *app, std::unordered_map<std::string, int64_t> &out);
-// Remove `unread` from every entry stored under `url`. Returns the
-// number of entries changed. `canonical_url` is ignored: entries are
-// stored under the configured URL even after a redirect.
+// Remove `unread` from every entry stored under `url` or, if
+// non-empty, `canonical_url`. Returns the number of entries changed.
 // Touches only the DB: callers must requery app->entries.
 int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
                           const std::string &canonical_url);

@@ -1505,19 +1505,22 @@ int64_t db_feed_mark_read(Elfeed *app, const std::string &url,
     // one per db_untag. Walking idx_tag visits only unread rows, each
     // checked against its entry by primary key.
     //
-    // canonical_url is deliberately unused: entries are always stored
-    // under the configured URL, so rows under the canonical URL
-    // belong to a different feed subscribed at that address, and
-    // including them marked that feed read too.
-    (void)canonical_url;
+    // Entries are stored under the configured URL even after a
+    // redirect, so rows under canonical_url belong to whatever feed
+    // is subscribed there. They still count here because the Feeds
+    // panel's Unread column (unread_for) sums both keys, and the
+    // confirmation promises that number: drop canonical_url from both
+    // at once or the count and the action disagree.
     const char *sql =
         "DELETE FROM entry_tag WHERE tag='unread' AND EXISTS"
         " (SELECT 1 FROM entry e WHERE e.namespace=entry_tag.namespace"
-        "  AND e.id=entry_tag.entry_id AND e.feed_url=?)";
+        "  AND e.id=entry_tag.entry_id AND e.feed_url IN (?,?))";
     sqlite3_stmt *stmt;
     if (!prepare_logged(app, "db mark feed read", sql, &stmt))
         return 0;
+    const std::string &alt = canonical_url.empty() ? url : canonical_url;
     sqlite3_bind_text(stmt, 1, url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, alt.c_str(), -1, SQLITE_TRANSIENT);
     if (!step_logged(app, "db mark feed read", stmt)) return 0;
     return sqlite3_changes(app->db);
 }
