@@ -393,6 +393,16 @@ bool ElfeedApp::OnInit()
         std::string dir = user_data_dir();
         make_directory(dir);
         state_.db_path = dir + "/elfeed.db";
+    } else {
+        // Make an explicit --db absolute so the lock and sqlite3_open
+        // name one file however the process's directory changes, and
+        // create its directory now: db_open would, but only after the
+        // lock, whose sidecar can't be created in a missing directory.
+        wxFileName fn(wxString::FromUTF8(state_.db_path));
+        fn.Normalize(wxPATH_NORM_ABSOLUTE);
+        state_.db_path = fn.GetFullPath().utf8_string();
+        if (fn.HasName() && !fn.GetPath().empty())
+            make_directory(fn.GetPath().utf8_string());
     }
 
     // Install decoders for every image format wxWidgets can handle
@@ -421,6 +431,10 @@ bool ElfeedApp::OnInit()
                      "Elfeed2", wxOK | wxICON_INFORMATION);
         return false;
     }
+    // elfeed_init keeps log lines from before the DB opened.
+    if (!instance_lock_.warning().empty())
+        elfeed_log(&state_, LOG_ERROR, "%s",
+                   instance_lock_.warning().c_str());
 
     elfeed_init(&state_);
 

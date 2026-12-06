@@ -7,11 +7,16 @@
 // including wx/app.h first the class disappears and every use
 // below is "incomplete type". The include order matters here.
 #  include <wx/app.h>
+#  include <wx/filename.h>
 #  include <wx/snglinst.h>
 #  include <wx/string.h>
 #  include <wx/utils.h>
-#  include <functional>
+#  include <cinttypes>
+#  include <cstdint>
+#  include <cstdio>
 #else
+#  include <cerrno>
+#  include <cstring>
 #  include <fcntl.h>
 #  include <sys/file.h>
 #  include <unistd.h>
@@ -31,6 +36,27 @@ InstanceLock::~InstanceLock()
 #endif
 }
 
+#ifdef __WXMSW__
+// The mutex is keyed on a name, not on the file, so every spelling of
+// one DB path must reduce to the same string: absolute, no "." or "..",
+// long names instead of 8.3, one separator style, one case (NTFS is
+// case-insensitive). GetLongPathName only works on paths that exist,
+// and on a first launch the DB file does not yet, so longify the
+// directory and append the file name. Junctions and subst drives still
+// alias; that would take a lock on the file itself.
+static wxString canonical_db_path(const std::string &db_path)
+{
+    wxFileName fn(wxString::FromUTF8(db_path));
+    fn.Normalize(wxPATH_NORM_DOTS | wxPATH_NORM_ABSOLUTE);
+    wxFileName dir = wxFileName::DirName(fn.GetPath());
+    dir.Normalize(wxPATH_NORM_LONG);
+    wxFileName full(dir.GetPath(), fn.GetFullName());
+    wxString s = full.GetFullPath();
+    s.MakeLower();
+    return s;
+}
+#endif
+
 bool InstanceLock::try_acquire(const std::string &db_path)
 {
 #ifdef __WXMSW__
@@ -38,10 +64,18 @@ bool InstanceLock::try_acquire(const std::string &db_path)
     // string; we hash the DB path so two instances against
     // different DBs (e.g. a --db test override vs the default)
     // don't collide, and prefix with the user id so multi-user
-    // systems don't share mutex namespace.
-    auto token = std::hash<std::string>{}(db_path);
-    wxString name = wxString::Format(
-        "elfeed2-%s-%lx", wxGetUserId(), (unsigned long)token);
+    // systems don't share mutex namespace. FNV-1a rather than
+    // std::hash: size_t is 32 bits on i686, and the name should not
+    // depend on which build is running.
+    std::string key = canonical_db_path(db_path).utf8_string();
+    uint64_t h = 0xcbf29ce484222325u;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 0x100000001b3u;
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016" PRIx64, h);
+    wxString name = wxString::Format("elfeed2-%s-%s", wxGetUserId(), hex);
     auto *checker = new wxSingleInstanceChecker(name);
     if (checker->IsAnotherRunning()) {
         delete checker;
@@ -58,10 +92,29 @@ bool InstanceLock::try_acquire(const std::string &db_path)
     std::string lock_path = db_path + ".lock";
     int fd = ::open(lock_path.c_str(),
                     O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return true;  // can't even create: permit run
-    if (::flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    if (fd < 0) {
+        // Can't even create: permit run.
+        warning_ = "cannot create " + lock_path + ": " +
+                   std::strerror(errno) +
+                   "; running without the single-instance guard";
+        return true;
+    }
+    int rc;
+    do rc = ::flock(fd, LOCK_EX | LOCK_NB);
+    while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        // Only contention means another instance. Anything else
+        // (ENOLCK on NFS without lockd, ENOTSUP on some mounts) is
+        // the mechanism failing, which the header promises not to
+        // turn into a refusal. SQLite's own locking may well fail on
+        // the same filesystem, hence the log line.
+        int err = errno;
         ::close(fd);
-        return false;
+        if (err == EWOULDBLOCK || err == EAGAIN) return false;
+        warning_ = "cannot lock " + lock_path + ": " +
+                   std::strerror(err) +
+                   "; running without the single-instance guard";
+        return true;
     }
     fd_ = fd;
     return true;

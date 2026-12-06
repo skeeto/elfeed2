@@ -34,7 +34,12 @@ public:
     // — better to run without the guard than to refuse startup.
     bool try_acquire(const std::string &db_path);
 
+    // Why the guard is not held after try_acquire returned true, or
+    // empty if it is. Meant for the log.
+    const std::string &warning() const { return warning_; }
+
 private:
+    std::string warning_;
 #ifdef __WXMSW__
     // Raw pointer rather than unique_ptr so the forward
     // declaration of wxSingleInstanceChecker above is sufficient
