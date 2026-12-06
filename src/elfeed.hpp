@@ -451,14 +451,20 @@ int64_t db_apply_autotags(Elfeed *app, bool dry_run);
 int64_t db_reclaim_space(Elfeed *app);
 // Delete the entries (with their tags, authors, enclosures and index
 // documents) and feed rows of every feed the config no longer names,
-// keeping those under a configured feed's canonical_url. One
-// transaction; with `dry_run` the DB is untouched and `out` is what
+// keeping those under a configured feed's canonical_url. The user's
+// own tags on a doomed entry move to a kept entry with the same link,
+// if any. One transaction; with `dry_run` the DB is untouched and `out` is what
 // would go. False after logging on failure, with the DB unchanged.
 // Frees pages for reuse without shrinking the file: db_reclaim_space
 // does that. Callers must reload feed titles and requery.
 struct PurgeCounts {
     int64_t entries = 0;
     int64_t feeds = 0;
+    // Entries among them with a tag other than unread or one the
+    // config assigns, and no kept copy (same link) to carry it to.
+    int64_t tagged = 0;
+    // Dry run only: those tags, most used first.
+    std::vector<std::string> tags;
     // Dry run only: (feed URL, entry count) per feed with entries,
     // largest first, so the confirmation can name what goes.
     std::vector<std::pair<std::string, int64_t>> by_feed;

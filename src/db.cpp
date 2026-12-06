@@ -1851,6 +1851,33 @@ bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out)
     if (!staged)
         return fail("stage", nullptr);
 
+    // Tags the config hands out come back by themselves on whatever
+    // feed still earns them, and unread is just state, so only the
+    // others are worth carrying over or warning about: starred and
+    // the like, but also whatever a dead feed's old config stanza or
+    // a classic import put there, which nothing can tell apart.
+    if (!exec("CREATE TEMP TABLE purge_ctag (tag TEXT PRIMARY KEY)", &err))
+        return fail("stage", err);
+    if (sqlite3_prepare_v2(app->db,
+            "INSERT OR IGNORE INTO temp.purge_ctag VALUES (?)",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return fail("stage", nullptr);
+    auto stage_tag = [&](const std::string &tag) {
+        sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
+        bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_reset(stmt);
+        return ok;
+    };
+    staged = stage_tag("unread");
+    for (auto &f : app->feeds) {
+        for (auto &t : f.autotags) staged = staged && stage_tag(t);
+        for (auto &r : f.tag_rules)
+            if (!r.remove) staged = staged && stage_tag(r.tag);
+    }
+    sqlite3_finalize(stmt);
+    if (!staged)
+        return fail("stage", nullptr);
+
     // Entries are stored under the configured URL even when it
     // redirects, so a configured feed's canonical_url names another
     // feed row. That row's entries are still the same publication's
@@ -1860,8 +1887,8 @@ bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out)
     // feed serves them again, but older ones only sit there, and
     // deleting them would lose history of a feed the user still
     // reads. The reverse direction, an unconfigured row redirecting
-    // to a configured feed, needs nothing here: db_reattach_redirected
-    // already moved its entries at startup and Reload Config, and
+    // (or otherwise tied) to a configured feed, needs nothing here:
+    // on_purge_unsubscribed runs db_reattach_redirected first, and
     // what stays behind is a second copy, matched by link, of entries
     // the configured feed has.
     if (!exec("INSERT OR IGNORE INTO temp.purge_keep"
@@ -1876,6 +1903,47 @@ bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out)
         !count("SELECT COUNT(*) FROM feed WHERE url NOT IN"
                " (SELECT url FROM temp.purge_keep)", out.feeds))
         return fail("count", nullptr);
+
+    // A doomed entry is often a second copy of one a configured feed
+    // has, matched by link: what db_reattach_redirected leaves behind
+    // after a move across hosts. A tag the user put on the old copy
+    // carries over to the kept one, so starring it under the old URL
+    // isn't undone. Entries with nowhere to carry their tags are
+    // counted, so the confirmation can say what goes. Staged as
+    // tables because entry.link has no index: one scan of entry
+    // finds every kept copy, where a correlated lookup per tagged
+    // entry would scan once each.
+    if (!exec("CREATE TEMP TABLE purge_tagged AS"
+              " SELECT d.namespace, d.id, d.link, t.tag FROM entry d"
+              " JOIN entry_tag t ON t.namespace=d.namespace"
+              "  AND t.entry_id=d.id"
+              " WHERE d.feed_url NOT IN (SELECT url FROM temp.purge_keep)"
+              "  AND t.tag NOT IN (SELECT tag FROM temp.purge_ctag)",
+              &err) ||
+        !exec("CREATE TEMP TABLE purge_dest AS"
+              " SELECT namespace, id, link FROM entry"
+              " WHERE feed_url IN (SELECT url FROM temp.purge_keep)"
+              "  AND link IN (SELECT link FROM temp.purge_tagged"
+              "   WHERE link<>'')", &err))
+        return fail("stage tags", err);
+    if (!count("SELECT COUNT(*) FROM (SELECT DISTINCT namespace, id"
+               " FROM temp.purge_tagged WHERE COALESCE(link,'') NOT IN"
+               " (SELECT link FROM temp.purge_dest))", out.tagged))
+        return fail("count", nullptr);
+    if (dry_run && out.tagged > 0) {
+        if (sqlite3_prepare_v2(app->db,
+                "SELECT tag FROM temp.purge_tagged"
+                " WHERE COALESCE(link,'') NOT IN"
+                "  (SELECT link FROM temp.purge_dest)"
+                " GROUP BY tag ORDER BY COUNT(*) DESC, tag",
+                -1, &stmt, nullptr) != SQLITE_OK)
+            return fail("count", nullptr);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            auto *t = (const char *)sqlite3_column_text(stmt, 0);
+            out.tags.emplace_back(t ? t : "");
+        }
+        sqlite3_finalize(stmt);
+    }
     if (dry_run && out.entries > 0) {
         if (sqlite3_prepare_v2(app->db,
                 "SELECT feed_url, COUNT(*) FROM entry WHERE feed_url NOT IN"
@@ -1908,6 +1976,10 @@ bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out)
         {"list",
          "INSERT INTO temp.purge_entry SELECT namespace, id FROM entry"
          " WHERE feed_url NOT IN (SELECT url FROM temp.purge_keep)"},
+        {"carry tags",
+         "INSERT OR IGNORE INTO entry_tag (namespace, entry_id, tag)"
+         " SELECT d.namespace, d.id, t.tag FROM temp.purge_dest d"
+         " JOIN temp.purge_tagged t ON t.link=d.link"},
         {"delete tags",
          "DELETE FROM entry_tag WHERE (namespace, entry_id) IN"
          " (SELECT namespace, id FROM temp.purge_entry)"},
@@ -1924,6 +1996,9 @@ bool db_purge_unsubscribed(Elfeed *app, bool dry_run, PurgeCounts &out)
          "DELETE FROM feed WHERE url NOT IN"
          " (SELECT url FROM temp.purge_keep)"},
         {"drop", "DROP TABLE temp.purge_entry"},
+        {"drop", "DROP TABLE temp.purge_dest"},
+        {"drop", "DROP TABLE temp.purge_tagged"},
+        {"drop", "DROP TABLE temp.purge_ctag"},
         {"drop", "DROP TABLE temp.purge_keep"},
         {"commit", "COMMIT"},
     };

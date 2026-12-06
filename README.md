@@ -162,11 +162,15 @@ Removing a feed from the config deletes nothing: its entries stay in
 the database, searchable and listed by filters as before. Elfeed >
 Purge Unsubscribed Feeds deletes them, along with the feed records,
 for every feed the config no longer names, after a confirmation that
-gives the counts and the largest of those feeds. There is no undo.
-Entries stored under the URL a configured feed redirects to are
-spared, but those left at a replaced URL that never redirected to the
-new one are not, so check the list for a feed you still read. Deleting
-alone doesn't shrink the file; the confirmation's "Reclaim disk space
+gives the counts, the largest of those feeds, and the tags other than
+`unread` and the config's that would go with them. There is no undo.
+It first moves history to replacing URLs as above, and spares entries
+stored under the URL a configured feed redirects to, but a replaced
+URL with no evidence tying it to the new one is purged, so check the
+list for a feed you still read. A tag such as `star` on an entry that
+a configured feed also has under the same link carries over to that
+copy. With no feeds in the config at all, it refuses. Deleting alone
+doesn't shrink the file; the confirmation's "Reclaim disk space
 afterwards", on by default, runs Reclaim Disk Space too, which also
 empties the preview image cache.
 

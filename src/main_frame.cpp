@@ -1728,11 +1728,30 @@ void MainFrame::on_purge_unsubscribed(wxCommandEvent &)
     // config are safe targets: nothing will fetch them again, whereas
     // deleting entries a live feed still serves would bring them
     // back as new and unread on the next fetch.
+    //
+    // A missing or unreadable config at startup leaves no feeds at
+    // all (a mistyped --config beside the real --db), and compared
+    // against nothing, every entry in the database is unsubscribed.
+    if (app_->feeds.empty()) {
+        flash_status("No feeds in the config; nothing to compare against");
+        return;
+    }
     PurgeCounts n;
     bool ok;
+    int64_t moved;
     {
         wxBusyCursor busy;
+        // A fetch since startup may have moved entries to a feed's new
+        // URL, which is what lets the rest of its history follow. Done
+        // now, the old URL is empty, and the user isn't asked to
+        // delete the history of a feed they still read.
+        moved = db_reattach_redirected(app_);
         ok = db_purge_unsubscribed(app_, true, n);
+    }
+    if (moved > 0) {
+        // Whatever the user answers below, the listing and the unread
+        // counts must show the entries under their new feed.
+        entries_changed();
     }
     if (!ok) {
         flash_status("Purge failed; see Log");
@@ -1747,11 +1766,29 @@ void MainFrame::on_purge_unsubscribed(wxCommandEvent &)
         "Delete %lld %s and %lld %s no longer in the config?",
         (long long)n.entries, n.entries == 1 ? "entry" : "entries",
         (long long)n.feeds, n.feeds == 1 ? "feed" : "feeds");
-    // A feed the user still reads can hide behind an old URL: one
-    // replaced by a URL that never redirected from it keeps whatever
-    // the new URL doesn't serve. Naming the largest lets the user
-    // spot that before it is gone. Only a few, since a classic import
-    // can bring hundreds and the message box doesn't scroll.
+    // A tag the user added, starred above all, is the one thing in
+    // the doomed entries they can't get back from anywhere. Tags a
+    // dead feed's config or a classic import left look the same to
+    // the DB, so the most common are named for the user to judge.
+    if (n.tagged > 0) {
+        msg += wxString::Format(
+            "\n\n%lld of them %s tags besides unread and the config's: ",
+            (long long)n.tagged, n.tagged == 1 ? "has" : "have");
+        const size_t shown = 5;
+        for (size_t i = 0; i < n.tags.size() && i < shown; i++) {
+            if (i) msg += ", ";
+            msg += wxString::FromUTF8(n.tags[i]);
+        }
+        if (n.tags.size() > shown)
+            msg += wxString::Format(wxT(" … and %lld more"),
+                                    (long long)(n.tags.size() - shown));
+    }
+    // A feed the user still reads can hide behind an old URL that
+    // nothing ties to the new one: a feed that moved without a
+    // redirect, and whose new URL shares no entries with it. Naming
+    // the largest lets the user spot that before it is gone. Only a
+    // few, since a classic import can bring hundreds and the message
+    // box doesn't scroll.
     if (!n.by_feed.empty()) {
         const size_t shown = 8;
         msg += wxT("\n\nLargest:");
