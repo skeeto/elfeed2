@@ -421,6 +421,27 @@ bool read_config_lines(const std::string &path,
     return true;
 }
 
+// True if Windows would run PROG through cmd.exe. CreateProcess runs
+// a batch file as `cmd.exe /c LINE`, and cmd re-parses that line: a
+// raw `&` or `|` in a feed's link (legal in a URL) would run a command
+// of the feed's choosing, and `%VAR%` expands. No quoting survives
+// cmd, so programs that get a link as an argument must not be batch
+// files. A batch file must be named with its extension (CreateProcess
+// only supplies .exe), and Windows ignores trailing dots/spaces.
+bool is_batch_file([[maybe_unused]] const std::string &prog)
+{
+#ifdef _WIN32
+    std::string p = prog;
+    while (!p.empty() && (p.back() == '.' || p.back() == ' '))
+        p.pop_back();
+    std::string ext = p.size() >= 4 ? p.substr(p.size() - 4) : "";
+    for (auto &c : ext) c = lower(c);
+    return ext == ".bat" || ext == ".cmd";
+#else
+    return false;
+#endif
+}
+
 } // namespace
 
 void config_load(Elfeed *app)
@@ -536,28 +557,11 @@ void config_load(Elfeed *app)
                 warn("handler: unterminated quote or empty program", ln);
                 continue;
             }
-#ifdef _WIN32
-            // CreateProcess runs a batch file as `cmd.exe /c LINE`, and
-            // cmd re-parses that line: a raw `&` or `|` in the link (legal
-            // in a URL) would run a command of the feed's choosing, and
-            // `%VAR%` expands. No quoting survives cmd, so refuse. A batch
-            // file must be named with its extension (CreateProcess only
-            // supplies .exe), and Windows ignores trailing dots/spaces.
-            {
-                std::string prog = h.argv[0];
-                while (!prog.empty() &&
-                       (prog.back() == '.' || prog.back() == ' '))
-                    prog.pop_back();
-                std::string ext =
-                    prog.size() >= 4 ? prog.substr(prog.size() - 4) : "";
-                for (auto &c : ext) c = lower(c);
-                if (ext == ".bat" || ext == ".cmd") {
-                    warn("handler: batch files run through cmd.exe, which "
-                         "the link could inject commands into; refusing", ln);
-                    continue;
-                }
+            if (is_batch_file(h.argv[0])) {
+                warn("handler: batch files run through cmd.exe, which "
+                     "the link could inject commands into; refusing", ln);
+                continue;
             }
-#endif
             app->handlers.push_back(std::move(h));
             continue;
         }
@@ -568,7 +572,15 @@ void config_load(Elfeed *app)
             continue;
         }
         if (dir0 == "yt-dlp-program") {
-            app->ytdlp_program = value_after_directive(line);
+            // The entry link is its last argument, as for a handler.
+            std::string prog = value_after_directive(line);
+            if (is_batch_file(prog)) {
+                warn("yt-dlp-program: batch files run through cmd.exe, "
+                     "which the link could inject commands into; "
+                     "keeping " + app->ytdlp_program, ln);
+                continue;
+            }
+            app->ytdlp_program = prog;
             continue;
         }
         if (dir0 == "yt-dlp-arg") {
