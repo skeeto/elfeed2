@@ -68,6 +68,7 @@ private:
     void render();  // rebuild HTML from current_ and push to body_
     void set_subtitle(const Entry &e);
     int fit_width() const;  // widest image body_ shows unshrunk
+    int list_indent() const;  // HTML pixels each list level indents
 
     Elfeed *app_;
     wxStaticText *title_ = nullptr;
@@ -84,6 +85,8 @@ private:
     // compound on the current fonts.
     double        title_size_ = 0;
     double        text_size_ = 0;
+    // Point size of body_'s normal HTML font, as set_zoom sets it.
+    int           html_font_size_ = 0;
     // Identity of the entry last shown, copied rather than read
     // through current_, which may dangle or alias another entry
     // after app->entries is refilled.

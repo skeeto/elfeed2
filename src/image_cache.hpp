@@ -14,16 +14,18 @@ struct Elfeed;
 // the entry and the data URI takes over. UI-thread only.
 //
 // Images wider than `max_width` HTML pixels are set to fill their
-// container instead (inside a table: max_width pixels), and linked to
-// the original if not already in a link; max_width <= 0 means unknown
-// and fits nothing. `fit` reports what the result depends on, so the
-// caller can tell which pane resizes would change it.
+// container instead (inside a table or list: max_width pixels, less
+// `list_indent` per enclosing list level), and linked to the original
+// if not already in a link; max_width <= 0 means unknown and fits
+// nothing. `fit` reports what the result depends on, so the caller can
+// tell which pane resizes would change it.
 struct ImageFit {
-    std::vector<int> widths;  // display width of each shrinkable image
-    bool pinned = false;      // some image is sized to max_width itself
+    std::vector<int> widths;  // pane width each shrinkable image needs
+    bool pinned = false;      // some image is sized from max_width itself
 };
 std::string image_cache_inline(Elfeed *app, const std::string &html,
-                               int max_width, ImageFit *fit);
+                               int max_width, int list_indent,
+                               ImageFit *fit);
 
 // Drain the worker->UI inbox and write any newly-downloaded image
 // bytes into the DB cache table. Returns true if at least one new

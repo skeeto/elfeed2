@@ -438,14 +438,14 @@ static bool iequals_at(const std::string &s, size_t pos,
     return true;
 }
 
-enum class Tag { img, a, a_end, table, table_end };
+enum class Tag { img, a, a_end, table, table_end, list, list_end };
 
-// Locate the next <img>, <a>, </a>, <table> or </table> (case-
-// insensitive) starting at `from`. Returns npos if none. We don't try
-// to parse HTML generally; we just skip to a literal tag start.
-// Anchors are tracked only so a shrunk image already inside a link
-// doesn't get a second one, tables because a shrunk image inside one
-// has to be sized differently.
+// Locate the next <img>, <a>, <table>, <ul> or <ol>, or the closing
+// tag of one of the others (case-insensitive), starting at `from`.
+// Returns npos if none. We don't try to parse HTML generally; we just
+// skip to a literal tag start. Anchors are tracked only so a shrunk
+// image already inside a link doesn't get a second one, tables and
+// lists because a shrunk image inside one has to be sized differently.
 size_t find_tag(const std::string &s, size_t from, Tag *kind)
 {
     // Must be followed by whitespace or '>' to count as a tag, so
@@ -476,6 +476,16 @@ size_t find_tag(const std::string &s, size_t from, Tag *kind)
         }
         if (iequals_at(s, i + 1, "/table", 6) && name_ends(i + 7)) {
             *kind = Tag::table_end;
+            return i;
+        }
+        if ((iequals_at(s, i + 1, "ul", 2) || iequals_at(s, i + 1, "ol", 2)) &&
+            name_ends(i + 3)) {
+            *kind = Tag::list;
+            return i;
+        }
+        if ((iequals_at(s, i + 1, "/ul", 3) || iequals_at(s, i + 1, "/ol", 3)) &&
+            name_ends(i + 4)) {
+            *kind = Tag::list_end;
             return i;
         }
     }
@@ -857,7 +867,8 @@ std::string placeholder_tag(const std::string &tag)
 // ---- Public API ---------------------------------------------------
 
 std::string image_cache_inline(Elfeed *app, const std::string &html,
-                               int max_width, ImageFit *fit)
+                               int max_width, int list_indent,
+                               ImageFit *fit)
 {
     std::string out;
     out.reserve(html.size());
@@ -866,19 +877,8 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
     *fit = {};
     bool in_link = false;
     int table_depth = 0;
+    int list_depth = 0;
 
-    // Shrink `tag`, drawn at `d`, if it overflows the pane, and say
-    // whether it did. Every width that could be shrunk is recorded so
-    // the caller can tell when a resize changes the answer for any.
-    //
-    // A percent width follows the pane by itself, but not inside a
-    // table: wxHtmlTableCell sizes a table without a width from its
-    // columns' widest content, measured with each cell laid out a few
-    // pixels wide, where a percent image is a few pixels too. The
-    // table would collapse around it (Blogger puts every captioned
-    // image in one). There it gets the pane width in pixels instead,
-    // which needs a height to keep its shape, and a re-render on any
-    // resize.
     // Whether an image of `size` bytes, `bytes` if we have them, may
     // be inlined, charging it to the page if so. The empty string means
     // yes; otherwise it's the label for the link shown instead. wx
@@ -905,12 +905,29 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
         return {};
     };
 
+    // Shrink `tag`, drawn at `d`, if it overflows the pane, and say
+    // whether it did. Every width that could be shrunk is recorded, as
+    // the pane width it needs, so the caller can tell when a resize
+    // changes the answer for any.
+    //
+    // A percent width follows the pane by itself, but not inside a
+    // table or a list: wxHtmlTableCell sizes a table without a width
+    // from its columns' widest content, measured with each cell laid
+    // out a few pixels wide, where a percent image is a few pixels too,
+    // and wxHtmlListCell measures its rows the same way. The table
+    // would collapse around it (Blogger puts every captioned image in
+    // one), a list to its longest line of text, or to nothing for an
+    // image-only item. There it gets a width in pixels instead, which
+    // needs a height to keep its shape, and a re-render on any resize.
+    // Each list level indents its content by list_indent.
     auto shrink = [&](std::string &tag, Dims d) {
-        if (d.w <= 0 || (table_depth && d.h <= 0)) return false;
-        fit->widths.push_back(d.w);
-        if (max_width <= 0 || d.w <= max_width) return false;
-        if (table_depth) {
-            tag = pin_tag(tag, d, max_width);
+        bool pin = table_depth || list_depth;
+        if (d.w <= 0 || (pin && d.h <= 0)) return false;
+        int indent = list_depth * std::max(list_indent, 0);
+        fit->widths.push_back(d.w + indent);
+        if (max_width <= 0 || d.w + indent <= max_width) return false;
+        if (pin) {
+            tag = pin_tag(tag, d, std::max(max_width - indent, 1));
             fit->pinned = true;
         } else {
             tag = fit_tag(tag);
@@ -940,6 +957,10 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
             table_depth++;
         } else if (kind == Tag::table_end) {
             table_depth -= table_depth > 0;
+        } else if (kind == Tag::list) {
+            list_depth++;
+        } else if (kind == Tag::list_end) {
+            list_depth -= list_depth > 0;
         } else if (kind != Tag::img) {
             // Links don't nest: a new <a> ends the previous one. An
             // <a name=...> target isn't clickable, so it doesn't count.

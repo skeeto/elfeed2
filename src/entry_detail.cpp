@@ -5,6 +5,7 @@
 
 #include <wx/colour.h>
 #include <wx/cursor.h>
+#include <wx/dcclient.h>
 #include <wx/font.h>
 #include <wx/html/htmlwin.h>
 #include <wx/log.h>
@@ -408,6 +409,8 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
                                  wxST_ELLIPSIZE_END);
     subtitle_->SetMinSize(kShrinkable);
     text_size_ = subtitle_->GetFont().GetFractionalPointSize();
+    // wxHtmlWinParser's default, which set_zoom(1.0) reproduces.
+    html_font_size_ = std::max(wxNORMAL_FONT->GetPointSize(), 10);
 
     // Clickable URL label. We use wxStaticText instead of
     // wxHyperlinkCtrl because the latter has no ellipsize support and
@@ -566,6 +569,7 @@ void EntryDetail::set_zoom(double zoom)
     // so the first zoom would change the typeface, not just the size.
     int s = (int)std::lround(std::max(wxNORMAL_FONT->GetPointSize(), 10)
                              * zoom);
+    html_font_size_ = s;
     int sizes[7] = {
         int(s * 0.75), int(s * 0.83), s, int(s * 1.2),
         int(s * 1.44), int(s * 1.73), int(s * 2),
@@ -746,7 +750,8 @@ void EntryDetail::render()
     // broken-image placeholder without fetching.
     body = bound_html(body);
     if (app_->inline_images)
-        body = image_cache_inline(app_, body, fit_width_, &fit_);
+        body = image_cache_inline(app_, body, fit_width_, list_indent(),
+                                  &fit_);
 
     // Wrap in a body tag whose colors track the system theme so the
     // preview pane reads correctly in dark mode. wxHtmlWindow has
@@ -779,6 +784,24 @@ void EntryDetail::render()
     // already says it.
     wxLogNull quiet;
     body_->SetPage(wxString::FromUTF8(body));
+}
+
+int EntryDetail::list_indent() const
+{
+    // wxHtmlListCell indents each level by two character widths and
+    // sets the marker in two more, where a character is the width of
+    // "H" in the default body font (wxHtmlWinParser::InitParser): the
+    // SWISS family at the parser's normal size, which set_zoom sets.
+    wxClientDC dc(body_);
+    dc.SetFont(wxFont(html_font_size_, wxFONTFAMILY_SWISS,
+                      wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL));
+    int w = 4 * dc.GetTextExtent("H").GetWidth();
+    // In window pixels, which are physical on MSW; see fit_width.
+    double scale = 1.0;
+#ifndef wxHAS_DPI_INDEPENDENT_PIXELS
+    scale = body_->GetDPIScaleFactor();
+#endif
+    return (int)std::ceil(w / scale);
 }
 
 int EntryDetail::fit_width() const
