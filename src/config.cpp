@@ -555,8 +555,19 @@ void config_load(Elfeed *app)
                 warn("preset needs a letter and a filter string", ln);
                 continue;
             }
+            // Keys dispatch on the ASCII character typed (keys.hpp),
+            // so a non-ASCII key such as `é` could never fire, even
+            // on a layout with a key for it.
+            if ((unsigned char)tokens[1][0] >= 0x80) {
+                warn("preset key must be an ASCII character", ln);
+                continue;
+            }
             if (tokens[1].size() != 1) {
                 warn("preset key must be a single character", ln);
+                continue;
+            }
+            if (tokens[1][0] < 0x21 || tokens[1][0] == 0x7F) {
+                warn("preset key must be a printable character", ln);
                 continue;
             }
             app->presets[tokens[1][0]] = value_after_tokens(line, 2);
