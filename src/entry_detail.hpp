@@ -62,6 +62,9 @@ public:
 
 private:
     void on_link_click(wxMouseEvent &);
+    // Open a link from the pane via open_in_browser, flashing a status
+    // message instead when it is not a web link.
+    void launch_link(const std::string &href);
     void render();  // rebuild HTML from current_ and push to body_
     void set_subtitle(const Entry &e);
     int fit_width() const;  // widest image body_ shows unshrunk

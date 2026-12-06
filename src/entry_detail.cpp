@@ -70,12 +70,13 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     // http(s) since we don't register an internet FS handler — and
     // even if we did, in-pane navigation isn't what users want.
     // Route every link click to the system default browser.
-    body_->Bind(wxEVT_HTML_LINK_CLICKED,
-                [](wxHtmlLinkEvent &e) {
-                    wxLaunchDefaultBrowser(wxString::FromUTF8(
-                        iri_to_uri(e.GetLinkInfo().GetHref()
-                                        .utf8_string())));
-                });
+    body_->Bind(wxEVT_HTML_LINK_CLICKED, [this](wxHtmlLinkEvent &e) {
+        // wxHtmlWindow reports right-button releases (and macOS
+        // Ctrl-clicks) as link clicks too; only a left click opens.
+        const wxMouseEvent *m = e.GetLinkInfo().GetEvent();
+        if (m && !m->LeftUp()) return;
+        launch_link(e.GetLinkInfo().GetHref().utf8_string());
+    });
     // Re-render on system theme switch (light ↔ dark) so the
     // preview's <body> wrapper picks up the new system colors.
     // wxEVT_SYS_COLOUR_CHANGED bubbles up to top-level windows;
@@ -146,9 +147,17 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
 
 void EntryDetail::on_link_click(wxMouseEvent &)
 {
-    if (!link_url_.empty())
-        wxLaunchDefaultBrowser(
-            wxString::FromUTF8(iri_to_uri(link_url_)));
+    if (!link_url_.empty()) launch_link(link_url_);
+}
+
+void EntryDetail::launch_link(const std::string &href)
+{
+    // Same-page anchors have no meaning outside the pane.
+    if (href.empty() || href[0] == '#') return;
+    if (open_in_browser(href)) return;
+    auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    if (frame)
+        frame->flash_status(wxString::FromUTF8("Not a web link: " + href));
 }
 
 void EntryDetail::focus_body()

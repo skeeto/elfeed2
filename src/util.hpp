@@ -166,6 +166,20 @@ std::string disambiguate_path(const std::string &dir,
 // APIs we hand them are stricter.
 std::string iri_to_uri(const std::string &iri);
 
+// Turn a feed-supplied link into a URI safe to hand to the OS: trims
+// surrounding whitespace, applies iri_to_uri, requires an http(s)
+// scheme (or mailto when `allow_mailto`), and percent-encodes the
+// ASCII a URL can't legally hold raw. Returns false to refuse. The
+// launchers treat their argument as "URL or local file", so anything
+// else could open a local program, a UNC path, or an arbitrary
+// protocol handler; scheme-less input is refused here rather than
+// letting wx probe it as a file path.
+bool web_uri(const std::string &link, std::string &out, bool allow_mailto);
+
+// Open a feed-supplied link in the default browser through web_uri
+// (mailto allowed). Returns false, launching nothing, if refused.
+bool open_in_browser(const std::string &link);
+
 // ---- Feed date parsing ----
 
 // Parse an ISO 8601 date/datetime. Fields without a timezone are

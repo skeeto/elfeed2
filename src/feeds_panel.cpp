@@ -334,7 +334,13 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
         // happen again.
         const std::string &target =
             r.canonical_url.empty() ? r.url : r.canonical_url;
-        wxLaunchDefaultBrowser(wxString::FromUTF8(iri_to_uri(target)));
+        if (!open_in_browser(target)) {
+            auto *frame =
+                dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+            if (frame)
+                frame->flash_status(
+                    wxString::FromUTF8("Not a web link: " + target));
+        }
     } else if (choice == ID_MarkAllRead) {
         mark_all_read(r);
     } else if (choice == ID_Grouped) {

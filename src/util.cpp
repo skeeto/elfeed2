@@ -337,6 +337,64 @@ std::string iri_to_uri(const std::string &iri)
     return out;
 }
 
+static bool is_hex_digit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+bool web_uri(const std::string &link, std::string &out, bool allow_mailto)
+{
+    size_t b = 0, e = link.size();
+    while (b < e && (unsigned char)link[b] <= 0x20) b++;
+    while (e > b && (unsigned char)link[e - 1] <= 0x20) e--;
+    std::string uri = iri_to_uri(link.substr(b, e - b));
+
+    size_t colon = uri.find(':');
+    if (colon == std::string::npos) return false;
+    std::string scheme = uri.substr(0, colon);
+    for (auto &c : scheme) c = (char)std::tolower((unsigned char)c);
+    bool web = scheme == "http" || scheme == "https";
+    if (!web && !(allow_mailto && scheme == "mailto")) return false;
+    if (web && uri.compare(colon, 3, "://") != 0) return false;
+
+    // CFURLCreateWithString (macOS) rejects the whole URL over one
+    // illegal character, including a '%' not starting an escape and
+    // a second '#'. On Windows the encoding also keeps a crafted '"'
+    // from breaking out of wxExecute's argv quoting.
+    out.clear();
+    bool seen_hash = false;
+    for (size_t i = 0; i < uri.size(); i++) {
+        unsigned char c = (unsigned char)uri[i];
+        bool encode = c <= 0x20 || c == 0x7f || c == '"' || c == '<' ||
+                      c == '>' || c == '\\' || c == '^' || c == '`' ||
+                      c == '{' || c == '|' || c == '}';
+        if (c == '%')
+            encode = !(i + 2 < uri.size() && is_hex_digit(uri[i + 1]) &&
+                       is_hex_digit(uri[i + 2]));
+        if (c == '#') {
+            encode = seen_hash;
+            seen_hash = true;
+        }
+        if (encode) {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", c);
+            out += buf;
+        } else {
+            out += (char)c;
+        }
+    }
+    return true;
+}
+
+bool open_in_browser(const std::string &link)
+{
+    std::string uri;
+    if (!web_uri(link, uri, true)) return false;
+    wxLaunchDefaultBrowser(wxString::FromUTF8(uri));
+    return true;
+}
+
 // Compute UTC epoch seconds from Gregorian (Y, M, D, h, m, s) without
 // any platform's timegm(). Uses std::chrono's civil-calendar routines,
 // which are guaranteed UTC and need no timezone data.

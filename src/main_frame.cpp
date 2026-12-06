@@ -2183,34 +2183,17 @@ const Elfeed::Handler *find_handler(const Elfeed *app, const Entry &e)
     return nullptr;
 }
 
-// The link comes from the feed, so it gets stricter treatment than
-// the browser path. http(s) only: it can never begin with '-' and be
-// read as an option, nor aim the program at a local file. Then
-// percent-encode the ASCII a URL can't legally contain raw (space,
-// '"', '\', controls, <>|^`). That matters on Windows, where wxExecute
-// flattens argv into one command line with a naive quoting rule that
-// a crafted `\"` in the link could break out of to add arguments.
-// Batch files, where cmd.exe re-parses even legal URL characters like
-// `&`, are refused at config load.
+// The link comes from the feed. http(s) only, so it can never begin
+// with '-' and be read as an option, nor aim the program at a local
+// file. web_uri also percent-encodes the ASCII a URL can't legally
+// contain raw, which matters on Windows, where wxExecute flattens argv
+// into one command line with a naive quoting rule that a crafted `\"`
+// in the link could break out of to add arguments. Batch files, where
+// cmd.exe re-parses even legal URL characters like `&`, are refused at
+// config load.
 bool handler_uri(const std::string &link, std::string &out)
 {
-    std::string uri = iri_to_uri(link);
-    std::string lower = uri.substr(0, 8);
-    for (auto &c : lower) c = (char)std::tolower((unsigned char)c);
-    if (lower.compare(0, 7, "http://") != 0 && lower != "https://")
-        return false;
-    out.clear();
-    for (unsigned char c : uri) {
-        if (c <= 0x20 || c == 0x7f || c == '"' || c == '\\' ||
-            c == '<' || c == '>' || c == '|' || c == '^' || c == '`') {
-            char buf[4];
-            std::snprintf(buf, sizeof(buf), "%%%02X", c);
-            out += buf;
-        } else {
-            out += (char)c;
-        }
-    }
-    return true;
+    return web_uri(link, out, false);
 }
 
 // Launch `h` for `link`. On success `msg` is the program's display
@@ -2295,8 +2278,8 @@ void MainFrame::action_open_in_browser()
         Entry &e = app_->entries[(size_t)i];
         const Elfeed::Handler *h = find_handler(app_, e);
         if (!e.link.empty() && !h) {
-            wxLaunchDefaultBrowser(
-                wxString::FromUTF8(iri_to_uri(e.link)));
+            if (!open_in_browser(e.link))
+                error = wxString::FromUTF8("Not a web link: " + e.link);
         } else if (!e.link.empty()) {
             // No fallback to the browser when a handler fails: the
             // user asked for the program, and a quiet browser tab
