@@ -311,8 +311,11 @@ regular expression sees only the first 512 bytes of the title and of
 the link, so a pattern like `\w+ing` can't stall the list on a feed
 with enormous titles.
 
-Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
-`min`, `sec`/`s`. Suffixes like `-ago` and `-old` are ignored.
+Age units: `year`/`y`, `month`/`mo`/`M`, `week`/`w`, `day`/`d`,
+`hour`/`h`, `min`/`m`, `sec`/`s`. Suffixes like `-ago` and `-old` are
+ignored. Either age may instead be a date, `YYYY-MM-DD`, meaning local
+midnight: `@2024-01-01` is everything since New Year's Day 2024, and
+`@2024-01-01--2024-07-01` the first half of that year.
 
 Selecting a feed in the Feeds panel (click or arrow keys), or the
 entry context menu's "Filter to This Feed", replaces the `=` terms, so

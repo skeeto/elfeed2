@@ -25,7 +25,8 @@ yt-dlp-arg           --embed-metadata
 # Filter shown in the entry list on first launch, before any filter
 # has been saved; after that the last filter is restored. Syntax:
 #   +tag    must have tag         -tag    must NOT have tag
-#   @age    newer than            (e.g. @6-months-ago, @1-week)
+#   @age    newer than            (e.g. @6-months-ago, @1-week,
+#                                  @2024-01-01)
 #   @a--b   between two ages      (e.g. @1-year-ago--1-week)
 #   =text   feed URL or title contains
 #   ~text   feed URL or title must NOT contain

@@ -897,12 +897,12 @@ static const std::string *pick_drive_tag(Elfeed *app, const Filter &filter,
     time_t now = time(nullptr);
     if (filter.after > 0) {
         sql += " WHERE e.date >= ?";
-        nums.push_back((double)now - filter.after);
+        nums.push_back(filter_cutoff(filter, false, (double)now));
     }
     if (filter.before > 0) {
         sql += nums.empty() ? " WHERE" : " AND";
         sql += " e.date <= ?";
-        nums.push_back((double)now - filter.before);
+        nums.push_back(filter_cutoff(filter, true, (double)now));
     }
     sql += " LIMIT ?)";
     int64_t range = count(sql.c_str(), nums, nullptr, (int64_t)need + 1);
@@ -1073,12 +1073,12 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         where.push_back(in + ")");
     }
     if (filter.after > 0) {
-        double cutoff = (double)time(nullptr) - filter.after;
+        double cutoff = filter_cutoff(filter, false, (double)time(nullptr));
         where.push_back("e.date >= ?");
         binds.push_back({false, cutoff, {}});
     }
     if (filter.before > 0) {
-        double cutoff = (double)time(nullptr) - filter.before;
+        double cutoff = filter_cutoff(filter, true, (double)time(nullptr));
         where.push_back("e.date <= ?");
         binds.push_back({false, cutoff, {}});
     }

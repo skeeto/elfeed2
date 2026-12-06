@@ -78,8 +78,14 @@ struct Feed {
 struct Filter {
     std::vector<std::string> must_have;
     std::vector<std::string> must_not_have;
+    // Age bounds in seconds before the query runs, or with *_abs set,
+    // a fixed Unix time from an @YYYY-MM-DD half: an absolute date
+    // must not drift with a filter that stays applied for hours. Zero
+    // means no bound either way. filter_cutoff turns one into a time.
     double after = 0;
     double before = 0;
+    bool after_abs = false;
+    bool before_abs = false;
     std::vector<std::string> matches;
     std::vector<std::string> not_matches;
     std::vector<std::string> feeds;
@@ -517,6 +523,9 @@ std::string windows1252_to_utf8(const std::string &s);
 
 // Filter
 Filter filter_parse(const std::string &expr);
+// The earliest (or with `before`, latest) entry date a bound allows,
+// as of `now`. Only meaningful for a non-zero bound.
+double filter_cutoff(const Filter &f, bool before, double now);
 // The `=` term that selects `feed_url`: the URL minus its scheme.
 std::string filter_feed_term(const std::string &feed_url);
 // `expr` with every `=` token, and every `+tag` token whose tag is in

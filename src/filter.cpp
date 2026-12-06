@@ -8,9 +8,9 @@
 
 // Parse a time duration string into seconds.
 // Supports: "6-months-ago", "1-year-old", "2-weeks-ago", "3-days".
-// Units: s/sec, min, h/hour, d/day, w/week, M/month, y/year. A number
-// with no unit, or one not listed, counts as seconds, and there are
-// no absolute dates: "2024-01-01" is 2024+1+1 seconds.
+// Units: s/sec, m/min, h/hour, d/day, w/week, M/mo/month, y/year. A
+// number with no unit, or one not listed, counts as seconds. Absolute
+// dates are parse_date's job, before the dashes here are lost.
 static double parse_duration(const std::string &s)
 {
     if (s.empty()) return 0;
@@ -50,7 +50,7 @@ static double parse_duration(const std::string &s)
         double multiplier = 1;
         if (strncmp(p, "year", 4) == 0 || *p == 'y') {
             multiplier = 365.25 * 24 * 3600;
-        } else if (strncmp(p, "month", 5) == 0 || *p == 'M') {
+        } else if (strncmp(p, "mo", 2) == 0 || *p == 'M') {
             multiplier = 30.44 * 24 * 3600;
         } else if (strncmp(p, "week", 4) == 0 || *p == 'w') {
             multiplier = 7 * 24 * 3600;
@@ -58,7 +58,9 @@ static double parse_duration(const std::string &s)
             multiplier = 24 * 3600;
         } else if (strncmp(p, "hour", 4) == 0 || *p == 'h') {
             multiplier = 3600;
-        } else if (strncmp(p, "min", 3) == 0) {
+        } else if (*p == 'm') {
+            // After "mo": a bare m is minutes, as in most duration
+            // syntaxes, and only the capital M is a month.
             multiplier = 60;
         } else if (strncmp(p, "sec", 3) == 0 || *p == 's') {
             multiplier = 1;
@@ -71,6 +73,46 @@ static double parse_duration(const std::string &s)
     }
 
     return total;
+}
+
+// An absolute date half of an @ term, YYYY-MM-DD as in classic
+// Elfeed, to the Unix time of that local midnight.
+static bool parse_date(const std::string &s, double *out)
+{
+    auto digits = [&](size_t at, size_t n) {
+        int v = 0;
+        for (size_t i = at; i < at + n; i++) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            v = v * 10 + (s[i] - '0');
+        }
+        return v;
+    };
+    if (s.size() != 10 || s[4] != '-' || s[7] != '-') return false;
+    int y = digits(0, 4), mon = digits(5, 2), d = digits(8, 2);
+    if (y < 1970 || mon < 1 || mon > 12 || d < 1 || d > 31) return false;
+    struct tm tm = {};
+    tm.tm_year = y - 1900;
+    tm.tm_mon = mon - 1;
+    tm.tm_mday = d;
+    tm.tm_isdst = -1;
+    time_t t = mktime(&tm);
+    if (t <= 0) return false;
+    *out = (double)t;
+    return true;
+}
+
+// One half of an @ term into `bound`, absolute when it's a date.
+static void parse_bound(const std::string &s, double &bound, bool &abs)
+{
+    abs = parse_date(s, &bound);
+    if (!abs) bound = parse_duration(s);
+}
+
+double filter_cutoff(const Filter &f, bool before, double now)
+{
+    double v = before ? f.before : f.after;
+    bool abs = before ? f.before_abs : f.after_abs;
+    return abs ? v : now - v;
 }
 
 // Token separator for filter_parse and filter_replace_scope, which
@@ -115,16 +157,22 @@ Filter filter_parse(const std::string &expr)
             std::string age_str = tok.substr(1);
             auto sep = age_str.find("--");
             if (sep != std::string::npos) {
-                f.after = parse_duration(age_str.substr(0, sep));
-                f.before = parse_duration(age_str.substr(sep + 2));
+                parse_bound(age_str.substr(0, sep), f.after, f.after_abs);
+                parse_bound(age_str.substr(sep + 2), f.before,
+                            f.before_abs);
                 // Either order, as in classic Elfeed: nearer bound
                 // first made the range contradictory and the list
                 // empty. A zero bound means open-ended, so leave
                 // "@--1-week" (older than a week) alone.
-                if (f.after > 0 && f.before > f.after)
+                double now = (double)time(nullptr);
+                if (f.after > 0 && f.before > 0 &&
+                    filter_cutoff(f, false, now) >
+                        filter_cutoff(f, true, now)) {
                     std::swap(f.after, f.before);
+                    std::swap(f.after_abs, f.before_abs);
+                }
             } else {
-                f.after = parse_duration(age_str);
+                parse_bound(age_str, f.after, f.after_abs);
             }
             break;
         }
