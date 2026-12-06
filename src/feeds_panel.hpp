@@ -149,6 +149,10 @@ private:
 
     friend class FeedsPanelModel;
     std::vector<Row> rows_;
+    // Set by build_columns: on macOS ClearColumns swaps in a new
+    // native view with no selection, so the next refresh must take
+    // the Reset-and-reselect path even if no row changed.
+    bool columns_rebuilt_ = false;
     // Persisted as "feeds.grouped". On by default: a config without
     // tags shows no headers anyway.
     bool grouped_ = true;

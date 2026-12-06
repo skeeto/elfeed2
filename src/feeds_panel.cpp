@@ -492,6 +492,7 @@ void FeedsPanel::build_columns(const std::vector<std::string> &order)
 {
     Quiet q(quiet_);
     list_->ClearColumns();
+    columns_rebuilt_ = true;
     for (const auto &t :
          dataview_merge_column_order(order, default_order_)) {
         append_column(wxString::FromUTF8(t));
@@ -653,6 +654,7 @@ void FeedsPanel::refresh()
     std::unordered_map<std::string, int64_t> unread;
     db_feed_unread_counts(app_, unread);
 
+    std::vector<Row> old_rows = std::move(rows_);
     rows_.clear();
     rows_.reserve(app_->feeds.size() + categories_.size() + 2);
     bool grouping = headers();
@@ -699,6 +701,30 @@ void FeedsPanel::refresh()
 
     apply_sort();
 
+    // Every fetch result lands here, usually without changing which
+    // rows exist or their order. A Reset would scroll to the top on
+    // macOS and select_like would then pull the selected row back
+    // into view, so the list couldn't be scrolled during a fetch.
+    // When the rows line up one for one, repaint only the changed
+    // ones and leave selection and scroll alone.
+    bool structural = columns_rebuilt_ ||
+                      categories_ != old_categories ||
+                      grouping != old_headers ||
+                      rows_.size() != old_rows.size();
+    for (size_t i = 0; !structural && i < rows_.size(); i++)
+        structural = !same_row(rows_[i], old_rows[i]) ||
+                     rows_[i].category != old_rows[i].category;
+    if (!structural) {
+        for (size_t i = 0; i < rows_.size(); i++) {
+            const Row &a = rows_[i], &b = old_rows[i];
+            if (a.title != b.title || a.updated != b.updated ||
+                a.unread != b.unread || a.canonical_url != b.canonical_url)
+                model_->RowChanged((unsigned int)i);
+        }
+        return;
+    }
+
+    columns_rebuilt_ = false;
     model_->Reset((unsigned int)rows_.size());
     // New categories, or headers appearing or vanishing, change which
     // row the filter's `+tag` terms name, so the old selection can't
