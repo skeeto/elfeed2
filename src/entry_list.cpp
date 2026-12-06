@@ -96,24 +96,16 @@ public:
         // the framework reserves a too-narrow cell and truncates
         // bold rows ("2026...21"). GetAttr is populated by the
         // framework before this call, same as in Render.
-        wxFont f = font_for_view();
-        const wxDataViewItemAttr &attr = GetAttr();
-        if (attr.GetBold())   f.MakeBold();
-        if (attr.GetItalic()) f.MakeItalic();
         wxScreenDC dc;
-        dc.SetFont(f);
+        dc.SetFont(font_for_cell());
         return dc.GetTextExtent(value_);
     }
 
     bool Render(wxRect rect, wxDC *dc, int state) override {
-        wxFont f = font_for_view();
         const wxDataViewItemAttr &attr = GetAttr();
-        if (attr.GetBold())   f.MakeBold();
-        if (attr.GetItalic()) f.MakeItalic();
-
         wxFont saved_font = dc->GetFont();
         wxColour saved_fg = dc->GetTextForeground();
-        dc->SetFont(f);
+        dc->SetFont(font_for_cell());
         if (attr.HasColour()) dc->SetTextForeground(attr.GetColour());
         RenderText(value_, 0, rect, dc, state);
         dc->SetFont(saved_font);
@@ -122,16 +114,39 @@ public:
     }
 
 private:
-    wxFont font_for_view() const {
+    wxFont font_for_cell() const {
         wxDataViewCtrl *view = GetView();
         wxFont base = view ? view->GetFont() : *wxNORMAL_FONT;
+        const wxDataViewItemAttr &attr = GetAttr();
+        bool bold = attr.GetBold(), italic = attr.GetItalic();
 #ifdef __WXMAC__
-        return tabular_system_font(base.GetFractionalPointSize());
+        // Cocoa calls GetSize before every Render, so building the
+        // Core Text font per call cost two font constructions per
+        // painted cell. The view font changes only on zoom, which
+        // the size key catches.
+        double size = base.GetFractionalPointSize();
+        if (size != cached_size_) {
+            for (auto &f : cached_) f = wxFont();
+            cached_size_ = size;
+        }
+        wxFont &f = cached_[(bold ? 1 : 0) | (italic ? 2 : 0)];
+        if (!f.IsOk()) {
+            f = tabular_system_font(size);
+            if (bold)   f.MakeBold();
+            if (italic) f.MakeItalic();
+        }
+        return f;
 #else
+        if (bold)   base.MakeBold();
+        if (italic) base.MakeItalic();
         return base;
 #endif
     }
 
+#ifdef __WXMAC__
+    mutable double cached_size_ = 0;
+    mutable wxFont cached_[4];  // indexed by bold | italic << 1
+#endif
     wxString value_;
 };
 
