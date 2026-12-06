@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Render the Elfeed2 app icon at every size we need, then assemble
-.iconset/.icns for macOS and .ico for Windows.
+.iconset/.icns for macOS, .ico for Windows, and a hicolor theme tree
+for Linux desktops.
 
 Run from repo root:
     python3 src/icon/build_icons.py src/
 
-The output replaces src/elfeed2.png, src/elfeed2.icns, src/elfeed2.ico.
+The output replaces src/elfeed2.png, src/elfeed2.icns, src/elfeed2.ico,
+and src/icon/hicolor/.
 Requires Pillow and macOS's iconutil (only for the .icns step). Re-run
 this when the artwork or background color changes; otherwise the
 committed .icns/.ico are used as-is by the build."""
@@ -108,6 +110,17 @@ win_imgs[0].save(
     append_images=win_imgs[1:],
 )
 
+# freedesktop hicolor tree, installed as-is under share/icons on
+# Linux so the elfeed2.desktop entry's Icon=elfeed2 resolves. The
+# theme spec requires 48x48 as the fallback; the rest cover panels,
+# docks, and launcher grids at common scales without the desktop
+# resampling a single large PNG. 512 is the largest size the stock
+# hicolor index.theme declares.
+for size in [16, 24, 32, 48, 64, 128, 256, 512]:
+    d = os.path.join(OUT, "icon", "hicolor", f"{size}x{size}", "apps")
+    os.makedirs(d, exist_ok=True)
+    render(size).save(os.path.join(d, "elfeed2.png"))
+
 print("Wrote:")
-for f in ["elfeed2.png", "elfeed2.icns", "elfeed2.ico"]:
+for f in ["elfeed2.png", "elfeed2.icns", "elfeed2.ico", "icon/hicolor"]:
     print(" ", os.path.join(OUT, f))

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Elfeed2
+GenericName=Feed Reader
+Comment=Read RSS and Atom feeds
+Exec=elfeed2
+Icon=elfeed2
+Terminal=false
+StartupNotify=true
+StartupWMClass=elfeed2
+Categories=Network;Feed;News;
+Keywords=RSS;Atom;feed;podcast;news;

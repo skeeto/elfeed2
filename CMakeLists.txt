@@ -323,6 +323,17 @@ install(TARGETS elfeed2
   RUNTIME DESTINATION "${elfeed2_bindir}" COMPONENT app
   BUNDLE  DESTINATION . COMPONENT app
 )
+if(NOT (APPLE OR WIN32))
+  # Without a desktop entry the binary is invisible to application
+  # launchers, and a Wayland compositor has no icon for its window:
+  # it looks the entry up by app-id, which SetClassName in app.cpp
+  # fixes to "elfeed2". The hicolor PNGs come from
+  # src/icon/build_icons.py.
+  install(FILES src/elfeed2.desktop
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/applications" COMPONENT app)
+  install(DIRECTORY src/icon/hicolor
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/icons" COMPONENT app)
+endif()
 
 set(CPACK_PACKAGE_NAME    "elfeed2")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")

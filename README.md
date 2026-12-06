@@ -31,6 +31,11 @@ SQLite3, pugixml, OpenSSL, cpp-httplib) with `-DDEPS=LOCAL`:
 
     $ cmake -B build -DDEPS=LOCAL
     $ cmake --build build
+    $ cmake --install build --prefix /usr
+
+On Linux the install step places the binary in `bin/`, a desktop entry
+in `share/applications/`, and the icon in the hicolor theme under
+`share/icons/`.
 
 `DEPS=LOCAL` builds use OpenSSL for TLS (universally available wherever
 cpp-httplib is packaged); the bundled `DEPS=FETCH` build uses a pinned
