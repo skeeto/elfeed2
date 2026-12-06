@@ -371,6 +371,18 @@ static std::string fixup_protocol(const std::string &protocol,
     return url;
 }
 
+// An absolute or protocol-relative web URL. An RSS guid stands in for
+// a missing <link> only if it is one: opaque guids (UUIDs, tag: URIs,
+// bare numbers) otherwise became the link that Open in Browser, Copy
+// Link and yt-dlp are handed.
+static bool is_web_url(const std::string &s)
+{
+    std::string head = s.substr(0, 8);
+    for (auto &c : head) c = (char)std::tolower((unsigned char)c);
+    return head.starts_with("http://") || head.starts_with("https://") ||
+           (s.size() >= 3 && s[0] == '/' && s[1] == '/' && s[2] != '/');
+}
+
 // Compute namespace from URL (hostname)
 static std::string url_to_namespace(const std::string &url)
 {
@@ -855,7 +867,9 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
         e.date = parse_date(date_str);
         if (e.date <= 0) e.date = (double)time(nullptr);
 
+        // RFC 4287 §4.2.1: an entry without authors has the feed's.
         e.authors = atom_authors(entry_node);
+        if (e.authors.empty()) e.authors = feed_authors;
 
         pugi::xml_node content_node;
         std::string content = atom_content(entry_node, content_node);
@@ -885,7 +899,10 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
         for (auto link_node : find_children(entry_node, "link")) {
             if (attr_val(link_node, "rel") == "enclosure") {
                 Enclosure enc;
-                enc.url = attr_val(link_node, "href");
+                // Downloads need an absolute URL; resolve as for links.
+                enc.url = trim_ws(attr_val(link_node, "href"));
+                if (!enc.url.empty())
+                    enc.url = resolve_url(entry_base, enc.url);
                 enc.type = attr_val(link_node, "type");
                 std::string len = attr_val(link_node, "length");
                 if (!len.empty()) enc.length = std::strtoll(len.c_str(), nullptr, 10);
@@ -921,6 +938,17 @@ static std::vector<Author> rss_author(const std::string &author_str)
     return result;
 }
 
+static void add_dc_creators(pugi::xml_node item, std::vector<Author> &out)
+{
+    for (auto child : item.children()) {
+        if (strip_ns(child.name()) == "creator") {
+            Author a;
+            a.name = elfeed_cleanup(node_text(child));
+            if (!a.name.empty()) out.push_back(std::move(a));
+        }
+    }
+}
+
 static void parse_rss2(const std::string &url, pugi::xml_node root,
                        FeedParseResult &result)
 {
@@ -949,10 +977,11 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         e.title = elfeed_cleanup(html_strip(child_text(item, "title")));
 
         std::string guid = child_text(item, "guid");
-        // Trim before fixup_protocol looks for a leading "//".
-        std::string link = trim_ws(child_text(item, "link"));
-        if (link.empty()) link = trim_ws(guid);
-        link = fixup_protocol(protocol, link);
+        // Trim before anything looks for a scheme or a leading "//".
+        std::string raw_link = trim_ws(child_text(item, "link"));
+        std::string link = raw_link;
+        if (link.empty() && is_web_url(trim_ws(guid))) link = trim_ws(guid);
+        if (!link.empty()) link = resolve_url(url, link);
         e.link = elfeed_cleanup(link);
 
         // Date
@@ -964,14 +993,7 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         // Authors
         std::string author_str = child_text(item, "author");
         e.authors = rss_author(author_str);
-        // Dublin Core creator
-        for (auto child : item.children()) {
-            if (strip_ns(child.name()) == "creator") {
-                Author a;
-                a.name = elfeed_cleanup(node_text(child));
-                if (!a.name.empty()) e.authors.push_back(std::move(a));
-            }
-        }
+        add_dc_creators(item, e.authors);
 
         // Content: prefer content:encoded over description. RSS
         // has no xml:base convention — resolve relative URLs in
@@ -982,9 +1004,11 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         if (content.empty()) content = child_text(item, "description");
         e.content = rewrite_relative_urls_in_html(content, url);
 
-        // ID
+        // ID. The fallback is the link as written, before it was
+        // resolved against the feed URL, which existing guid-less
+        // entries are keyed by.
         std::string id_str = guid;
-        if (id_str.empty()) id_str = e.link;
+        if (id_str.empty()) id_str = fixup_protocol(protocol, raw_link);
         if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
@@ -993,7 +1017,8 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         // Enclosures: <enclosure url="..." type="..." length="..."/>
         for (auto enc_node : find_children(item, "enclosure")) {
             Enclosure enc;
-            enc.url = attr_val(enc_node, "url");
+            enc.url = trim_ws(attr_val(enc_node, "url"));
+            if (!enc.url.empty()) enc.url = resolve_url(url, enc.url);
             enc.type = attr_val(enc_node, "type");
             std::string len = attr_val(enc_node, "length");
             if (!len.empty()) enc.length = std::strtoll(len.c_str(), nullptr, 10);
@@ -1027,18 +1052,29 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
         e.content_type = "html";
 
         e.title = elfeed_cleanup(html_strip(child_text(item, "title")));
-        e.link = elfeed_cleanup(child_text(item, "link"));
+        // The id stays the link as written, so entries stored before
+        // links were resolved keep their identity.
+        std::string raw_link = elfeed_cleanup(child_text(item, "link"));
+        if (!raw_link.empty())
+            e.link = elfeed_cleanup(resolve_url(url, raw_link));
 
         std::string date_str = child_text(item, "pubDate");
         if (date_str.empty()) date_str = child_text(item, "date");
         e.date = parse_date(date_str);
         if (e.date <= 0) e.date = (double)time(nullptr);
 
-        e.content = rewrite_relative_urls_in_html(
-            child_text(item, "description"), url);
+        add_dc_creators(item, e.authors);
 
-        std::string id_str = e.link;
-        if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
+        // Prefer content:encoded, as parse_rss2 does. The fallback id
+        // still hashes the description, which it always has.
+        std::string desc = rewrite_relative_urls_in_html(
+            child_text(item, "description"), url);
+        std::string encoded = child_text(item, "encoded");
+        e.content = encoded.empty()
+            ? desc : rewrite_relative_urls_in_html(encoded, url);
+
+        std::string id_str = raw_link;
+        if (id_str.empty()) id_str = generate_id(desc, e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
         e.tags.push_back("unread");
