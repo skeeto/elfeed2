@@ -21,6 +21,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
 
 // Upper bound for any epoch we store or format: 9999-12-31T23:59:59Z
 // plus one second. wxDateTime and strftime are unreliable past it, and
@@ -65,9 +68,18 @@ void reveal_in_file_manager(const std::string &path)
     // hands this string to CreateProcess verbatim, so backslashes are
     // literal and must not be doubled, and Explorer wants them rather
     // than the '/' our own path joins produce. '"' can't occur in a
-    // Windows file name, so plain quotes are enough.
+    // Windows file name, so plain quotes are enough. Explorer is named
+    // by full path because CreateProcess looks for a bare name in the
+    // exe's own directory and the current directory first. It lives in
+    // the Windows directory, not System32; the System form of the call
+    // ignores a per-user Windows directory on terminal servers.
     p.Replace("/", "\\");
-    wxExecute("explorer.exe /select,\"" + p + "\"", wxEXEC_ASYNC);
+    wchar_t windir[MAX_PATH];
+    UINT n = GetSystemWindowsDirectoryW(windir, MAX_PATH);
+    wxString explorer = n > 0 && n < MAX_PATH
+                            ? wxString(windir, n) + L"\\explorer.exe"
+                            : wxString(L"explorer.exe");
+    wxExecute("\"" + explorer + "\" /select,\"" + p + "\"", wxEXEC_ASYNC);
 #else
     // Linux: no portable reveal verb; open the containing directory
     // through the system's default handler (xdg-open / kde-open). A
