@@ -344,6 +344,58 @@ static bool ui_state_exists(Elfeed *app, const char *key)
     return found;
 }
 
+// Scale the dock_size fields of a saved AUI perspective so the side
+// docks leave the centre column at least `min_centre` of `client`.
+// wxAUI installs saved dock sizes as given and lays out the fixed
+// docks first, so docks saved on a wide monitor and restored into a
+// smaller window squeeze the entry list to zero width, and that
+// layout is then saved again. Sizes are scaled proportionally, which
+// keeps the user's ratio between Feeds and Preview.
+static std::string clamp_dock_sizes(const std::string &persp,
+                                    wxSize client, int min_centre)
+{
+    struct Part { size_t begin, end; int dir, size; };
+    std::vector<Part> docks;
+    long across = 0, down = 0;  // left+right, top+bottom
+    for (size_t b = 0; b < persp.size();) {
+        size_t e = persp.find('|', b);
+        if (e == std::string::npos) e = persp.size();
+        int dir, layer, row, size;
+        if (persp.compare(b, 10, "dock_size(") == 0 &&
+            std::sscanf(persp.c_str() + b, "dock_size(%d,%d,%d)=%d",
+                        &dir, &layer, &row, &size) == 4 && size > 0) {
+            if (dir == wxAUI_DOCK_LEFT || dir == wxAUI_DOCK_RIGHT) {
+                across += size;
+                docks.push_back({b, e, dir, size});
+            } else if (dir == wxAUI_DOCK_TOP || dir == wxAUI_DOCK_BOTTOM) {
+                down += size;
+                docks.push_back({b, e, dir, size});
+            }
+        }
+        b = e + 1;
+    }
+    // A window too small for the margin still keeps half for itself.
+    long wbudget = std::max(client.x - min_centre, client.x / 2);
+    long hbudget = std::max(client.y - min_centre, client.y / 2);
+    if (across <= wbudget && down <= hbudget) return persp;
+
+    std::string out;
+    size_t copied = 0;
+    for (const Part &d : docks) {
+        bool horiz = d.dir == wxAUI_DOCK_LEFT || d.dir == wxAUI_DOCK_RIGHT;
+        long total = horiz ? across : down;
+        long budget = horiz ? wbudget : hbudget;
+        if (total <= budget) continue;
+        int size = (int)std::max(1L, d.size * budget / total);
+        size_t eq = persp.find('=', d.begin);
+        out.append(persp, copied, eq + 1 - copied);
+        out += std::to_string(size);
+        copied = d.end;
+    }
+    out.append(persp, copied, std::string::npos);
+    return out;
+}
+
 void MainFrame::build_widgets()
 {
     auto *outer = new wxPanel(this);
@@ -479,7 +531,43 @@ void MainFrame::build_widgets()
 
     std::string saved = db_load_ui_state(app_, "layout");
     if (!saved.empty()) {
+        // The AUI host isn't laid out yet, so budget from the frame.
+        // A maximized frame may not have its final size until the
+        // first layout; the display's work area is close enough.
+        wxSize client = GetClientSize();
+        if (IsMaximized()) {
+            int d = wxDisplay::GetFromWindow(this);
+            client = wxDisplay(d == wxNOT_FOUND ? 0 : (unsigned)d)
+                         .GetClientArea().GetSize();
+        }
+        saved = clamp_dock_sizes(saved, client, FromDIP(200));
+
+        // LoadPerspective copies each saved pane over the one built
+        // above wholesale, caption and every flag included, and hides
+        // panes the string doesn't name. Keep the code's say over
+        // what it owns, so a changed caption, flag or new pane takes
+        // effect for users with a saved layout: restore the built
+        // caption and flags, keeping only the user's show/float/
+        // maximize state, docking and sizes from the string.
+        wxAuiPaneInfoArray built = mgr_.GetAllPanes();
         mgr_.LoadPerspective(wxString::FromUTF8(saved), false);
+        const unsigned user_state =
+            wxAuiPaneInfo::optionFloating | wxAuiPaneInfo::optionHidden |
+            wxAuiPaneInfo::optionActive | wxAuiPaneInfo::optionMaximized |
+            wxAuiPaneInfo::savedHiddenState | wxAuiPaneInfo::actionPane;
+        for (size_t i = 0; i < built.GetCount(); i++) {
+            const wxAuiPaneInfo &b = built.Item(i);
+            wxAuiPaneInfo &pi = mgr_.GetPane(b.name);
+            if (!pi.IsOk()) continue;
+            std::string key = "|name=" + b.name.utf8_string() + ";";
+            if (saved.find(key) == std::string::npos) {
+                pi = b;  // same window; gets its default show and dock
+                continue;
+            }
+            pi.caption = b.caption;
+            pi.state = (b.state & ~user_state) | (pi.state & user_state);
+        }
+
         // A pane floated on a monitor that has since been unplugged
         // would be created there: wxAUI hands floatx/floaty to the
         // floating frame unchecked, and on Windows nothing pulls it
