@@ -258,8 +258,7 @@ bool FeedsPanel::copy_to_clipboard(const std::string &text)
     wxTheClipboard->Close();
     // Confirm in the status bar via the parent frame. Walking the
     // window tree avoids hardcoding a back-pointer to MainFrame.
-    if (auto *frame =
-            dynamic_cast<MainFrame *>(wxGetTopLevelParent(this))) {
+    if (auto *frame = MainFrame::of(this)) {
         frame->flash_status(wxString::FromUTF8("Copied: " + text));
     }
     return true;
@@ -335,8 +334,7 @@ void FeedsPanel::on_context_menu(wxDataViewEvent &e)
         const std::string &target =
             r.canonical_url.empty() ? r.url : r.canonical_url;
         if (!open_in_browser(target)) {
-            auto *frame =
-                dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+            auto *frame = MainFrame::of(this);
             if (frame)
                 frame->flash_status(
                     wxString::FromUTF8("Not a web link: " + target));
@@ -382,7 +380,7 @@ static int64_t total_unread(
 
 void FeedsPanel::mark_all_read(Row r)
 {
-    auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    auto *frame = MainFrame::of(this);
     // Recount rather than trust r.unread: it was copied before the
     // popup menu, and wakes during the menu can store new entries
     // that the gate and the confirmation should both see.
@@ -435,7 +433,7 @@ void FeedsPanel::on_key(wxKeyEvent &e)
     // copy) still wins because try_preset_key bails on any held
     // modifier; plain `y` loses to a user `preset y something`
     // if they've defined one.
-    if (auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this))) {
+    if (auto *frame = MainFrame::of(this)) {
         if (frame->try_preset_key(e)) return;
     }
     // `y` matches the entry list's "copy link" convention; Cmd/Ctrl+C

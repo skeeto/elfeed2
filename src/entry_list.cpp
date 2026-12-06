@@ -417,7 +417,7 @@ void EntryList::on_sort(wxDataViewEvent &)
     // primary row by identity, re-points the preview (which otherwise
     // holds a pointer into the refilled vector), leaves visual mode
     // and refreshes the status counts, so go through it.
-    auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    auto *frame = MainFrame::of(this);
     if (!frame) {
         apply_sort();
         model_->Reset((unsigned int)app_->entries.size());

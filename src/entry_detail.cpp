@@ -528,8 +528,7 @@ EntryDetail::EntryDetail(wxWindow *parent, Elfeed *app)
     // before the html window's own key handling, which is what lets
     // us intercept plain letters at all.
     body_->Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent &e) {
-        if (auto *frame =
-                dynamic_cast<MainFrame *>(wxGetTopLevelParent(this))) {
+        if (auto *frame = MainFrame::of(this)) {
             frame->on_detail_key(e);
         } else {
             e.Skip();
@@ -600,7 +599,7 @@ void EntryDetail::launch_link(const std::string &href)
     // Same-page anchors have no meaning outside the pane.
     if (href.empty() || href[0] == '#') return;
     if (open_in_browser(href)) return;
-    auto *frame = dynamic_cast<MainFrame *>(wxGetTopLevelParent(this));
+    auto *frame = MainFrame::of(this);
     if (frame)
         frame->flash_status(wxString::FromUTF8("Not a web link: " + href));
 }
