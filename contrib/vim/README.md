@@ -38,9 +38,10 @@ Or copy the three files into the corresponding `~/.vim/`
 
 - Detects `*/elfeed2/config` and `*.elfeed2`. For other paths, drop a
   modeline at the top of the file: `# vim: ft=elfeed2`.
-- Highlights global directives (`download-dir`, `yt-dlp-program`, …),
-  stanza definitions (`alias`, `preset`, `color`), per-stanza
-  `title` / `tag` lines, hex colors, URLs, the `{}` alias placeholder,
+- Highlights global directives (`download-dir`, `yt-dlp-program`,
+  `setenv`, …), stanza definitions (`alias`, `preset`, `color`,
+  `handler`), per-stanza `title` / `tag` / `tag-title` / `tag-link`
+  lines, hex colors, URLs, the `{}` alias placeholder,
   and the unambiguous filter-DSL prefixes (`+tag`, `-tag`, `@age`,
   `#limit`).
 - **Live alias names.** `alias` definitions in the file are scanned

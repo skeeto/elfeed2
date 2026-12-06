@@ -24,11 +24,12 @@ syn keyword elfeed2Todo TODO FIXME XXX NOTE contained
 " stray `tag` or `title` mid-value would also light up. Single
 " long line — vim line-continuation (leading-backslash) silently
 " no-ops under cpoptions+=C, which is enabled in some scripted
-" contexts (e.g. plain `vim -es`).
-syn match elfeed2Directive "\v^\s*\zs(download-dir|yt-dlp-program|yt-dlp-arg|default-filter|max-connections|fetch-timeout|max-download-failures|log-retention-days|inline-images|title|tag)>"
+" contexts (e.g. plain `vim -es`). tag-title / tag-link come before
+" tag: without the ftplugin's iskeyword, `tag>` matches inside them.
+syn match elfeed2Directive "\v^\s*\zs(download-dir|yt-dlp-program|yt-dlp-arg|default-filter|max-connections|fetch-timeout|max-download-failures|log-retention-days|inline-images|setenv|title|tag-title|tag-link|tag)>"
 
 " Stanza-introducing directives (definitions rather than values).
-syn match elfeed2Stanza "\v^\s*\zs(alias|preset|color)>"
+syn match elfeed2Stanza "\v^\s*\zs(alias|preset|color|handler)>"
 
 " Boolean values for `inline-images` etc. The parser is liberal about
 " wording; the highlighter follows.
@@ -52,8 +53,9 @@ syn match elfeed2Placeholder "{}"
 " span first, so false positives in other contexts are rare. We
 " only mark the unambiguous prefixes (+, -, @, #); the substring
 " prefixes (=, ~, !) match too much in URL queries and free text,
-" so we leave them uncolored.
-syn match elfeed2FilterTag   "\v[+-][a-zA-Z0-9_-]+>"
+" so we leave them uncolored. The prefix must start a token, or the
+" `-title` of `tag-title` and the `-bin` of a setenv path would match.
+syn match elfeed2FilterTag   "\v(^|\s)@<=[+-][a-zA-Z0-9_-]+>"
 " Magic mode (\m) for this one — in very-magic (\v), `@` is the
 " prefix for lookaround atoms (\@=, \@!, …) and a bare `@` raises
 " E866. Magic mode treats it as a literal character, so we use
