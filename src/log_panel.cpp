@@ -14,6 +14,11 @@
 #include <string_view>
 #include <unordered_set>
 
+#ifdef __WXMAC__
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
 static const char *kind_name(LogKind k)
 {
     switch (k) {
@@ -67,6 +72,29 @@ wxString lossy_utf8(std::string_view s)
         }
     }
     return wxString::FromUTF8(out);
+}
+
+void dataview_clear_columns(wxDataViewCtrl *ctrl)
+{
+#ifdef __WXMAC__
+    // Emptying the outline view's descriptors is the only path to the
+    // data source's copy (UnsetAsSortKey only touches the column).
+    // The resulting COLUMN_SORTED event carries a NULL column and
+    // means nothing to the panels, whose sort is about to be rebuilt
+    // or reset anyway, so keep it from reaching their on_sort.
+    if (id scroll = (id)ctrl->GetHandle()) {
+        auto send = (id (*)(id, SEL))objc_msgSend;
+        id outline = send(scroll, sel_registerName("documentView"));
+        id empty = send((id)objc_getClass("NSArray"),
+                        sel_registerName("array"));
+        if (outline && empty) {
+            wxEventBlocker block(ctrl, wxEVT_DATAVIEW_COLUMN_SORTED);
+            ((void (*)(id, SEL, id))objc_msgSend)(
+                outline, sel_registerName("setSortDescriptors:"), empty);
+        }
+    }
+#endif
+    ctrl->ClearColumns();
 }
 
 class LogListModel : public wxDataViewVirtualListModel {
@@ -612,7 +640,7 @@ void LogPanel::append_column(const wxString &title)
 
 void LogPanel::build_columns(const std::vector<std::string> &order)
 {
-    list_->ClearColumns();
+    dataview_clear_columns(list_);
     for (const auto &t :
          dataview_merge_column_order(order, default_order_)) {
         append_column(wxString::FromUTF8(t));

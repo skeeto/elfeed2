@@ -487,7 +487,7 @@ void EntryList::append_column(const wxString &title)
 
 void EntryList::build_columns(const std::vector<std::string> &order)
 {
-    ClearColumns();
+    dataview_clear_columns(this);
     for (const auto &t :
          dataview_merge_column_order(order, default_order_)) {
         append_column(wxString::FromUTF8(t));

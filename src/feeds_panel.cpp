@@ -492,7 +492,7 @@ void FeedsPanel::append_column(const wxString &title)
 void FeedsPanel::build_columns(const std::vector<std::string> &order)
 {
     Quiet q(quiet_);
-    list_->ClearColumns();
+    dataview_clear_columns(list_);
     columns_rebuilt_ = true;
     for (const auto &t :
          dataview_merge_column_order(order, default_order_)) {
@@ -502,9 +502,10 @@ void FeedsPanel::build_columns(const std::vector<std::string> &order)
 
 void FeedsPanel::reset_layout()
 {
-    // ClearColumns + rebuild in default order gives us fresh columns
-    // at construction-time widths + hidden flags, and clears any
-    // header-click sort state for free (sort is attached to columns).
+    // Rebuilding in default order gives us fresh columns at
+    // construction-time widths + hidden flags, and drops any
+    // header-click sort state (dataview_clear_columns sees to the
+    // copy macOS keeps outside the columns).
     build_columns(default_order_);
     db_save_ui_state(app_, "cols.feeds", "");
     db_save_ui_state(app_, "sort.feeds", "");
