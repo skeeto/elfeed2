@@ -1048,6 +1048,37 @@ void db_untag(Elfeed *app, const std::string &ns, const std::string &id,
     sqlite3_finalize(stmt);
 }
 
+void db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
+                    const std::vector<std::string> &tags, bool add)
+{
+    if (!app->db || entries.empty() || tags.empty()) return;
+    sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
+    for (const Entry *e : entries) {
+        for (const auto &t : tags) {
+            if (add) db_tag(app, e->namespace_, e->id, t);
+            else     db_untag(app, e->namespace_, e->id, t);
+        }
+    }
+    sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr);
+}
+
+void db_all_tags(Elfeed *app, std::vector<std::string> &out)
+{
+    out.clear();
+    if (!app->db) return;
+    // Covered by idx_tag, so this walks the index without touching
+    // the table.
+    const char *sql = "SELECT DISTINCT tag FROM entry_tag ORDER BY tag";
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(stmt, 0);
+        if (t) out.push_back(t);
+    }
+    sqlite3_finalize(stmt);
+}
+
 void db_save_ui_state(Elfeed *app, const char *key, const char *value)
 {
     if (!app->db) return;

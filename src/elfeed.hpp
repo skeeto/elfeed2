@@ -349,6 +349,12 @@ void db_tag(Elfeed *app, const std::string &ns, const std::string &id,
             const std::string &tag);
 void db_untag(Elfeed *app, const std::string &ns, const std::string &id,
               const std::string &tag);
+// Add (add=true) or remove every tag in `tags` on every entry, in one
+// transaction, so tagging a long visual range costs a single fsync.
+void db_tag_entries(Elfeed *app, const std::vector<const Entry *> &entries,
+                    const std::vector<std::string> &tags, bool add);
+// Every distinct tag in use, sorted, for tag-entry completion.
+void db_all_tags(Elfeed *app, std::vector<std::string> &out);
 void db_update_feed(Elfeed *app, const Feed &feed);
 void db_load_feeds(Elfeed *app);
 // Set or clear the user-supplied title override for `url`. An empty

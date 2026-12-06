@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <set>
 
 enum {
     ID_Fetch = wxID_HIGHEST + 1,
@@ -1162,6 +1163,8 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
         ID_MarkUnread,
         ID_Download,
         ID_FilterFeed,
+        ID_AddTag,
+        ID_RemoveTag,
     };
 
     // \tKey makes wxWidgets right-align the shortcut hint native-
@@ -1175,6 +1178,8 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
     menu.AppendSeparator();
     menu.Append(ID_MarkRead,   "Mark as &Read\tr");
     menu.Append(ID_MarkUnread, "Mark as &Unread\tu");
+    menu.Append(ID_AddTag,     wxT("Add &Tag…\t+"));
+    menu.Append(ID_RemoveTag,  wxT("Re&move Tag…\t-"));
     // Offered unconditionally: entries without an enclosure go to
     // yt-dlp, so "Enclosure" would undersell what 'd' does.
     menu.Append(ID_Download,   "&Download\td");
@@ -1187,6 +1192,8 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
     case ID_CopyLink:   action_copy_link();       break;
     case ID_MarkRead:   action_mark_read();       break;
     case ID_MarkUnread: action_mark_unread();     break;
+    case ID_AddTag:     action_edit_tags(true);   break;
+    case ID_RemoveTag:  action_edit_tags(false);  break;
     case ID_Download:   action_download();        break;
     case ID_FilterFeed: {
         // Use the primary (focused) entry's feed, even if multiple
@@ -1210,6 +1217,30 @@ static bool is_modifier_key(int code)
            code == WXK_CONTROL || code == WXK_RAW_CONTROL ||
            code == WXK_COMMAND || code == WXK_WINDOWS_LEFT ||
            code == WXK_WINDOWS_RIGHT || code == WXK_CAPITAL;
+}
+
+// '+' or '-' when `e` is a tag-editing key, else 0. CHAR_HOOK reports
+// the key rather than the character it types: depending on the port,
+// a US '+' arrives as '+' or as Shift with '=', and layouts with a
+// dedicated + key report it directly. Accept every spelling plus the
+// keypad. Ctrl/Cmd combinations stay free for the zoom accelerators.
+static int tag_edit_key(const wxKeyEvent &e)
+{
+    if (e.ControlDown() || e.RawControlDown() || e.AltDown() ||
+        e.MetaDown())
+        return 0;
+    int code = e.GetKeyCode();
+    wxChar uc = e.GetUnicodeKey();
+    if (code == WXK_ADD || code == WXK_NUMPAD_ADD ||
+        code == '+' || uc == '+' || (code == '=' && e.ShiftDown()))
+        return '+';
+    if (code == WXK_SUBTRACT || code == WXK_NUMPAD_SUBTRACT)
+        return '-';
+    // Shift with '-' is '_' on most layouts, and some ports report
+    // it with the unshifted code.
+    if ((code == '-' || uc == '-') && !e.ShiftDown())
+        return '-';
+    return 0;
 }
 
 bool MainFrame::feed_count(wxKeyEvent &e)
@@ -1298,6 +1329,14 @@ void MainFrame::on_list_key(wxKeyEvent &e)
     // held modifier and on non-printable codes, so the Ctrl+L
     // and Escape handlers above still get through untouched.
     if (try_preset_key(e)) return;
+    if (int c = tag_edit_key(e)) {
+        // try_preset_key only sees the raw code, which for a US '+'
+        // may be '=', so look up `preset +` / `preset -` here too.
+        auto it = app_->presets.find((char)c);
+        if (it != app_->presets.end()) apply_filter(it->second);
+        else                           action_edit_tags(c == '+');
+        return;
+    }
     // Arrow keys while visual-selection mode is active: route
     // through move_selection so the anchor extends, same as j/k.
     // Outside visual mode let the wxDataViewCtrl native handler
@@ -1417,6 +1456,12 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
         bool &flag;
         ~ReaderKey() { flag = false; }
     } reader_key{in_reader_key_ = true};
+    if (int c = tag_edit_key(e)) {
+        auto it = app_->presets.find((char)c);
+        if (it != app_->presets.end()) apply_filter(it->second);
+        else                           action_edit_tags(c == '+');
+        return;
+    }
     if (plain) {
         switch (code) {
         case WXK_ESCAPE:
@@ -1659,6 +1704,140 @@ void MainFrame::action_mark_unread()
     visual_anchor_ = -1;
     update_status();
     refresh_feed_counts();
+}
+
+void MainFrame::action_edit_tags(bool add)
+{
+    std::vector<long> rows;
+    for (long i : list_->selection())
+        if (i >= 0 && (size_t)i < app_->entries.size()) rows.push_back(i);
+    if (rows.empty()) return;
+    // ShowModal runs a nested event loop, where on_wake may requery
+    // and refill app_->entries, so identify the selection by key and
+    // re-resolve the rows after the dialog closes.
+    std::set<std::pair<std::string, std::string>> keys;
+    for (long i : rows) {
+        const Entry &e = app_->entries[(size_t)i];
+        keys.emplace(e.namespace_, e.id);
+    }
+
+    // Completion offers every tag in the DB when adding. When
+    // removing, only the selection's own tags are worth offering, and
+    // the prompt lists them, since the listing shows tags only as
+    // colors.
+    std::vector<std::string> known;
+    if (add) {
+        db_all_tags(app_, known);
+    } else {
+        for (long i : rows)
+            for (auto &t : app_->entries[(size_t)i].tags)
+                known.push_back(t);
+        std::sort(known.begin(), known.end());
+        known.erase(std::unique(known.begin(), known.end()), known.end());
+        if (known.empty()) {
+            flash_status("No tags to remove");
+            return;
+        }
+    }
+    wxString prompt = add ? "Tags to add, separated by spaces:"
+                          : "Tags to remove, separated by spaces:";
+    wxArrayString choices;
+    // wxTextEntryDialog never wraps its message and sizes itself to
+    // the longest line, so break the list by hand and cap it; a
+    // Ctrl+A selection could otherwise push the dialog off screen.
+    // Autocomplete still offers the tags left out.
+    std::string listed;
+    size_t line = 0, shown = 0;
+    for (auto &t : known) {
+        choices.Add(wxString::FromUTF8(t));
+        if (shown == 40) continue;
+        if (line && line + 1 + t.size() > 60) {
+            listed += "\n";
+            line = 0;
+        } else if (line) {
+            listed += " ";
+            line++;
+        }
+        listed += t;
+        line += t.size();
+        shown++;
+    }
+    if (shown < known.size())
+        listed += "\n(and " + std::to_string(known.size() - shown) +
+                  " more)";
+    if (!add) prompt += "\n\nCurrent tags:\n" + wxString::FromUTF8(listed);
+
+    wxTextEntryDialog dlg(this, prompt, add ? "Add Tag" : "Remove Tag",
+                          wxEmptyString, wxOK | wxCANCEL);
+    dlg.SetSize(FromDIP(wxSize(400, -1)));
+    dlg.CentreOnParent();
+    // The dialog's text control is its only wxTextCtrl child; wx
+    // offers no accessor for it.
+    for (wxWindow *w : dlg.GetChildren())
+        if (auto *tc = wxDynamicCast(w, wxTextCtrl))
+            tc->AutoComplete(choices);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    std::vector<std::string> tags;
+    std::string in = dlg.GetValue().utf8_string();
+    for (size_t i = 0; i < in.size();) {
+        while (i < in.size() && std::isspace((unsigned char)in[i])) i++;
+        size_t start = i;
+        while (i < in.size() && !std::isspace((unsigned char)in[i])) i++;
+        if (i > start) tags.push_back(in.substr(start, i - start));
+    }
+    std::sort(tags.begin(), tags.end());
+    tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+    if (tags.empty()) return;
+
+    rows.clear();
+    for (size_t i = 0; i < app_->entries.size(); i++) {
+        const Entry &e = app_->entries[i];
+        if (keys.count({e.namespace_, e.id})) rows.push_back((long)i);
+    }
+
+    // In-memory tags decide what to write, as in strip_unread, so the
+    // DB sees only entries that actually change.
+    std::vector<const Entry *> changed;
+    for (long i : rows) {
+        Entry &e = app_->entries[(size_t)i];
+        bool any = false;
+        for (auto &t : tags) {
+            auto it = std::find(e.tags.begin(), e.tags.end(), t);
+            if (add && it == e.tags.end()) {
+                e.tags.push_back(t);
+                any = true;
+            } else if (!add && it != e.tags.end()) {
+                e.tags.erase(it);
+                any = true;
+            }
+        }
+        if (!any) continue;
+        std::sort(e.tags.begin(), e.tags.end());
+        changed.push_back(&e);
+        // Tag colors may have changed along with unread's bold.
+        list_->refresh_row(i);
+    }
+    db_tag_entries(app_, changed, tags, add);
+
+    visual_anchor_ = -1;
+    update_status();
+    if (std::binary_search(tags.begin(), tags.end(), "unread"))
+        refresh_feed_counts();
+    // Not gated on the pane: refresh_tags must also run while hidden.
+    if (detail_)
+        for (const Entry *e : changed) detail_->refresh_tags(*e);
+
+    std::string names;
+    for (auto &t : tags) {
+        if (!names.empty()) names += " ";
+        names += t;
+    }
+    size_t n = changed.size();
+    std::string msg = std::string(add ? "Added " : "Removed ") + names +
+                      (add ? " to " : " from ") + std::to_string(n) +
+                      (n == 1 ? " entry" : " entries");
+    flash_status(wxString::FromUTF8(msg));
 }
 
 void MainFrame::action_open_in_browser()

@@ -232,8 +232,10 @@ void EntryDetail::set_subtitle(const Entry &e)
 
 void EntryDetail::refresh_tags(const Entry &e)
 {
-    if (shown_ && e.namespace_ == shown_ns_ && e.id == shown_id_)
+    if (shown_ && e.namespace_ == shown_ns_ && e.id == shown_id_) {
         set_subtitle(e);
+        Layout();  // a longer tag list may need the label to rewrap
+    }
 }
 
 void EntryDetail::relayout()

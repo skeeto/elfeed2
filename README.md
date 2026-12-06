@@ -224,6 +224,7 @@ feed also moves focus to the entry list.
 | `y`         | Copy entry link to clipboard             |
 | `u`         | Mark unread (advances cursor)            |
 | `r`         | Mark read (advances cursor)              |
+| `+` / `-`   | Add / remove tags (prompts)              |
 | `Ctrl+L`    | Re-apply filter (re-query)               |
 | `v`         | Toggle visual selection                  |
 | `Ctrl+A`    | Select all entries                       |
@@ -236,13 +237,19 @@ feed also moves focus to the entry list.
 
 Visual selection (`v`) anchors at the focused row; subsequent `j`, `k`,
 `g`, `G` extend the selection from the anchor to the new cursor. Any
-row-acting key (`u`, `r`, `b`, `y`, `d`) runs against the whole range and
-then exits visual mode; `Escape` or `v` again also exits.
+row-acting key (`u`, `r`, `+`, `-`, `b`, `y`, `d`) runs against the
+whole range and then exits visual mode; `Escape` or `v` again also
+exits.
 
 `Enter` or double-clicking a row marks that one entry read without
 moving the cursor, like classic Elfeed's `RET`; merely selecting a row
 leaves it unread. With the preview pane hidden, focus stays in the
 listing.
+
+`+` and `-` prompt for one or more space-separated tags and add them
+to, or remove them from, the selected entries; the same actions are in
+the entry's right-click menu. Favorites are just a tag: press `+` and
+enter `star`, then bind a key to the starred view with `preset S +star`.
 
 A number typed before `j` or `k` moves that many rows (`5j`), and
 before `g` or `G` jumps to that row (`20G`). The pending count shows in
@@ -270,6 +277,7 @@ that digit away from counting.
 | `y`            | Copy link to clipboard                   |
 | `d`            | Download enclosure, else link via yt-dlp |
 | `r` / `u`      | Mark read / unread (advances)            |
+| `+` / `-`      | Add / remove tags (prompts)              |
 
 Any entry the reader moves to is marked read, whether by `n`/`p` or by
 the advance after `b`, `d`, `r` or `u`, since it's now on screen being

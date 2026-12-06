@@ -153,6 +153,10 @@ private:
     // ---- Actions ----
     void action_mark_read();
     void action_mark_unread();
+    // Prompt for whitespace-separated tags and add them to (or with
+    // add=false, remove them from) every selected entry. The + / -
+    // keys, after the classic Elfeed bindings of the same name.
+    void action_edit_tags(bool add);
     void action_open_in_browser();
     void action_copy_link();
     void action_download();
