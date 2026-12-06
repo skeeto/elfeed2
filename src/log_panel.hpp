@@ -5,22 +5,8 @@
 #include <wx/panel.h>
 #include "elfeed.hpp"
 
-#include <string_view>
-
 class wxCheckBox;
 class LogListModel;
-
-// UTF-8 to wxString that substitutes U+FFFD for invalid bytes, where
-// wxString::FromUTF8 would return an empty string. For text that
-// comes from feeds or subprocesses unvalidated; the entry list and
-// Feeds panel use it for titles too.
-wxString lossy_utf8(std::string_view s);
-
-// wxDataViewCtrl::ClearColumns, minus a stale sort. On macOS the wx
-// data source keeps its sort descriptors, holding raw pointers to the
-// deleted columns, across ClearColumns, and every later Reset sorts
-// through them.
-void dataview_clear_columns(wxDataViewCtrl *ctrl);
 
 // Fetch/download log as a wxAUI-dockable panel. Four columns: Time,
 // Type, URL, Result. Filter checkboxes at top hide message kinds.

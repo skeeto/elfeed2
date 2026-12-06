@@ -1,5 +1,4 @@
 #include "entry_list.hpp"
-#include "log_panel.hpp"
 #include "main_frame.hpp"
 #include "util.hpp"
 

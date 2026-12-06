@@ -14,11 +14,6 @@
 #include <string_view>
 #include <unordered_set>
 
-#ifdef __WXMAC__
-#include <objc/message.h>
-#include <objc/runtime.h>
-#endif
-
 static const char *kind_name(LogKind k)
 {
     switch (k) {
@@ -28,73 +23,6 @@ static const char *kind_name(LogKind k)
     case LOG_ERROR:   return "err";
     }
     return "?";
-}
-
-// wxString::FromUTF8 is strict and returns an empty string for any
-// invalid sequence. Log lines carry unvalidated bytes (feed titles
-// in undeclared encodings, raw body prefixes in parse errors, yt-dlp
-// output, vsnprintf truncation mid-character), and one bad byte
-// would blank the whole cell or Copy. Substitute U+FFFD per invalid
-// byte instead.
-wxString lossy_utf8(std::string_view s)
-{
-    wxString w = wxString::FromUTF8(s.data(), s.size());
-    if (!w.empty() || s.empty()) return w;
-    std::string out;
-    out.reserve(s.size() + 16);
-    size_t i = 0, n = s.size();
-    while (i < n) {
-        unsigned char c = (unsigned char)s[i];
-        size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2
-                   : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
-        bool ok = len > 0 && i + len <= n;
-        uint32_t cp = len == 1 ? c : len == 2 ? (c & 0x1F)
-                    : len == 3 ? (c & 0x0F) : (c & 0x07);
-        for (size_t k = 1; ok && k < len; k++) {
-            unsigned char cc = (unsigned char)s[i + k];
-            if ((cc & 0xC0) != 0x80) ok = false;
-            cp = (cp << 6) | (cc & 0x3F);
-        }
-        // Reject overlong forms, surrogates and out-of-range values,
-        // which the strict converter would also refuse.
-        if (ok) {
-            static const uint32_t min_cp[] = {0, 0, 0x80, 0x800, 0x10000};
-            if (cp < min_cp[len] || cp > 0x10FFFF ||
-                (cp >= 0xD800 && cp <= 0xDFFF))
-                ok = false;
-        }
-        if (ok) {
-            out.append(s.data() + i, len);
-            i += len;
-        } else {
-            out += "\xEF\xBF\xBD";
-            i++;
-        }
-    }
-    return wxString::FromUTF8(out);
-}
-
-void dataview_clear_columns(wxDataViewCtrl *ctrl)
-{
-#ifdef __WXMAC__
-    // Emptying the outline view's descriptors is the only path to the
-    // data source's copy (UnsetAsSortKey only touches the column).
-    // The resulting COLUMN_SORTED event carries a NULL column and
-    // means nothing to the panels, whose sort is about to be rebuilt
-    // or reset anyway, so keep it from reaching their on_sort.
-    if (id scroll = (id)ctrl->GetHandle()) {
-        auto send = (id (*)(id, SEL))objc_msgSend;
-        id outline = send(scroll, sel_registerName("documentView"));
-        id empty = send((id)objc_getClass("NSArray"),
-                        sel_registerName("array"));
-        if (outline && empty) {
-            wxEventBlocker block(ctrl, wxEVT_DATAVIEW_COLUMN_SORTED);
-            ((void (*)(id, SEL, id))objc_msgSend)(
-                outline, sel_registerName("setSortDescriptors:"), empty);
-        }
-    }
-#endif
-    ctrl->ClearColumns();
 }
 
 class LogListModel : public wxDataViewVirtualListModel {

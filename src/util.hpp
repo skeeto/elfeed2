@@ -8,8 +8,10 @@
 
 #include <functional>
 #include <string>
+#include <string_view>
 
 class wxDataViewCtrl;
+class wxString;
 
 // ---- User agent ----
 
@@ -58,7 +60,20 @@ std::string user_config_dir();
 // The user's home directory (e.g. for `~` expansion in config paths).
 std::string user_home_dir();
 
+// ---- Text decoding ----
+
+// UTF-8 to wxString that substitutes U+FFFD for invalid bytes, where
+// wxString::FromUTF8 would return an empty string. For text that
+// comes from feeds or subprocesses unvalidated: titles, log lines.
+wxString lossy_utf8(std::string_view s);
+
 // ---- wxDataViewCtrl column persistence ----
+
+// wxDataViewCtrl::ClearColumns, minus a stale sort. On macOS the wx
+// data source keeps its sort descriptors, holding raw pointers to the
+// deleted columns, across ClearColumns, and every later Reset sorts
+// through them.
+void dataview_clear_columns(wxDataViewCtrl *ctrl);
 
 // Serialize each column's title, current width, and hidden state into
 // a single string. Entries appear in display-position order (which

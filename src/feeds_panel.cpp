@@ -1,5 +1,4 @@
 #include "feeds_panel.hpp"
-#include "log_panel.hpp"
 #include "main_frame.hpp"
 #include "util.hpp"
 

@@ -523,7 +523,7 @@ void DownloadsPanel::append_column(const wxString &title)
 
 void DownloadsPanel::build_columns(const std::vector<std::string> &order)
 {
-    list_->ClearColumns();
+    dataview_clear_columns(list_);
     for (const auto &t :
          dataview_merge_column_order(order, default_order_)) {
         append_column(wxString::FromUTF8(t));
