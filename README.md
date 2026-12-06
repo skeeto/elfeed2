@@ -220,7 +220,7 @@ Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
 | `Ctrl+A`    | Select all entries                       |
 | `s` / `/`   | Edit filter                              |
 | `f`         | Fetch all feeds                          |
-| `d`         | Download enclosure                       |
+| `d`         | Download enclosure, else link via yt-dlp |
 | `D`         | Toggle Downloads panel                   |
 | `l`         | Toggle Log panel                         |
 | `Escape`    | Clear selection                          |
@@ -241,15 +241,15 @@ then exits visual mode; `Escape` or `v` again also exits.
 
 ### Entry detail keys
 
-| Key            | Action                        |
-|----------------|-------------------------------|
-| `q` / `Escape` | Return to listing             |
-| `j` / `k`      | Scroll body down / up         |
-| `n` / `p`      | Next / previous entry         |
-| `b`            | Open link in browser          |
-| `y`            | Copy link to clipboard        |
-| `d`            | Download enclosure            |
-| `r` / `u`      | Mark read / unread (advances) |
+| Key            | Action                                   |
+|----------------|------------------------------------------|
+| `q` / `Escape` | Return to listing                        |
+| `j` / `k`      | Scroll body down / up                    |
+| `n` / `p`      | Next / previous entry                    |
+| `b`            | Open link in browser                     |
+| `y`            | Copy link to clipboard                   |
+| `d`            | Download enclosure, else link via yt-dlp |
+| `r` / `u`      | Mark read / unread (advances)            |
 
 ### Download manager
 

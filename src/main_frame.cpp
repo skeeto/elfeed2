@@ -1027,19 +1027,6 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
             detail_->show_entry(&app_->entries[(size_t)p]);
     }
 
-    auto sel = list_->selection();
-    // Enclosure data is deferred during the listing query, so we
-    // need to pull it for the selected rows before we can gate the
-    // "Download Enclosure" menu item on any_enclosure.
-    bool any_enclosure = false;
-    for (long i : sel) {
-        if (i >= 0 && (size_t)i < app_->entries.size()) {
-            Entry &e = app_->entries[(size_t)i];
-            db_entry_load_details(app_, e);
-            if (!e.enclosures.empty()) { any_enclosure = true; break; }
-        }
-    }
-
     enum {
         ID_Browser = wxID_HIGHEST + 1,
         ID_CopyLink,
@@ -1060,8 +1047,9 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
     menu.AppendSeparator();
     menu.Append(ID_MarkRead,   "Mark as &Read\tr");
     menu.Append(ID_MarkUnread, "Mark as &Unread\tu");
-    if (any_enclosure)
-        menu.Append(ID_Download, "&Download Enclosure\td");
+    // Offered unconditionally: entries without an enclosure go to
+    // yt-dlp, so "Enclosure" would undersell what 'd' does.
+    menu.Append(ID_Download,   "&Download\td");
     menu.AppendSeparator();
     menu.Append(ID_FilterFeed, "&Filter to This Feed");
 
@@ -1489,6 +1477,11 @@ void MainFrame::action_copy_link()
 void MainFrame::action_download()
 {
     auto sel = list_->selection();
+    // The Downloads pane is often hidden, so without a status message
+    // 'd' looks like it only marks the entry read (discussion #1).
+    // Track enough to say what actually happened.
+    int queued = 0;
+    wxString what;
     for (long i : sel) {
         if (i < 0 || (size_t)i >= app_->entries.size()) continue;
         Entry &e = app_->entries[(size_t)i];
@@ -1517,10 +1510,18 @@ void MainFrame::action_download()
             make_directory(dir);
             std::string path = disambiguate_path(dir, base, ext);
             download_enqueue_http(app_, enc.url, e.title, path);
+            size_t slash = path.find_last_of("/\\");
+            what = "Downloading ";
+            what += wxString::FromUTF8(slash == std::string::npos
+                                           ? path
+                                           : path.substr(slash + 1));
         } else {
             // No enclosure — hand off to yt-dlp as before.
             download_enqueue(app_, e.link, e.title, /*is_video=*/true);
+            what = "Sent to yt-dlp: ";
+            what += wxString::FromUTF8(e.title.empty() ? e.link : e.title);
         }
+        queued++;
         strip_unread(e, app_);
         list_->refresh_row(i);
     }
@@ -1529,6 +1530,11 @@ void MainFrame::action_download()
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
+    // After update_status, which would otherwise overwrite the flash.
+    if (queued == 1)
+        flash_status(what);
+    else if (queued > 1)
+        flash_status(wxString::Format("Queued %d downloads", queued));
 }
 
 namespace {
