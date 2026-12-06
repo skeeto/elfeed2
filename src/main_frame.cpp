@@ -1652,15 +1652,21 @@ void MainFrame::do_import_classic()
     if (pane_shown("activity") && activity_) activity_->refresh();
     update_status();
 
-    wxMessageBox(
-        wxString::Format(
-            "Imported %d feeds and %d entries.%s",
-            stats.feeds_imported, stats.entries_imported,
-            stats.entries_skipped > 0
-                ? wxString::Format("\n(Skipped %d malformed entries.)",
-                                   stats.entries_skipped)
-                : wxString()),
-        "Import Complete", wxOK | wxICON_INFORMATION, this);
+    // entries_imported counts entries that were already here, so say
+    // how many of them only had tags merged; a re-import would
+    // otherwise look like it added the whole index again.
+    wxString msg = wxString::Format("Imported %d feeds and %d entries.",
+                                    stats.feeds_imported,
+                                    stats.entries_imported);
+    if (stats.entries_existing > 0)
+        msg += wxString::Format(
+            "\n(%d were already in the database; their tags were merged.)",
+            stats.entries_existing);
+    if (stats.entries_skipped > 0)
+        msg += wxString::Format(
+            "\n(Skipped %d malformed or feedless entries.)",
+            stats.entries_skipped);
+    wxMessageBox(msg, "Import Complete", wxOK | wxICON_INFORMATION, this);
 }
 
 void MainFrame::on_reclaim_space(wxCommandEvent &)
