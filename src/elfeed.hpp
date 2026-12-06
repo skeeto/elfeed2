@@ -89,6 +89,11 @@ struct Filter {
     std::vector<std::string> matches;
     std::vector<std::string> not_matches;
     std::vector<std::string> feeds;
+    // `==` terms: a feed URL, scheme optional, compared exactly. A
+    // Feeds panel pick writes one, since `=` substrings also catch
+    // sibling feeds (example.com/feed vs example.com/feed/podcast).
+    // ORed with `feeds`.
+    std::vector<std::string> exact_feeds;
     std::vector<std::string> not_feeds;
     int limit = 0;
 };
@@ -526,12 +531,16 @@ Filter filter_parse(const std::string &expr);
 // The earliest (or with `before`, latest) entry date a bound allows,
 // as of `now`. Only meaningful for a non-zero bound.
 double filter_cutoff(const Filter &f, bool before, double now);
-// The `=` term that selects `feed_url`: the URL minus its scheme.
+// The `==` term (after the prefix) that selects `feed_url`: the URL
+// minus its scheme.
 std::string filter_feed_term(const std::string &feed_url);
-// `expr` with every `=` token, and every `+tag` token whose tag is in
-// `categories`, removed and `token` (e.g. "=feed" or "+tag") appended
-// (nothing appended when `token` is empty). Other tokens keep their
-// order. Rewrites the filter for a Feeds panel pick.
+// Whether `feed_url` is what the `==` term `term` names.
+bool filter_feed_term_matches(const std::string &feed_url,
+                              const std::string &term);
+// `expr` with every `=` and `==` token, and every `+tag` token whose
+// tag is in `categories`, removed and `token` (e.g. "==feed" or
+// "+tag") appended (nothing appended when `token` is empty). Other
+// tokens keep their order. Rewrites the filter for a Feeds panel pick.
 std::string filter_replace_scope(const std::string &expr,
                                  const std::vector<std::string> &categories,
                                  const std::string &token);

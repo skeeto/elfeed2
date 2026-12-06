@@ -144,6 +144,7 @@ Filter filter_parse(const std::string &expr)
         // user types it. Taken as an empty pattern, "!" or "~" matches
         // everything and so hides every row, and "+" demands tag "".
         if (tok.size() == 1 && std::strchr("+-=~!", tok[0])) continue;
+        if (tok == "==") continue;
 
         switch (tok[0]) {
         case '+':
@@ -180,7 +181,12 @@ Filter filter_parse(const std::string &expr)
             f.limit = atoi(tok.c_str() + 1);
             break;
         case '=':
-            f.feeds.push_back(tok.substr(1));
+            // No URL starts with "=", so a doubled prefix can't be a
+            // substring term someone meant.
+            if (tok[1] == '=')
+                f.exact_feeds.push_back(tok.substr(2));
+            else
+                f.feeds.push_back(tok.substr(1));
             break;
         case '~':
             f.not_feeds.push_back(tok.substr(1));
@@ -199,14 +205,23 @@ Filter filter_parse(const std::string &expr)
 
 std::string filter_feed_term(const std::string &feed_url)
 {
-    // Drop the "scheme://" prefix so the filter reads =example.com/...
-    // rather than =https://example.com/... — shorter, friendlier, and
+    // Drop the "scheme://" prefix so the filter reads ==example.com/...
+    // rather than ==https://example.com/... — shorter, friendlier, and
     // in the rare case a user has otherwise-identical http and https
-    // feeds they can just retype the scheme manually.
+    // feeds they can retype the scheme to tell them apart.
     std::string tail = feed_url;
     size_t sep = tail.find("://");
     if (sep != std::string::npos) tail.erase(0, sep + 3);
     return tail;
+}
+
+bool filter_feed_term_matches(const std::string &feed_url,
+                              const std::string &term)
+{
+    if (feed_url == term) return true;
+    size_t sep = feed_url.find("://");
+    return sep != std::string::npos &&
+           feed_url.compare(sep + 3, std::string::npos, term) == 0;
 }
 
 std::string filter_replace_scope(const std::string &expr,
@@ -214,7 +229,9 @@ std::string filter_replace_scope(const std::string &expr,
                                  const std::string &token)
 {
     // Tokenize exactly as filter_parse does (no quoting) so what
-    // counts as an `=` or `+` token here is what the parser saw.
+    // counts as an `=` or `+` token here is what the parser saw. Both
+    // feed forms go: a typed `=` substring alongside the new pick
+    // would OR in other feeds.
     std::string out;
     size_t pos = 0;
     while (pos < expr.size()) {

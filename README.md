@@ -295,21 +295,23 @@ return to the list. Tokens are space-separated:
 | `@`    | Age range                          | `@1-year-ago--1-week` |
 | `#`    | Limit result count                 | `#50`                 |
 | `=`    | Feed URL or title contains         | `=example.com`        |
+| `==`   | Exactly this feed                  | `==example.com/feed/` |
 | `~`    | Feed URL or title must not contain | `~spam.example`       |
 | `!`    | Must not match                     | `!sponsor`            |
 | (bare) | Must match                         | `linux`               |
 
 `=` and `~` ignore case and match substrings, not regular
-expressions, since feed URLs are full of regex metacharacters. A bare
-term that is a plain word (letters, digits and `_`) matches a whole
-word in the entry's title, link or content. Any other bare term is a
-case-insensitive regular expression over the title and link. A `!`
-term hides entries whose title or link it matches, ignoring case: a
-substring for a plain word (`!sponsor` also hides "Sponsored"), a
-regular expression otherwise. It never looks at the content. A
-regular expression sees only the first 512 bytes of the title and of
-the link, so a pattern like `\w+ing` can't stall the list on a feed
-with enormous titles.
+expressions, since feed URLs are full of regex metacharacters. `==`
+names one feed by its URL, exactly, with the `scheme://` optional;
+`=` and `==` terms OR together. A bare term that is a plain word
+(letters, digits and `_`) matches a whole word in the entry's title,
+link or content. Any other bare term is a case-insensitive regular
+expression over the title and link. A `!` term hides entries whose
+title or link it matches, ignoring case: a substring for a plain word
+(`!sponsor` also hides "Sponsored"), a regular expression otherwise.
+It never looks at the content. A regular expression sees only the
+first 512 bytes of the title and of the link, so a pattern like
+`\w+ing` can't stall the list on a feed with enormous titles.
 
 Age units: `year`/`y`, `month`/`mo`/`M`, `week`/`w`, `day`/`d`,
 `hour`/`h`, `min`/`m`, `sec`/`s`. Suffixes like `-ago` and `-old` are
@@ -318,14 +320,16 @@ midnight: `@2024-01-01` is everything since New Year's Day 2024, and
 `@2024-01-01--2024-07-01` the first half of that year.
 
 Selecting a feed in the Feeds panel (click or arrow keys), or the
-entry context menu's "Filter to This Feed", replaces the `=` terms, so
-`@6-months-ago +unread` becomes
-`@6-months-ago +unread =example.com/feed/`. Selecting a category header
-instead swaps in its tag, `@6-months-ago +unread +blog`. Both kinds of
-pick also drop any category `+tag` (a tag that is some feed's first
-tag), grouped or not, since categories don't combine; other terms stay
-as they are. The panel's pinned *(all feeds)* row removes both.
-Double-click or Enter on a feed also moves focus to the entry list.
+entry context menu's "Filter to This Feed", replaces the `=` and `==`
+terms with a `==` term, so `@6-months-ago +unread` becomes
+`@6-months-ago +unread ==example.com/feed/`. Being exact, it leaves
+out `example.com/feed/podcast/`, which `=example.com/feed/` would
+include. Selecting a category header instead swaps in its tag,
+`@6-months-ago +unread +blog`. Both kinds of pick also drop any
+category `+tag` (a tag that is some feed's first tag), grouped or not,
+since categories don't combine; other terms stay as they are. The
+panel's pinned *(all feeds)* row removes both. Double-click or Enter
+on a feed also moves focus to the entry list.
 
 ### Listing keys
 

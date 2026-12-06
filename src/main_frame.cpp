@@ -1123,7 +1123,7 @@ void MainFrame::set_filter_to_feed(const std::string &feed_url)
     // goes too: the feed is the narrower pick, and keeping +news
     // while picking a feed from another category would match nothing.
     std::string token =
-        feed_url.empty() ? "" : "=" + filter_feed_term(feed_url);
+        feed_url.empty() ? "" : "==" + filter_feed_term(feed_url);
     std::string cur = filter_->GetValue().utf8_string();
     std::string text = filter_replace_scope(
         cur, feeds_ ? feeds_->categories() : std::vector<std::string>{},

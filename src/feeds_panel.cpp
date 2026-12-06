@@ -861,11 +861,15 @@ void FeedsPanel::on_selection_changed(wxDataViewEvent &)
 void FeedsPanel::sync_selection()
 {
     Quiet q(quiet_);
-    const std::vector<std::string> &terms = app_->current_filter.feeds;
+    // Only an exact `==` term highlights a feed: a typed `=` substring
+    // may list several feeds, and highlighting one of them would claim
+    // the list is that feed's.
+    const Filter &f = app_->current_filter;
+    const std::vector<std::string> &terms = f.exact_feeds;
     long target = -1;
-    if (terms.empty()) {
+    if (terms.empty() && f.feeds.empty()) {
         std::vector<const std::string *> cats;
-        for (auto &t : app_->current_filter.must_have)
+        for (auto &t : f.must_have)
             if (std::binary_search(categories_.begin(), categories_.end(),
                                    t))
                 cats.push_back(&t);
@@ -879,11 +883,10 @@ void FeedsPanel::sync_selection()
                 }
             }
         }
-    } else if (terms.size() == 1) {
+    } else if (terms.size() == 1 && f.feeds.empty()) {
         for (size_t i = 0; i < rows_.size(); i++) {
-            // Headers have an empty url, which a bare "=" would match.
             if (!rows_[i].all && !rows_[i].header &&
-                ci_compare(filter_feed_term(rows_[i].url), terms[0]) == 0) {
+                filter_feed_term_matches(rows_[i].url, terms[0])) {
                 target = (long)i;
                 break;
             }

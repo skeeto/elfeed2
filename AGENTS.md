@@ -56,9 +56,10 @@ real publishers for testing.
   wxDataViewProgressRenderer per row.
 - **`src/db.cpp`** — all SQLite. Schema lives in `schema_sql` at top.
 - **`src/feed.cpp`** — pugixml parser for Atom/RSS/RDF.
-- **`src/filter.cpp`** — filter DSL (`+tag -tag @age =feed ~feed
-  !title #limit bareTitle`). `=` and `~` are case-insensitive
-  substring (not regex — explicit choice).
+- **`src/filter.cpp`** — filter DSL (`+tag -tag @age =feed ==feed
+  ~feed !title #limit bareTitle`). `=` and `~` are case-insensitive
+  substring (not regex — explicit choice); `==` is the exact feed
+  URL that Feeds panel picks write.
 - **`src/fetch.cpp`** — fetch worker pool, posts results to inbox.
 - **`src/download.cpp`** — download manager. Subprocess (yt-dlp /
   curl via wxProcess) AND HTTP-direct (cpp-httplib via std::thread)

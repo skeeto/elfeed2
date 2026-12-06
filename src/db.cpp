@@ -969,20 +969,30 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         if (!p.empty()) regex_not_matches.push_back(p);
     bool use_fts = !fts_match.empty();
 
-    // Resolve = patterns to feed URLs up front, with the same
-    // URL-or-title test the per-row check below uses, so a narrow
-    // pattern (clicking a feed in the Feeds panel) reads only that
-    // feed's entries instead of every entry in the date range. The
-    // feed table, not app->feed_titles, supplies the URLs: untitled
-    // feeds are absent from the latter, and the foreign key on
-    // entry.feed_url guarantees every entry's feed is in the former.
+    // Resolve = and == terms to feed URLs up front, with the same
+    // test the per-row check below uses, so a narrow term (the `==`
+    // a Feeds panel pick writes) reads only that feed's entries
+    // instead of every entry in the date range. The feed table, not
+    // app->feed_titles, supplies the URLs: untitled feeds are absent
+    // from the latter, and the foreign key on entry.feed_url
+    // guarantees every entry's feed is in the former.
     auto find_feed_title = [&](const std::string &url) -> std::string {
         auto it = app->feed_titles.find(url);
         return it != app->feed_titles.end() ? it->second : std::string{};
     };
+    // `==` terms name a feed exactly (by URL, not title), and OR with
+    // the `=` substrings.
+    auto feed_hit = [&](const std::string &url, const std::string &title) {
+        for (auto &term : filter.exact_feeds)
+            if (filter_feed_term_matches(url, term)) return true;
+        for (auto &pat : filter.feeds)
+            if (icontains(url, pat) || icontains(title, pat)) return true;
+        return false;
+    };
+    bool feed_terms = !filter.feeds.empty() || !filter.exact_feeds.empty();
     std::vector<std::string> feed_in;
     bool feeds_in_sql = false;
-    if (!filter.feeds.empty()) {
+    if (feed_terms) {
         Stmt fstmt;
         if (sqlite3_prepare_v2(app->db, "SELECT url FROM feed", -1,
                                &fstmt.p, nullptr) == SQLITE_OK) {
@@ -991,13 +1001,8 @@ void db_query_entries(Elfeed *app, const Filter &filter,
                 auto *u = (const char *)sqlite3_column_text(fstmt, 0);
                 if (!u) continue;
                 std::string url = u;
-                std::string title = find_feed_title(url);
-                for (auto &pat : filter.feeds) {
-                    if (icontains(url, pat) || icontains(title, pat)) {
-                        feed_in.push_back(std::move(url));
-                        break;
-                    }
-                }
+                if (feed_hit(url, find_feed_title(url)))
+                    feed_in.push_back(std::move(url));
                 if (feed_in.size() > max_feed_in) break;
             }
             feeds_in_sql = (rc == SQLITE_ROW || rc == SQLITE_DONE) &&
@@ -1163,7 +1168,7 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // matched further down.
     bool post_filter = !regex_matches.empty() ||
                        !regex_not_matches.empty() ||
-                       (!filter.feeds.empty() && !feeds_in_sql) ||
+                       (feed_terms && !feeds_in_sql) ||
                        !filter.not_feeds.empty();
     bool sorts = use_fts || drive_tag ||
                  (feeds_in_sql && feed_in.size() > 1);
@@ -1324,18 +1329,9 @@ void db_query_entries(Elfeed *app, const Filter &filter,
 
         // Feed URL/title match (= prefix), unless the SQL already
         // restricted the rows to exactly the matching feeds.
-        if (keep && !filter.feeds.empty() && !feeds_in_sql) {
-            bool any_match = false;
-            std::string feed_title = find_feed_title(e.feed_url);
-            for (auto &pat : filter.feeds) {
-                if (icontains(e.feed_url, pat) ||
-                    icontains(feed_title, pat)) {
-                    any_match = true;
-                    break;
-                }
-            }
-            if (!any_match) keep = false;
-        }
+        if (keep && feed_terms && !feeds_in_sql &&
+            !feed_hit(e.feed_url, find_feed_title(e.feed_url)))
+            keep = false;
 
         // Feed URL/title NOT match (~ prefix)
         if (keep && !filter.not_feeds.empty()) {

@@ -29,6 +29,7 @@ yt-dlp-arg           --embed-metadata
 #                                  @2024-01-01)
 #   @a--b   between two ages      (e.g. @1-year-ago--1-week)
 #   =text   feed URL or title contains
+#   ==url   exactly this feed, scheme optional (Feeds panel picks)
 #   ~text   feed URL or title must NOT contain
 #   word    plain word (letters, digits, _): whole word in title,
 #           link or content
