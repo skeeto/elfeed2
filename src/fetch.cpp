@@ -343,9 +343,26 @@ bool fetch_process_results(Elfeed *app)
                    r.url.c_str(), r.status_code, r.body.size());
 
         auto parsed = parse_feed(r.url, r.body);
+        // A body that isn't a feed (malformed XML, an HTML or XHTML
+        // page served with 200) is a failure like any HTTP error.
+        // Return before the title, validators or canonical_url are
+        // touched: stored validators would make every later fetch a
+        // 304 and pin the broken state until the server's copy
+        // changed.
+        if (!parsed.error.empty()) {
+            elfeed_log(app, LOG_ERROR, "%s: %s", r.url.c_str(),
+                       parsed.error.c_str());
+            feed->failures++;
+            db_update_feed(app, *feed);
+            continue;
+        }
         elfeed_log(app, LOG_INFO, "%s: parsed \"%s\" (%zu entries)",
                    r.url.c_str(), parsed.feed_title.c_str(),
                    parsed.entries.size());
+        if (parsed.truncated)
+            elfeed_log(app, LOG_ERROR,
+                       "%s: more than %zu entries, the rest were dropped",
+                       r.url.c_str(), parsed.entries.size());
 
         RuleErrors rule_errors;
         {

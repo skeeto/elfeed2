@@ -1184,11 +1184,11 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
                                         pugi::parse_ws_pcdata,
                                         encoding);
     if (!parse_result) {
-        // Expose the pugixml failure as a "parse_error" pseudo-title so
-        // it shows up in the fetch log instead of silently giving 0
-        // entries. Common causes: gzip-compressed body (Accept-Encoding
-        // surprise), HTML error page despite a 200 OK, or malformed
-        // XML. Include a short prefix of the body for quick diagnosis.
+        // Report the pugixml failure so the fetch log shows it instead
+        // of a silent 0 entries. Common causes: gzip-compressed body
+        // (Accept-Encoding surprise), HTML error page despite a 200
+        // OK, or malformed XML. Include a short prefix of the body for
+        // quick diagnosis.
         std::string prefix = xml_body.substr(
             0, std::min<size_t>(32, xml_body.size()));
         // Replace unprintable bytes with '.', including everything
@@ -1196,12 +1196,9 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
         // would make the string invalid UTF-8, which displays as blank.
         for (auto &c : prefix)
             if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7E) c = '.';
-        // The pseudo-title stays until the fetcher reports result.error
-        // itself; until then the title is its only route to the log.
         result.error = std::string("parse_error: ") +
                        parse_result.description() +
                        " [body: " + prefix + "]";
-        result.feed_title = result.error;
         return result;
     }
 
