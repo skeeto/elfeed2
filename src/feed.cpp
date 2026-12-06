@@ -956,7 +956,10 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
     if (strip_ns(root.name()) != "rss")
         rss = find_child(root, "rss");
     auto channel = find_child(rss ? rss : root, "channel");
-    if (!channel) return;
+    if (!channel) {
+        result.error = "not a feed: <rss> has no <channel>";
+        return;
+    }
 
     // RSS titles have no explicit type attribute; some publishers
     // embed HTML, some don't. html_strip leaves plain text alone
@@ -1043,6 +1046,11 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
             elfeed_cleanup(html_strip(child_text(channel, "title")));
 
     std::string ns = url_to_namespace(url);
+
+    // RSS 1.0 items are siblings of the channel, so a document missing
+    // only the channel still has entries worth keeping.
+    if (!channel && !find_child(rdf, "item"))
+        result.error = "not a feed: <RDF> has no <channel> or <item>";
 
     for (auto item : find_children(rdf, "item")) {
         if (result.entries.size() >= max_entries) break;
@@ -1179,20 +1187,34 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
         // would make the string invalid UTF-8, which displays as blank.
         for (auto &c : prefix)
             if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7E) c = '.';
-        result.feed_title = std::string("parse_error: ") +
-                            parse_result.description() +
-                            " [body: " + prefix + "]";
+        // The pseudo-title stays until the fetcher reports result.error
+        // itself; until then the title is its only route to the log.
+        result.error = std::string("parse_error: ") +
+                       parse_result.description() +
+                       " [body: " + prefix + "]";
+        result.feed_title = result.error;
         return result;
     }
 
     auto root = doc.document_element();
-    if (!root) return result;
+    if (!root) {
+        result.error = "not a feed: no root element";
+        return result;
+    }
 
     switch (detect_feed_type(root)) {
     case FeedType::ATOM: parse_atom(url, root, result); break;
     case FeedType::RSS2: parse_rss2(url, root, result); break;
     case FeedType::RSS1: parse_rss1(url, root, result); break;
-    case FeedType::UNKNOWN: break;
+    case FeedType::UNKNOWN: {
+        // Root name only, mapped to printable ASCII like the body
+        // prefix above, so the message is always valid UTF-8.
+        std::string name = std::string(root.name()).substr(0, 32);
+        for (auto &c : name)
+            if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7E) c = '.';
+        result.error = "not a feed: root element <" + name + ">";
+        break;
+    }
     }
 
     sanitize_result(result);

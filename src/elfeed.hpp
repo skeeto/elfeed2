@@ -431,6 +431,13 @@ struct FeedParseResult {
     std::string feed_title;
     std::string feed_author;
     std::vector<Entry> entries;
+    // Non-empty when the body is not a usable feed: malformed XML, or
+    // well-formed XML that isn't Atom/RSS (a "blog moved" XHTML page,
+    // an XML error document, OPML). The fetcher should treat this like
+    // an HTTP error rather than a successful fetch with zero entries,
+    // and not store the validators, or later 304s pin the bad state.
+    // An empty <feed/> or channel is a valid feed and leaves it empty.
+    std::string error;
 };
 FeedParseResult parse_feed(const std::string &url, const std::string &xml_body);
 
