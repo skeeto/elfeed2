@@ -384,7 +384,7 @@ static bool is_web_url(const std::string &s)
 }
 
 // Compute namespace from URL (hostname)
-static std::string url_to_namespace(const std::string &url)
+std::string url_to_namespace(const std::string &url)
 {
     std::string host = url_host(url);
     return host.empty() ? url : host;

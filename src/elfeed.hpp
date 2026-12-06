@@ -503,6 +503,9 @@ struct FeedParseResult {
 // was really served from after redirects (empty: same as `url`).
 FeedParseResult parse_feed(const std::string &url, const std::string &base_url,
                            const std::string &xml_body);
+// The entry namespace parse_feed gives entries of the feed at `url`:
+// its host, or the whole URL when it has none.
+std::string url_to_namespace(const std::string &url);
 
 // HTML
 std::string html_strip(const std::string &html);

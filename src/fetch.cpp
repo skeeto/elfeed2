@@ -246,19 +246,6 @@ static void apply_tag_rules(Entry &entry, const std::vector<TagRule> &rules,
     }
 }
 
-// Must match url_host in feed.cpp, which derives the entry namespace.
-static std::string entry_namespace_host(const std::string &url)
-{
-    auto start = url.find("://");
-    if (start == std::string::npos) return url;
-    start += 3;
-    auto end = url.find('/', start);
-    if (end == std::string::npos) end = url.size();
-    auto colon = url.find(':', start);
-    if (colon != std::string::npos && colon < end) end = colon;
-    return url.substr(start, end - start);
-}
-
 // Case-insensitive, as schemes are (RFC 3986 3.1).
 static bool has_scheme(const std::string &url, const char *scheme)
 {
@@ -434,8 +421,8 @@ bool fetch_process_results(Elfeed *app)
                 // Entries are keyed by the configured URL's host, so
                 // following the advice across hosts would re-add every
                 // item still in the feed as a new, unread duplicate.
-                bool same_ns = entry_namespace_host(r.url) ==
-                               entry_namespace_host(r.final_url);
+                bool same_ns = url_to_namespace(r.url) ==
+                               url_to_namespace(r.final_url);
                 // POSIX follows an https to http redirect (WinHTTP is
                 // told to as well), but recommending the cleartext
                 // URL for the config would be bad advice.
