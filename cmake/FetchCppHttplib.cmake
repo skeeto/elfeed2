@@ -62,14 +62,18 @@ endif()
 # real-world feed servers send gzipped content regardless of
 # whether Accept-Encoding asked for it (Cloudflare, some nginx
 # configs). Without decompression we get gzip bytes back and
-# pugixml fails with "No document element found." With
-# CPPHTTPLIB_ZLIB_SUPPORT the header-only code auto-adds
-# Accept-Encoding: gzip, deflate and auto-decompresses the
-# response before handing us the body. ZLIB is part of the
-# base system on every platform we target (macOS, every Linux
-# distro, mingw-w64's runtime), so using the system package
-# keeps the build portable without pulling more third-party
-# source.
+# pugixml fails with "No document element found."
+# CPPHTTPLIB_ZLIB_SUPPORT gates http_posix.cpp's own
+# Content-Encoding decoding (Inflater / wants_inflate) and the
+# "Accept-Encoding: gzip, deflate" header http_fetch sends
+# explicitly. httplib's built-in decompression is deliberately
+# off (set_decompress(false)): the body goes through a receiver
+# so its size can be capped after decoding, and with a receiver
+# httplib wouldn't ask for compression anyway, nor does older
+# distro httplib at all. ZLIB is part of the base system on
+# every platform we target (macOS, every Linux distro,
+# mingw-w64's runtime), so using the system package keeps the
+# build portable without pulling more third-party source.
 find_package(ZLIB REQUIRED)
 target_link_libraries(cpp-httplib INTERFACE ZLIB::ZLIB)
 target_compile_definitions(cpp-httplib INTERFACE
