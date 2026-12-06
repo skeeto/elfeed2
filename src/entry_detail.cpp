@@ -148,17 +148,33 @@ void EntryDetail::show_entry(Entry *e)
     // programmatic Select() (macOS): without the guard, j/k would
     // render twice — once from the event handler and once from
     // move_selection's explicit sync_preview() call.
-    if (e == current_) return;
+    //
+    // Identity is namespace_/id, not the pointer: requery() refills
+    // app->entries in place, so the same entry can come back at a new
+    // address (rows inserted above it by a fetch) and a different
+    // entry can land at the old one. The pointer alone would either
+    // throw away the reading position or show stale content.
+    bool same = e ? e->namespace_ == shown_ns_ && e->id == shown_id_
+                  : !shown_;
+    if (e == current_ && same) return;
     current_ = e;
 
     if (!e) {
+        shown_ = false;
+        shown_ns_.clear();
+        shown_id_.clear();
         title_->SetLabel("(no entry selected)");
         subtitle_->SetLabel("");
         link_->Hide();
         body_->SetPage("");
+        body_->Scroll(0, 0);
         Layout();
         return;
     }
+    same = same && shown_;
+    shown_ = true;
+    shown_ns_ = e->namespace_;
+    shown_id_ = e->id;
 
     // Deferred load: the listing query skips author/enclosure
     // sub-queries for speed. Fill them in now (cheap: one-entry
@@ -198,7 +214,14 @@ void EntryDetail::show_entry(Entry *e)
         link_->Hide();
     }
 
+    // wxHtmlWindow::SetPage keeps the old scroll offset, so without
+    // the reset a new entry opens partway down, wherever the previous
+    // one was left. The same entry re-shown after a requery keeps its
+    // position, restored explicitly as relayout() does.
+    int vx = 0, vy = 0;
+    if (same) body_->GetViewStart(&vx, &vy);
     render();
+    body_->Scroll(vx, vy);
     Layout();
 }
 

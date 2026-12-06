@@ -56,6 +56,12 @@ private:
     std::string   link_url_;   // click target for link_
     wxHtmlWindow *body_ = nullptr;
     Entry        *current_ = nullptr;
+    // Identity of the entry last shown, copied rather than read
+    // through current_, which may dangle or alias another entry
+    // after app->entries is refilled.
+    bool          shown_ = false;
+    std::string   shown_ns_;
+    std::string   shown_id_;
 };
 
 #endif
