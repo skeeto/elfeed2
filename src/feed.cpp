@@ -274,34 +274,86 @@ static std::string node_text(pugi::xml_node node)
     return result;
 }
 
-static pugi::xml_node find_child(pugi::xml_node node, const char *tag);
+// Namespace URI of an element: the nearest xmlns (or xmlns:prefix)
+// declaration in scope. An undeclared prefix stands for itself, so
+// it still differs from every declared namespace.
+static std::string node_ns(pugi::xml_node node)
+{
+    const char *name = node.name();
+    const char *colon = strrchr(name, ':');
+    std::string decl = colon ? "xmlns:" + std::string(name, colon) : "xmlns";
+    for (auto n = node; n.type() == pugi::node_element; n = n.parent()) {
+        auto a = n.attribute(decl.c_str());
+        if (a) return a.value();
+    }
+    return colon ? decl : std::string();
+}
+
+// Extension elements whose local names collide with core ones that
+// matter: media:content, media:description and media:title shadow
+// the real content, description and title, and atom:link in RSS
+// shadows <link>. Elements from other foreign namespaces (dc:date,
+// content:encoded, itunes:author) are still found by local name.
+static bool is_shadowing_ns(const std::string &ns)
+{
+    return ns == "http://search.yahoo.com/mrss/" ||
+           ns == "http://search.yahoo.com/mrss" ||
+           ns == "http://www.w3.org/2005/Atom";
+}
+
+// Child elements named `tag` (namespace-stripped). Prefixes are the
+// publisher's choice, so namespaces are compared by URI: children in
+// the parent's own namespace win; failing those, any match outside
+// the shadowing namespaces. RSS 1.0 needs the fallback, since its
+// items live in a different namespace from the rdf:RDF root.
+static std::vector<pugi::xml_node> find_children(pugi::xml_node node,
+                                                  const char *tag)
+{
+    std::vector<pugi::xml_node> same, other;
+    std::string parent_ns;
+    bool have_parent_ns = false;
+    for (auto child : node.children()) {
+        if (child.type() != pugi::node_element ||
+            strip_ns(child.name()) != tag)
+            continue;
+        if (!have_parent_ns) {
+            parent_ns = node_ns(node);
+            have_parent_ns = true;
+        }
+        std::string ns = node_ns(child);
+        if (ns == parent_ns)
+            same.push_back(child);
+        else if (same.empty() && !is_shadowing_ns(ns))
+            other.push_back(child);
+    }
+    return same.empty() ? other : same;
+}
+
+// Find first child element with given tag, as find_children
+static pugi::xml_node find_child(pugi::xml_node node, const char *tag)
+{
+    std::string parent_ns;
+    bool have_parent_ns = false;
+    pugi::xml_node fallback;
+    for (auto child : node.children()) {
+        if (child.type() != pugi::node_element ||
+            strip_ns(child.name()) != tag)
+            continue;
+        if (!have_parent_ns) {
+            parent_ns = node_ns(node);
+            have_parent_ns = true;
+        }
+        std::string ns = node_ns(child);
+        if (ns == parent_ns) return child;
+        if (!fallback && !is_shadowing_ns(ns)) fallback = child;
+    }
+    return fallback;
+}
 
 // Get text content of first matching child element (namespace-stripped)
 static std::string child_text(pugi::xml_node node, const char *tag)
 {
     return node_text(find_child(node, tag));
-}
-
-// Find first child element with given tag (namespace-stripped)
-static pugi::xml_node find_child(pugi::xml_node node, const char *tag)
-{
-    for (auto child : node.children()) {
-        if (strip_ns(child.name()) == tag)
-            return child;
-    }
-    return {};
-}
-
-// Find all children with given tag
-static std::vector<pugi::xml_node> find_children(pugi::xml_node node,
-                                                  const char *tag)
-{
-    std::vector<pugi::xml_node> result;
-    for (auto child : node.children()) {
-        if (strip_ns(child.name()) == tag)
-            result.push_back(child);
-    }
-    return result;
 }
 
 // Get attribute value from node (namespace-stripped attribute search)
@@ -316,21 +368,6 @@ static std::string attr_val(pugi::xml_node node, const char *attr_name)
             return a2.value();
     }
     return {};
-}
-
-// Namespace URI of an element: the nearest xmlns (or xmlns:prefix)
-// declaration in scope. An undeclared prefix stands for itself, so
-// it still differs from every declared namespace.
-static std::string node_ns(pugi::xml_node node)
-{
-    const char *name = node.name();
-    const char *colon = strrchr(name, ':');
-    std::string decl = colon ? "xmlns:" + std::string(name, colon) : "xmlns";
-    for (auto n = node; n.type() == pugi::node_element; n = n.parent()) {
-        auto a = n.attribute(decl.c_str());
-        if (a) return a.value();
-    }
-    return colon ? decl : std::string();
 }
 
 // pugixml has already decoded entities in text and attribute values,
@@ -516,13 +553,8 @@ static std::string generate_id(const std::string &content)
 
 // --- Atom parsing ---
 
-static std::string atom_content(pugi::xml_node entry)
+static std::string atom_node_content(pugi::xml_node content_node)
 {
-    auto content_node = find_child(entry, "content");
-    if (!content_node)
-        content_node = find_child(entry, "summary");
-    if (!content_node) return {};
-
     std::string type = attr_val(content_node, "type");
     if (type == "xhtml") {
         // Unparse child elements back to markup
@@ -543,6 +575,25 @@ static std::string atom_content(pugi::xml_node entry)
         return escaped;
     }
     return text;
+}
+
+// Body of an entry, and through `used` the element it came from.
+// Like classic Elfeed, fall back to the summary when <content> yields
+// nothing, as with out-of-line <content src="..."/>, for which RFC
+// 4287 says a summary should be present.
+static std::string atom_content(pugi::xml_node entry, pugi::xml_node &used)
+{
+    for (const char *tag : {"content", "summary"}) {
+        auto node = find_child(entry, tag);
+        if (!node) continue;
+        std::string text = atom_node_content(node);
+        if (!text.empty()) {
+            used = node;
+            return text;
+        }
+    }
+    used = {};
+    return {};
 }
 
 static std::string atom_text_construct(pugi::xml_node node,
@@ -653,12 +704,10 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
 
         e.authors = atom_authors(entry_node);
 
-        e.content = rewrite_relative_urls_in_html(
-            atom_content(entry_node), entry_base);
+        pugi::xml_node content_node;
+        std::string content = atom_content(entry_node, content_node);
+        e.content = rewrite_relative_urls_in_html(content, entry_base);
 
-        // Content type: check content/@type or summary/@type
-        auto content_node = find_child(entry_node, "content");
-        if (!content_node) content_node = find_child(entry_node, "summary");
         if (content_node) {
             std::string type = attr_val(content_node, "type");
             if (type.find("html") != std::string::npos)
