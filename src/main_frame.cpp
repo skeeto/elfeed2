@@ -2013,6 +2013,8 @@ void MainFrame::on_close(wxCloseEvent &)
     fetch_refresh_timer_.Stop();
     fetch_resume_timer_.Stop();
     layout_save_timer_.Stop();
+    feed_counts_timer_.Stop();
+    closed_ = true;
 
     mgr_.UnInit();
     Destroy();
@@ -2716,6 +2718,9 @@ void MainFrame::tags_not_saved()
     tags_requery_pending_ = true;
     CallAfter([this] {
         tags_requery_pending_ = false;
+        // Pending calls still run between on_close and the deferred
+        // delete, when the panels are past their last save.
+        if (closed_) return;
         entries_changed();
         flash_status("Saving tags failed; see Log");
     });

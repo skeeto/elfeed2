@@ -322,6 +322,9 @@ private:
     bool flashing_ = false;
     // tags_not_saved has a requery queued.
     bool tags_requery_pending_ = false;
+    // on_close has run; Destroy() defers the delete, so queued
+    // CallAfters can still arrive.
+    bool closed_ = false;
     // Shown by update_status in place of the regular line, so a wake
     // or the minute tick can't erase it the way they would a plain
     // SetStatusText. Set by Edit Config; cleared by Reload Config or
