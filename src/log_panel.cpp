@@ -212,7 +212,13 @@ LogPanel::LogPanel(wxWindow *parent, Elfeed *app)
     cb_autoscroll_->Bind(wxEVT_CHECKBOX, &LogPanel::on_filter_changed, this);
     btn_clear->Bind(wxEVT_BUTTON, &LogPanel::on_clear, this);
 
-    refresh();
+    // The first refresh snapshots, and maybe sorts, the whole
+    // retention window, which would delay the first window even with
+    // the pane hidden (its default). Wait until MainFrame's AUI
+    // Update has hidden or shown this window; a hidden pane gets its
+    // first refresh from toggle_pane instead, and last_filter_mask_
+    // still forces the full rebuild then.
+    CallAfter([this] { if (IsShown()) refresh(); });
 }
 
 static int ci_compare_sv(std::string_view a, std::string_view b)
