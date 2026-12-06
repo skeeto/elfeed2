@@ -348,7 +348,8 @@ size_t find_tag(const std::string &s, size_t from, Tag *kind)
     auto name_ends = [&](size_t j) {
         if (j >= s.size()) return true;
         char c = s[j];
-        return std::isspace((unsigned char)c) || c == '>' || c == '/';
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+               c == '\f' || c == '>' || c == '/';
     };
     for (size_t i = from; i + 1 < s.size(); i++) {
         if (s[i] != '<') continue;
@@ -376,50 +377,107 @@ size_t find_tag(const std::string &s, size_t from, Tag *kind)
     return std::string::npos;
 }
 
-// Locate attribute `name` (lowercase, case-insensitive match) in a
-// complete tag, quoted or not. On success [*beg, *end) spans the value
-// without its quotes, and *at, if given, is where the name starts. A
-// malformed first match (no value, unterminated quote) counts as
+// Whitespace as wxHtmlTag's attribute parser sees it. Never the C
+// library's isspace: wx sets LC_CTYPE to UTF-8 on macOS, where
+// isspace(0xA0) is true and would cut a UTF-8 character in half, as
+// in "à" (C3 A0), leaving bytes FromUTF8 rejects along with the page.
+bool tag_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+// One attribute of a tag. [beg, end) is the value without quotes;
+// has_value is false for a bare name, or a '=' with nothing after it.
+struct Attr {
+    size_t at, name_end;  // name
+    size_t beg, end;      // value
+    size_t stop;          // just past the attribute, closing quote included
+    bool has_value;
+};
+
+// Walk the attributes of the tag starting at s[from] ('<') left to
+// right, as wxHtmlTag's constructor does, calling f(Attr) for each
+// until f returns false (the walk goes on to find the end). Values are skipped whole, so neither a '>'
+// nor an attribute name inside a quoted value counts. Returns the
+// index of the tag's closing '>', or npos if a quote is never closed
+// or the tag never ends.
+template <class F>
+size_t walk_attrs(const std::string &s, size_t from, F f)
+{
+    size_t i = from + 1;
+    while (i < s.size() && !tag_space(s[i]) && s[i] != '>') i++;  // name
+    bool done = false;
+    for (;;) {
+        while (i < s.size() && tag_space(s[i])) i++;
+        if (i >= s.size()) return std::string::npos;
+        if (s[i] == '>') return i;
+        Attr a{};
+        a.at = i;
+        while (i < s.size() && !tag_space(s[i]) && s[i] != '=' &&
+               s[i] != '>')
+            i++;
+        a.name_end = i;
+        size_t j = i;
+        while (j < s.size() && tag_space(s[j])) j++;
+        if (j < s.size() && s[j] == '=') {
+            j++;
+            while (j < s.size() && tag_space(s[j])) j++;
+            if (j >= s.size()) return std::string::npos;
+            char q = s[j];
+            if (q == '"' || q == '\'') {
+                size_t e = s.find(q, j + 1);
+                if (e == std::string::npos) return std::string::npos;
+                a.beg = j + 1;
+                a.end = e;
+                i = e + 1;
+                a.has_value = true;
+            } else if (q != '>') {
+                size_t e = j;
+                while (e < s.size() && !tag_space(s[e]) && s[e] != '>') e++;
+                a.beg = j;
+                a.end = e;
+                i = e;
+                a.has_value = true;
+            } else {
+                i = j;  // "name=>": wx drops the attribute
+            }
+        }
+        a.stop = i;
+        if (!done) done = !f(a);
+    }
+}
+
+// Index of the '>' closing the tag at s[from]. One stray quote must
+// not swallow the rest of the document, so an unclosed quote falls
+// back to the first '>'.
+size_t find_tag_end(const std::string &s, size_t from)
+{
+    size_t e = walk_attrs(s, from, [](const Attr &) { return true; });
+    return e != std::string::npos ? e : s.find('>', from);
+}
+
+// Locate the first `name` attribute (case-insensitive) in a complete
+// tag. On success [*beg, *end) spans the value without its quotes,
+// and *at, if given, is where the name starts. wx takes the first of
+// duplicate attributes, so a first match without a value counts as
 // absent rather than scanning on.
 bool find_attr(const std::string &tag, const char *name,
                size_t *beg, size_t *end, size_t *at = nullptr)
 {
     size_t n = std::strlen(name);
-    for (size_t i = 0; i + n < tag.size(); i++) {
-        if (!iequals_at(tag, i, name, n)) continue;
-        // Must be preceded by whitespace / tag start and followed by
-        // '=' or whitespace.
-        if (i > 0) {
-            char p = tag[i - 1];
-            if (!(std::isspace((unsigned char)p) || p == '<'))
-                continue;
-        }
-        size_t j = i + n;
-        while (j < tag.size() && std::isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size() || tag[j] != '=') continue;
-        j++;
-        while (j < tag.size() && std::isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size()) return false;
-        char q = tag[j];
-        if (q == '"' || q == '\'') {
-            size_t e = tag.find(q, j + 1);
-            if (e == std::string::npos) return false;
-            *beg = j + 1;
-            *end = e;
-            if (at) *at = i;
+    bool found = false;
+    walk_attrs(tag, 0, [&](const Attr &a) {
+        if (a.name_end - a.at != n || !iequals_at(tag, a.at, name, n))
             return true;
+        if (a.has_value) {
+            *beg = a.beg;
+            *end = a.end;
+            if (at) *at = a.at;
+            found = true;
         }
-        // Unquoted attribute value — reads until whitespace or '>'.
-        size_t e = j;
-        while (e < tag.size() &&
-               !std::isspace((unsigned char)tag[e]) &&
-               tag[e] != '>') e++;
-        *beg = j;
-        *end = e;
-        if (at) *at = i;
-        return true;
-    }
-    return false;
+        return false;
+    });
+    return found;
 }
 
 // Drop every `name` attribute from `tag`, with its leading whitespace.
@@ -427,29 +485,110 @@ bool find_attr(const std::string &tag, const char *name,
 // take its place.
 void remove_attr(std::string &tag, const char *name)
 {
-    size_t at, beg, end;
-    while (find_attr(tag, name, &beg, &end, &at)) {
-        char q = tag[beg - 1];
-        if ((q == '"' || q == '\'') && end < tag.size() && tag[end] == q)
-            end++;
-        while (at > 0 && std::isspace((unsigned char)tag[at - 1])) at--;
-        tag.erase(at, end - at);
-    }
+    size_t n = std::strlen(name);
+    std::string out;
+    size_t copied = 0;
+    walk_attrs(tag, 0, [&](const Attr &a) {
+        if (a.has_value && a.name_end - a.at == n &&
+            iequals_at(tag, a.at, name, n)) {
+            size_t at = a.at;
+            while (at > copied && tag_space(tag[at - 1])) at--;
+            out.append(tag, copied, at - copied);
+            copied = a.stop;
+        }
+        return true;
+    });
+    if (copied == 0) return;
+    out.append(tag, copied, std::string::npos);
+    tag = std::move(out);
 }
 
-// Extract the src value from a complete <img> tag. Returns empty
-// string if not present.
-std::string extract_src(const std::string &tag)
+// Decode the character references in an attribute value lifted from
+// entry HTML. RSS descriptions and Atom type="html" content keep their
+// HTML-level escaping, so a CDN URL with two query parameters arrives
+// as "?w=800&amp;sig=abc" (or WordPress's "&#038;"), which the server
+// would see as a parameter named "amp;sig". Only the XML names and
+// numeric references, and only with their ';': that covers what
+// escapes URLs, and a bare "&copy=1" in a query must stay as it is.
+std::string decode_refs(const std::string &v)
 {
-    size_t beg, end;
-    if (!find_attr(tag, "src", &beg, &end)) return {};
-    return tag.substr(beg, end - beg);
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); i++) {
+        if (v[i] != '&') {
+            out += v[i];
+            continue;
+        }
+        size_t semi = v.find(';', i + 1);
+        if (semi == std::string::npos || semi - i > 10) {
+            out += v[i];
+            continue;
+        }
+        std::string ref = v.substr(i + 1, semi - i - 1);
+        long cp = -1;
+        if (ref == "amp") cp = '&';
+        else if (ref == "lt") cp = '<';
+        else if (ref == "gt") cp = '>';
+        else if (ref == "quot") cp = '"';
+        else if (ref == "apos") cp = '\'';
+        else if (ref.size() > 1 && ref[0] == '#') {
+            bool hex = ref[1] == 'x' || ref[1] == 'X';
+            const char *digits = ref.c_str() + 1 + hex;
+            char *e;
+            long n = *digits ? std::strtol(digits, &e, hex ? 16 : 10) : -1;
+            if (*digits && *e == 0 && std::isxdigit((unsigned char)*digits))
+                cp = n;
+        }
+        if (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            out += v[i];
+            continue;
+        }
+        if (cp < 0x80) {
+            out += (char)cp;
+        } else if (cp < 0x800) {
+            out += (char)(0xC0 | cp >> 6);
+            out += (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += (char)(0xE0 | cp >> 12);
+            out += (char)(0x80 | (cp >> 6 & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else {
+            out += (char)(0xF0 | cp >> 18);
+            out += (char)(0x80 | (cp >> 12 & 0x3F));
+            out += (char)(0x80 | (cp >> 6 & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        }
+        i = semi;
+    }
+    return out;
 }
 
 bool is_http_url(const std::string &s)
 {
-    return s.compare(0, 7, "http://") == 0 ||
-           s.compare(0, 8, "https://") == 0;
+    return iequals_at(s, 0, "http://", 7) || iequals_at(s, 0, "https://", 8);
+}
+
+// Extract the src URL from a complete <img> tag, as the one string
+// used for the cache key, the failure record, the fetch and the link:
+// references decoded, padding trimmed as HTML does, and an http(s)
+// scheme lowercased, since the HTTP client accepts only that spelling.
+// Empty if not present.
+std::string extract_src(const std::string &tag)
+{
+    size_t beg, end;
+    if (!find_attr(tag, "src", &beg, &end)) return {};
+    std::string src = decode_refs(tag.substr(beg, end - beg));
+    auto pad = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+    };
+    size_t b = 0, e = src.size();
+    while (b < e && pad(src[b])) b++;
+    while (e > b && pad(src[e - 1])) e--;
+    src = src.substr(b, e - b);
+    if (is_http_url(src))
+        for (size_t i = 0; src[i] != ':'; i++)
+            src[i] = (char)std::tolower((unsigned char)src[i]);
+    return src;
 }
 
 // Build a data: URI from the cached bytes.
@@ -482,19 +621,20 @@ std::string format_bytes(size_t n)
     return buf;
 }
 
-// Make an attribute value lifted from feed HTML safe inside a double-
-// quoted attribute of ours. It's still source text, entities and all,
-// so '&' stays as-is or it would be escaped twice. But it may have
-// been single-quoted or unquoted, where a bare '"' is legal and would
-// end our attribute early. No '>' can occur: the scanner ends a tag
-// at the first one.
+// Escape a decoded URL for a double-quoted attribute of ours. wx
+// decodes it again when reading the href.
 std::string attr_escape(const std::string &v)
 {
     std::string out;
     out.reserve(v.size());
     for (char c : v) {
-        if (c == '"') out += "&quot;";
-        else          out += c;
+        switch (c) {
+        case '&': out += "&amp;";  break;
+        case '"': out += "&quot;"; break;
+        case '<': out += "&lt;";   break;
+        case '>': out += "&gt;";   break;
+        default:  out += c;
+        }
     }
     return out;
 }
@@ -639,7 +779,7 @@ std::string image_cache_inline(Elfeed *app, const std::string &html,
             out.append(html, i, std::string::npos);
             break;
         }
-        size_t tag_end = html.find('>', tag_start);
+        size_t tag_end = find_tag_end(html, tag_start);
         if (tag_end == std::string::npos) {
             out.append(html, i, std::string::npos);
             break;
