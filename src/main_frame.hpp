@@ -86,6 +86,9 @@ private:
     // refresh the fetch-derived panes once, through
     // fetch_refresh_timer_, rather than per result.
     void fetch_refresh();
+    // One bounded slice of fetch_process_results, scheduling
+    // fetch_resume_timer_ for the next slice while results remain.
+    void drain_fetch_results();
     // Bracket a popup menu or modal dialog whose outcome acts on the
     // current selection. Wakes are dispatched inside their nested
     // event loops, and a fetch_refresh there would retarget the
@@ -237,6 +240,10 @@ private:
     bool preview_images_stale_ = false;
     wxTimer fetch_refresh_timer_;
     bool fetch_dirty_ = false;
+    // Resumes draining a fetch-result backlog. A timer rather than a
+    // queued event or CallAfter: wx dispatches every pending event
+    // before returning to native input, so those would not yield.
+    wxTimer fetch_resume_timer_;
     int popup_depth_ = 0;
     // Whether the frame's last child focus went into the reader. See
     // fetch_refresh.

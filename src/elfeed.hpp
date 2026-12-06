@@ -540,8 +540,13 @@ void fetch_stop(Elfeed *app);
 // changed (entries stored or rewritten, a feed title or redirect
 // target changed) or the batch just finished, so the caller knows
 // whether to requery the entry list and refresh the Feeds panel.
-// 304s and errors alone return false.
+// 304s and errors alone return false. Each call works for a bounded
+// time and leaves the rest in the inbox: when fetch_results_pending
+// is then true the caller must call again soon, from a timer so
+// native input gets in between, since no further wake is coming for
+// results already queued.
 bool fetch_process_results(Elfeed *app);
+bool fetch_results_pending(Elfeed *app);
 
 // Logging.
 // `gnu_printf` (rather than `printf`) so the format-string check

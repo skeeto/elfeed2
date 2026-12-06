@@ -250,6 +250,14 @@ MainFrame::MainFrame(Elfeed *app)
     Bind(wxEVT_TIMER, [this](wxTimerEvent &) { fetch_refresh(); },
          fetch_refresh_timer_.GetId());
 
+    fetch_resume_timer_.SetOwner(this);
+    Bind(wxEVT_TIMER,
+         [this](wxTimerEvent &) {
+             drain_fetch_results();
+             update_status_background();
+         },
+         fetch_resume_timer_.GetId());
+
     image_relayout_timer_.SetOwner(this);
     Bind(wxEVT_TIMER,
          [this](wxTimerEvent &) {
@@ -1126,18 +1134,13 @@ void MainFrame::set_filter_to_category(const std::string &tag)
 
 void MainFrame::on_wake(wxThreadEvent &)
 {
-    // True when a drained result changed something visible (entries
-    // stored or rewritten, a feed title or redirect target) and at
-    // the end of a batch; 304s and errors alone don't count. The
-    // refresh costs a full listing query plus the Feeds panel's
-    // grouped queries, too much to run per result, so results only
-    // mark it due; the timer is not restarted while pending, so
-    // arrivals still show up steadily during a long fetch.
-    if (fetch_process_results(app_)) {
-        fetch_dirty_ = true;
-        if (!fetch_refresh_timer_.IsRunning())
-            fetch_refresh_timer_.StartOnce(500);
-    }
+    // While a backlog is waiting on fetch_resume_timer_, leave it to
+    // the timer. Draining logs a line per result, and each line
+    // queues another wake, which wx would dispatch before any native
+    // input: draining here too would chain slice after slice and
+    // defeat the time budget.
+    if (!fetch_resume_timer_.IsRunning())
+        drain_fetch_results();
     // Drain the inline-image inbox: worker threads push downloaded
     // bytes, we write them to the cache table, and if anything
     // landed, re-render the preview pane so the new data: URIs
@@ -1163,9 +1166,33 @@ void MainFrame::on_wake(wxThreadEvent &)
     if (pane_shown("downloads") && downloads_) downloads_->refresh();
 }
 
+void MainFrame::drain_fetch_results()
+{
+    // True when a drained result changed something visible (entries
+    // stored or rewritten, a feed title or redirect target) and at
+    // the end of a batch; 304s and errors alone don't count. The
+    // refresh costs a full listing query plus the Feeds panel's
+    // grouped queries, too much to run per result, so results only
+    // mark it due; the timer is not restarted while pending, so
+    // arrivals still show up steadily during a long fetch.
+    if (fetch_process_results(app_)) {
+        fetch_dirty_ = true;
+        if (!fetch_refresh_timer_.IsRunning())
+            fetch_refresh_timer_.StartOnce(500);
+    }
+    if (fetch_results_pending(app_) && !fetch_resume_timer_.IsRunning())
+        fetch_resume_timer_.StartOnce(1);
+}
+
 void MainFrame::fetch_refresh()
 {
     if (!fetch_dirty_ || popup_depth_ > 0) return;  // see end_popup
+    // A backlog means the UI thread is already behind; a requery now
+    // would only slow the drain. Refresh once it has caught up.
+    if (fetch_results_pending(app_)) {
+        fetch_refresh_timer_.StartOnce(500);
+        return;
+    }
     // While the user reads in the preview, the entry they opened was
     // just marked read, and under a +unread filter the requery would
     // drop it and swap the article out from under them. Hold the
@@ -1943,6 +1970,7 @@ void MainFrame::on_close(wxCloseEvent &)
     // requeries and renders on a frame that is going away.
     image_relayout_timer_.Stop();
     fetch_refresh_timer_.Stop();
+    fetch_resume_timer_.Stop();
     layout_save_timer_.Stop();
 
     mgr_.UnInit();

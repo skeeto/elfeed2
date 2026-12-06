@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -268,25 +269,25 @@ static bool has_scheme(const std::string &url, const char *scheme)
     return true;
 }
 
+bool fetch_results_pending(Elfeed *app)
+{
+    std::lock_guard lock(app->fetch_mutex);
+    return !app->fetch_inbox.empty();
+}
+
 bool fetch_process_results(Elfeed *app)
 {
+    // Read before taking the inbox: the last worker clears
+    // fetch_running only after its final push, so seeing it false
+    // here means every result of the batch is in what we take.
+    bool running_now = app->fetch_running.load();
+
     std::vector<FetchResult> results;
     {
         std::lock_guard lock(app->fetch_mutex);
         results = std::move(app->fetch_inbox);
         app->fetch_inbox.clear();
     }
-
-    // Detect the running→done transition so we stamp last_fetch
-    // exactly once per batch, regardless of whether any feed
-    // actually had new entries. Called on every UI wake, so the
-    // observation chain is: (a) fetch_all flips fetch_running true,
-    // (b) workers wake UI repeatedly with running=true (we record
-    // this), (c) last worker flips it false and wakes UI a final
-    // time (this is when `just_finished` fires).
-    bool running_now = app->fetch_running.load();
-    bool just_finished = app->last_fetch_seen_running && !running_now;
-    app->last_fetch_seen_running = running_now;
 
     // Reap finished worker threads when the batch is over
     if (!running_now) {
@@ -295,21 +296,25 @@ bool fetch_process_results(Elfeed *app)
         app->fetch_workers.clear();
     }
 
-    if (just_finished) {
-        app->last_fetch = (double)time(nullptr);
-        db_save_ui_state(app, "last_fetch",
-                         std::to_string(app->last_fetch).c_str());
-    }
-
-    if (results.empty()) return just_finished;
-
     // Only changes the user can see count: an all-304 batch would
     // otherwise requery the listing and refresh the Feeds panel for
     // nothing.
     bool titles_changed = false;
-    bool visible_change = just_finished;
+    bool visible_change = false;
 
-    for (auto &r : results) {
+    // A full 200 costs about 0.1 ms per KB of feed, so a backlog of
+    // big first-sight bodies (the first Fetch All after an import)
+    // could hold the UI thread for seconds. Stop after a slice and
+    // put the rest back; the caller resumes from a timer, which lets
+    // native input and paint in between. At least one result per
+    // call, so a single huge feed still makes progress.
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(15);
+    size_t done = 0;
+    for (; done < results.size(); done++) {
+        if (done > 0 && std::chrono::steady_clock::now() >= deadline)
+            break;
+        FetchResult &r = results[done];
         Feed *feed = nullptr;
         for (auto &f : app->feeds) {
             if (f.url == r.url) { feed = &f; break; }
@@ -459,10 +464,41 @@ bool fetch_process_results(Elfeed *app)
         }
         db_update_feed(app, *feed);
     }
+    bool more = done < results.size();
+    if (more) {
+        // At the front: results that arrived meanwhile are newer, and
+        // two results for one feed must apply in order.
+        std::lock_guard lock(app->fetch_mutex);
+        app->fetch_inbox.insert(
+            app->fetch_inbox.begin(),
+            std::make_move_iterator(results.begin() + (ptrdiff_t)done),
+            std::make_move_iterator(results.end()));
+    }
+
     // A new self-declared title (or the first one) must reach the
     // display map. The reload scans every feed row ever stored, and
     // this runs on the UI thread once per wake, so skip it when no
     // title changed, as for 304s and errors.
     if (titles_changed) db_load_feed_titles(app);
-    return visible_change || titles_changed;
+
+    // Detect the running→done transition so we stamp last_fetch
+    // exactly once per batch, regardless of whether any feed
+    // actually had new entries. The observation chain is: (a)
+    // fetch_all flips fetch_running true and sets
+    // last_fetch_seen_running, (b) workers wake the UI with
+    // running=true, (c) the last worker flips it false and wakes the
+    // UI a final time. The batch is done only once its backlog is
+    // drained too, so hold the transition while results remain.
+    bool just_finished = false;
+    if (!more) {
+        just_finished = app->last_fetch_seen_running && !running_now;
+        app->last_fetch_seen_running = running_now;
+    }
+    if (just_finished) {
+        app->last_fetch = (double)time(nullptr);
+        db_save_ui_state(app, "last_fetch",
+                         std::to_string(app->last_fetch).c_str());
+    }
+
+    return visible_change || titles_changed || just_finished;
 }
