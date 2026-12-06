@@ -2161,15 +2161,6 @@ static void strip_unread(Entry &e, Elfeed *app)
     }
 }
 
-static void add_unread(Entry &e, Elfeed *app)
-{
-    if (std::find(e.tags.begin(), e.tags.end(), "unread") == e.tags.end()) {
-        e.tags.push_back("unread");
-        std::sort(e.tags.begin(), e.tags.end());
-        db_tag(app, e.namespace_, e.id, "unread");
-    }
-}
-
 void MainFrame::entries_changed()
 {
     // requery also re-renders the preview, so its tag subtitle
@@ -2186,15 +2177,39 @@ void MainFrame::refresh_feed_counts()
     if (pane_shown("feeds") && feeds_) feeds_->refresh_counts();
 }
 
+void MainFrame::set_unread(const std::vector<long> &rows, bool unread)
+{
+    // One transaction rather than strip_unread's per-row commit: a
+    // Ctrl+A selection of thousands of rows otherwise costs a commit
+    // each, an fsync each where SQLite's synchronous is FULL.
+    std::vector<const Entry *> changed;
+    for (long i : rows) {
+        if (i < 0 || (size_t)i >= app_->entries.size()) continue;
+        Entry &e = app_->entries[(size_t)i];
+        auto it = std::find(e.tags.begin(), e.tags.end(), "unread");
+        if (unread && it == e.tags.end()) {
+            e.tags.push_back("unread");
+            std::sort(e.tags.begin(), e.tags.end());
+        } else if (!unread && it != e.tags.end()) {
+            e.tags.erase(it);
+        } else {
+            continue;
+        }
+        changed.push_back(&e);
+        list_->refresh_row(i);
+    }
+    db_tag_entries(app_, changed, {"unread"}, unread);
+    // The preview may show one of these rows and stay on it: a multi-
+    // row selection doesn't advance, and the last row advances onto
+    // itself.
+    for (const Entry *e : changed) preview_tags_changed(*e);
+}
+
 void MainFrame::action_mark_read()
 {
     auto sel = list_->selection();
     if (sel.empty()) return;
-    for (long i : sel) {
-        if (i < 0 || (size_t)i >= app_->entries.size()) continue;
-        strip_unread(app_->entries[(size_t)i], app_);
-        list_->refresh_row(i);
-    }
+    set_unread(sel, false);
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
@@ -2205,11 +2220,7 @@ void MainFrame::action_mark_unread()
 {
     auto sel = list_->selection();
     if (sel.empty()) return;
-    for (long i : sel) {
-        if (i < 0 || (size_t)i >= app_->entries.size()) continue;
-        add_unread(app_->entries[(size_t)i], app_);
-        list_->refresh_row(i);
-    }
+    set_unread(sel, true);
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
@@ -2514,10 +2525,9 @@ void MainFrame::action_open_in_browser()
                 error = msg;
             }
         }
-        // Opening in the browser counts as reading it — match 'r'.
-        strip_unread(e, app_);
-        list_->refresh_row(i);
     }
+    // Opening in the browser counts as reading it — match 'r'.
+    set_unread(sel, false);
     if (sel.size() == 1) advance_from(sel[0]);
     visual_anchor_ = -1;
     update_status();
@@ -2612,9 +2622,8 @@ void MainFrame::action_download()
             what += wxString::FromUTF8(e.title.empty() ? e.link : e.title);
         }
         queued++;
-        strip_unread(e, app_);
-        list_->refresh_row(i);
     }
+    set_unread(sel, false);
     download_tick(app_);
     if (pane_shown("downloads") && downloads_) downloads_->refresh();
     if (sel.size() == 1) advance_from(sel[0]);

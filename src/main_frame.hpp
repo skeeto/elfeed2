@@ -187,6 +187,9 @@ private:
     void on_pane_close(wxAuiManagerEvent &);
 
     // ---- Actions ----
+    // Remove (unread=false) or add `unread` on the given rows in one
+    // DB transaction, and repaint their rows and the preview subtitle.
+    void set_unread(const std::vector<long> &rows, bool unread);
     void action_mark_read();
     void action_mark_unread();
     // Prompt for whitespace-separated tags and add them to (or with
