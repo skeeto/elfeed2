@@ -87,11 +87,13 @@ bool html_space(char c)
 // Tags whose wx handlers call ParseInner unconditionally (or nearly).
 // For these, even an unclosed tag recurses, through the rest of its
 // parent's content. Others recurse only when wx pairs them with a
-// closing tag. Over-inclusion only means counting a level too many.
+// closing tag. Including a tag that doesn't costs a level for the rest
+// of its parent, which nothing pops, so A is left to the caller: only
+// an A with HREF recurses, and XHTML posts are full of <a id=x />.
 bool parses_inner(const std::string &name)
 {
     static const char *const names[] = {
-        "A", "ADDRESS", "B", "BIG", "BLOCKQUOTE", "CITE", "CODE", "DEL",
+        "ADDRESS", "B", "BIG", "BLOCKQUOTE", "CITE", "CODE", "DEL",
         "DIV", "DL", "EM", "FONT", "H1", "H2", "H3", "H4", "H5", "H6",
         "I", "KBD", "MAP", "OL", "PRE", "SAMP", "SMALL", "SPAN",
         "STRIKE", "STRONG", "SUB", "SUP", "TABLE", "TD", "TH", "TT", "U",
@@ -121,7 +123,8 @@ size_t skip_comment(const std::string &s, size_t i)
 
 // Locate the first `name` (uppercase) attribute value in s[beg, end),
 // a whole tag, walking the attributes as wxHtmlTag's constructor does.
-// [*vb, *ve) is the value without quotes.
+// [*vb, *ve) is the value without quotes, empty for an attribute
+// without one, which wx keeps too.
 bool tag_attr(const std::string &s, size_t beg, size_t end,
               const char *name, size_t *vb, size_t *ve)
 {
@@ -134,9 +137,19 @@ bool tag_attr(const std::string &s, size_t beg, size_t end,
         while (i < end && !html_space(s[i]) && s[i] != '=' && s[i] != '>')
             i++;
         size_t ne = i;
-        if (i >= end || s[i] == '>') return false;
         while (i < end && html_space(s[i])) i++;
-        if (i >= end || s[i] != '=') continue;  // valueless attribute
+        bool valued = i < end && s[i] == '=';
+        bool match = ne - nb == n;
+        for (size_t k = 0; match && k < n; k++)
+            match = std::toupper((unsigned char)s[nb + k]) == name[k];
+        if (!valued) {
+            if (match) {
+                *vb = *ve = ne;
+                return true;
+            }
+            if (i >= end || s[i] == '>') return false;
+            continue;
+        }
         i++;
         while (i < end && html_space(s[i])) i++;
         if (i >= end || s[i] == '>') return false;
@@ -152,9 +165,6 @@ bool tag_attr(const std::string &s, size_t beg, size_t end,
             while (i < end && !html_space(s[i]) && s[i] != '>') i++;
             e = i;
         }
-        bool match = ne - nb == n;
-        for (size_t k = 0; match && k < n; k++)
-            match = std::toupper((unsigned char)s[nb + k]) == name[k];
         if (match) {
             *vb = b;
             *ve = e;
@@ -322,7 +332,10 @@ std::string bound_html(const std::string &s)
         // the wrapper's text colour unless it sets TEXT too, so a
         // newsletter's white page came out white on white in dark mode.
         if (base == "BODY") t.drop = true;
-        bool recurses = t.pair >= 0 || parses_inner(base);
+        size_t hb, he;
+        bool recurses = t.pair >= 0 || parses_inner(base) ||
+                        (base == "A" &&
+                         tag_attr(s, t.beg, t.end, "HREF", &hb, &he));
         bool list = base == "UL" || base == "OL";
         if (recurses && (int)stack.size() >= kMaxNesting) t.drop = true;
         if (list && lists >= kMaxListNesting) t.drop = true;
