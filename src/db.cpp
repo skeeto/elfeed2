@@ -565,6 +565,36 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     return true;
 }
 
+// Case-insensitive substring search, ASCII folding only. Used for
+// = / ~ feed patterns, which are not regex because real-world values
+// are URLs full of regex metacharacters (? . + etc.), and for bare /
+// ! patterns that can't be used as a regex.
+static bool icontains(const std::string &hay, const std::string &needle)
+{
+    if (needle.empty()) return true;
+    if (needle.size() > hay.size()) return false;
+    auto lc = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? (unsigned char)(c | 0x20) : c;
+    };
+    for (size_t i = 0; i + needle.size() <= hay.size(); i++) {
+        size_t j = 0;
+        for (; j < needle.size(); j++)
+            if (lc((unsigned char)hay[i + j]) !=
+                lc((unsigned char)needle[j])) break;
+        if (j == needle.size()) return true;
+    }
+    return false;
+}
+
+// Most feeds an = filter may resolve to and still go into the SQL as
+// `feed_url IN (...)`. One feed walks idx_entry_feed_date in date
+// order and streams like the date index does. Several need a sort of
+// all their entries, and with no ANALYZE statistics the planner picks
+// that even when a date-index walk that stops at the row cap is far
+// cheaper, so broad patterns (the first keystroke of `=e`) stay on
+// the in-memory path.
+static const size_t max_feed_in = 4;
+
 void db_query_entries(Elfeed *app, const Filter &filter,
                       std::vector<Entry> &out,
                       int default_limit,
@@ -621,9 +651,48 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     }
     bool use_fts = !fts_match.empty();
 
+    // Resolve = patterns to feed URLs up front, with the same
+    // URL-or-title test the per-row check below uses, so a narrow
+    // pattern (clicking a feed in the Feeds panel) reads only that
+    // feed's entries instead of every entry in the date range. The
+    // feed table, not app->feed_titles, supplies the URLs: untitled
+    // feeds are absent from the latter, and the foreign key on
+    // entry.feed_url guarantees every entry's feed is in the former.
+    auto find_feed_title = [&](const std::string &url) -> std::string {
+        auto it = app->feed_titles.find(url);
+        return it != app->feed_titles.end() ? it->second : std::string{};
+    };
+    std::vector<std::string> feed_in;
+    bool feeds_in_sql = false;
+    if (!filter.feeds.empty()) {
+        Stmt fstmt;
+        if (sqlite3_prepare_v2(app->db, "SELECT url FROM feed", -1,
+                               &fstmt.p, nullptr) == SQLITE_OK) {
+            int rc;
+            while ((rc = sqlite3_step(fstmt)) == SQLITE_ROW) {
+                auto *u = (const char *)sqlite3_column_text(fstmt, 0);
+                if (!u) continue;
+                std::string url = u;
+                std::string title = find_feed_title(url);
+                for (auto &pat : filter.feeds) {
+                    if (icontains(url, pat) || icontains(title, pat)) {
+                        feed_in.push_back(std::move(url));
+                        break;
+                    }
+                }
+                if (feed_in.size() > max_feed_in) break;
+            }
+            feeds_in_sql = (rc == SQLITE_ROW || rc == SQLITE_DONE) &&
+                           feed_in.size() <= max_feed_in;
+        }
+        if (feeds_in_sql && feed_in.empty())
+            return;  // no feed matches, so no entry can
+    }
+
     // Build query: FTS MATCH + date range + tag filters go into
-    // SQL. Regex/substring filters (leftover complex patterns,
-    // and feed-URL = / ~) apply in the C++ scan below.
+    // SQL, and = when it resolved to a few feeds. Regex/substring
+    // filters (leftover complex patterns, broad = and all ~) apply
+    // in the C++ scan below.
     //
     // Tags ride along as a char(1)-separated bundle via a correlated
     // subquery. Previously we collected entries first and then ran a
@@ -638,12 +707,12 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // config / RSS <category> / Atom term="" and never contain
     // control bytes. group_concat over zero rows returns NULL,
     // which our sqlite3_column_text reader handles as "no tags".
-    std::string sql =
+    const char *columns =
         "SELECT e.namespace, e.id, e.feed_url, e.title, e.link, e.date,"
         " e.content, e.content_type,"
         " (SELECT group_concat(tag, char(1)) FROM entry_tag"
-        "  WHERE namespace=e.namespace AND entry_id=e.id) AS tags_joined"
-        " FROM entry e";
+        "  WHERE namespace=e.namespace AND entry_id=e.id) AS tags_joined";
+    std::string sql = " FROM entry e";
     if (use_fts) {
         // The rowid JOIN uses the implicit PK on entry_fts.rowid;
         // MATCH narrows to matching rows before the entry scan
@@ -656,9 +725,14 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         sql += " JOIN entry_fts ON entry_fts.rowid = e.rowid";
     }
 
+    // Parameters in placeholder order, whatever their type.
+    struct Bind {
+        bool text;
+        double d;
+        std::string s;
+    };
     std::vector<std::string> where;
-    std::vector<double> bind_doubles;
-    std::vector<std::string> bind_strings;
+    std::vector<Bind> binds;
 
     // FTS MATCH goes first in the WHERE so the planner uses the
     // full-text index as the driving table. Bare table name is
@@ -666,16 +740,25 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // for why an alias doesn't work here.
     if (use_fts) {
         where.push_back("entry_fts MATCH ?");
+        binds.push_back({true, 0, fts_match});
+    }
+    if (feeds_in_sql) {
+        std::string in = "e.feed_url IN (";
+        for (size_t i = 0; i < feed_in.size(); i++) {
+            in += i ? ",?" : "?";
+            binds.push_back({true, 0, feed_in[i]});
+        }
+        where.push_back(in + ")");
     }
     if (filter.after > 0) {
         double cutoff = (double)time(nullptr) - filter.after;
         where.push_back("e.date >= ?");
-        bind_doubles.push_back(cutoff);
+        binds.push_back({false, cutoff, {}});
     }
     if (filter.before > 0) {
         double cutoff = (double)time(nullptr) - filter.before;
         where.push_back("e.date <= ?");
-        bind_doubles.push_back(cutoff);
+        binds.push_back({false, cutoff, {}});
     }
 
     // Tag filters via subquery. Bind the tag value as a parameter
@@ -691,14 +774,14 @@ void db_query_entries(Elfeed *app, const Filter &filter,
             "EXISTS (SELECT 1 FROM entry_tag t WHERE"
             " t.namespace=e.namespace AND t.entry_id=e.id AND"
             " t.tag=?)");
-        bind_strings.push_back(tag);
+        binds.push_back({true, 0, tag});
     }
     for (auto &tag : filter.must_not_have) {
         where.push_back(
             "NOT EXISTS (SELECT 1 FROM entry_tag t WHERE"
             " t.namespace=e.namespace AND t.entry_id=e.id AND"
             " t.tag=?)");
-        bind_strings.push_back(tag);
+        binds.push_back({true, 0, tag});
     }
 
     if (!where.empty()) {
@@ -709,55 +792,67 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         }
     }
 
-    // idx_entry_date is declared `(date DESC, namespace, id)` —
-    // SQLite scans the same B-tree forward or reverse, so the ASC
-    // direction streams as cheaply as DESC without a separate
-    // sort step. Tiebreak columns are direction-irrelevant for
-    // user-visible ordering (only matter for stable iteration
-    // when dates collide, which happens often for undated entries
-    // backfilled with time(now)).
-    sql += ascending
-               ? " ORDER BY e.date ASC, e.namespace, e.id"
-               : " ORDER BY e.date DESC, e.namespace, e.id";
+    // idx_entry_date `(date DESC, namespace, id)`, or for a single
+    // feed idx_entry_feed_date, drives the scan and rows stream in
+    // display order. ASC is a reverse scan, which yields the
+    // tiebreak columns descending, so SQLite adds a sorter for each
+    // run of equal dates; rows still stream. The FTS path and a list
+    // of several feeds sort every candidate before the first row in
+    // either direction.
+    const char *order = ascending
+        ? " ORDER BY e.date ASC, e.namespace, e.id"
+        : " ORDER BY e.date DESC, e.namespace, e.id";
+    sql += order;
 
     // Explicit `#N` in the filter wins; otherwise fall back to
     // the caller's viewport-derived default (0 = unlimited).
-    // The limit is enforced in the C++ scan loop below, not as
-    // a SQL LIMIT clause: in-memory regex/feed filters drop rows
-    // after the SQL step, so a SQL LIMIT would cap "rows
-    // considered" rather than "rows kept" — a strict filter
-    // like `+unread linux` would then return far fewer than N
-    // entries even though many more matched further down the
-    // index. The index is already ORDER BY date DESC so SQLite
-    // streams rows in display order; stopping sqlite3_step when
-    // we've collected enough is equivalent to LIMIT for cost.
     int effective_limit =
         filter.limit > 0 ? filter.limit : default_limit;
 
-    sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql.c_str(), -1, &stmt, nullptr)
+    // Where rows stream, the cap is enforced by stopping the step
+    // loop below once enough rows pass, which is as cheap as a SQL
+    // LIMIT and still right when C++ filters drop rows. Where SQLite
+    // must sort first, stopping early saves nothing, so cap the sort
+    // itself: pick the top N rowids by sort key alone, then fetch
+    // full rows for just those. A plain LIMIT on the full query would
+    // push content and the tag subquery through a top-N sorter for
+    // every candidate, which costs nearly as much as no cap when rows
+    // arrive in ascending rowid order and the view is newest-first.
+    // LIMIT counts rows considered, not rows kept, so this is only
+    // done when no C++ filter follows; otherwise a strict `+unread
+    // c++` would return far fewer than N entries although more
+    // matched further down.
+    bool post_filter = !regex_matches.empty() ||
+                       !regex_not_matches.empty() ||
+                       (!filter.feeds.empty() && !feeds_in_sql) ||
+                       !filter.not_feeds.empty();
+    bool sorts = use_fts || (feeds_in_sql && feed_in.size() > 1);
+    if (effective_limit > 0 && sorts && !post_filter)
+        sql = std::string(columns) +
+              " FROM entry e WHERE e.rowid IN (SELECT e.rowid" + sql +
+              " LIMIT " + std::to_string(effective_limit) + ")" + order;
+    else
+        sql = columns + sql;
+
+    Stmt stmt;
+    if (sqlite3_prepare_v2(app->db, sql.c_str(), -1, &stmt.p, nullptr)
         != SQLITE_OK) {
-        // Log and bail instead of silently returning an empty list.
-        // An FTS syntax oops used to look exactly like "the filter
-        // matched zero entries," which was invisible to debug.
+        // Log and bail instead of silently returning an empty list,
+        // which would look exactly like "the filter matched zero
+        // entries."
         elfeed_log(app, LOG_ERROR, "db_query_entries prepare: %s",
                    sqlite3_errmsg(app->db));
         return;
     }
 
-    // Bind order matches WHERE-build order exactly: FTS MATCH
-    // (if any), date bounds, then must_have / must_not_have tag
-    // values in the order they were pushed.
     int bind_idx = 1;
-    if (use_fts) {
-        sqlite3_bind_text(stmt, bind_idx++, fts_match.c_str(),
-                          -1, SQLITE_TRANSIENT);
+    for (auto &b : binds) {
+        if (b.text)
+            sqlite3_bind_text(stmt, bind_idx++, b.s.c_str(),
+                              -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_double(stmt, bind_idx++, b.d);
     }
-    for (double d : bind_doubles)
-        sqlite3_bind_double(stmt, bind_idx++, d);
-    for (auto &s : bind_strings)
-        sqlite3_bind_text(stmt, bind_idx++, s.c_str(),
-                          -1, SQLITE_TRANSIENT);
 
     // Pre-compile bare and `!` patterns once. The previous code did
     // `std::regex re(pat, ...)` *inside* the per-entry scan loop,
@@ -792,14 +887,28 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // — simple words were already matched in SQL via FTS.
     std::vector<Matcher> match_matchers     = build_matchers(regex_matches);
     std::vector<Matcher> not_match_matchers = build_matchers(regex_not_matches);
-    auto matches_in = [](const Matcher &m,
-                         const std::string &title,
-                         const std::string &link) {
-        if (m.have_regex)
-            return std::regex_search(title, m.re) ||
-                   std::regex_search(link,  m.re);
-        return title.find(m.literal) != std::string::npos ||
-               link.find(m.literal)  != std::string::npos;
+    // libc++ throws regex_error(error_complexity) from regex_search
+    // when backtracking blows its budget, e.g. `(\w+\s?)+:` against
+    // an ordinary title that doesn't match. Uncaught, that ends the
+    // app from the filter's debounce timer. Each throw costs a few
+    // milliseconds of backtracking first, so retrying per row would
+    // freeze instead: the pattern drops to the literal match for the
+    // rest of this query.
+    auto matches_in = [app](Matcher &m,
+                            const std::string &title,
+                            const std::string &link) {
+        if (m.have_regex) {
+            try {
+                return std::regex_search(title, m.re) ||
+                       std::regex_search(link,  m.re);
+            } catch (const std::regex_error &) {
+                m.have_regex = false;
+                elfeed_log(app, LOG_ERROR,
+                           "Filter pattern too complex, matching it"
+                           " literally: %s", m.literal.c_str());
+            }
+        }
+        return icontains(title, m.literal) || icontains(link, m.literal);
     };
 
     // Tags arrive as column 8, a char(1)-separated bundle produced
@@ -807,7 +916,8 @@ void db_query_entries(Elfeed *app, const Filter &filter,
     // enclosures still load on-demand from the preview/download
     // paths via db_entry_load_details.
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         Entry e;
         if (auto *t = (const char *)sqlite3_column_text(stmt, 0))
             e.namespace_ = t;
@@ -860,44 +970,18 @@ void db_query_entries(Elfeed *app, const Filter &filter,
             }
         }
 
-        // Look up feed title once, lazily, for = / ~ checks below.
-        // Hash map rather than a linear scan of app->feeds — when
-        // feed filters are active the previous scan ran O(feeds)
-        // for every kept entry (up to O(entries × feeds) total,
-        // hundreds of thousands of comparisons for a power-user
-        // DB). feed_titles is already html_strip'd and reflects
-        // user_title overrides, so it's also the right string to
-        // match against from a "what the user sees" standpoint.
-        auto find_feed_title = [&]() -> std::string {
-            auto it = app->feed_titles.find(e.feed_url);
-            return it != app->feed_titles.end() ? it->second : std::string{};
-        };
+        // Feed titles come from a hash map rather than a linear scan
+        // of app->feeds — when feed filters are active the previous
+        // scan ran O(feeds) for every kept entry. feed_titles is
+        // already html_strip'd and reflects user_title overrides, so
+        // it's also the right string to match against from a "what
+        // the user sees" standpoint.
 
-        // Case-insensitive substring search. We don't treat = / ~
-        // patterns as regex: real-world values are URLs full of regex
-        // metacharacters (? . + etc.), so regex semantics surprise
-        // users. Title-text filters (bare / !) below are still regex.
-        auto icontains = [](const std::string &hay,
-                            const std::string &needle) {
-            if (needle.empty()) return true;
-            if (needle.size() > hay.size()) return false;
-            auto lc = [](unsigned char c) -> unsigned char {
-                return (c >= 'A' && c <= 'Z') ? (unsigned char)(c | 0x20) : c;
-            };
-            for (size_t i = 0; i + needle.size() <= hay.size(); i++) {
-                size_t j = 0;
-                for (; j < needle.size(); j++)
-                    if (lc((unsigned char)hay[i + j]) !=
-                        lc((unsigned char)needle[j])) break;
-                if (j == needle.size()) return true;
-            }
-            return false;
-        };
-
-        // Feed URL/title match (= prefix)
-        if (keep && !filter.feeds.empty()) {
+        // Feed URL/title match (= prefix), unless the SQL already
+        // restricted the rows to exactly the matching feeds.
+        if (keep && !filter.feeds.empty() && !feeds_in_sql) {
             bool any_match = false;
-            std::string feed_title = find_feed_title();
+            std::string feed_title = find_feed_title(e.feed_url);
             for (auto &pat : filter.feeds) {
                 if (icontains(e.feed_url, pat) ||
                     icontains(feed_title, pat)) {
@@ -910,7 +994,7 @@ void db_query_entries(Elfeed *app, const Filter &filter,
 
         // Feed URL/title NOT match (~ prefix)
         if (keep && !filter.not_feeds.empty()) {
-            std::string feed_title = find_feed_title();
+            std::string feed_title = find_feed_title(e.feed_url);
             for (auto &pat : filter.not_feeds) {
                 if (icontains(e.feed_url, pat) ||
                     icontains(feed_title, pat)) {
@@ -923,16 +1007,19 @@ void db_query_entries(Elfeed *app, const Filter &filter,
         if (keep) {
             out.push_back(std::move(e));
             // Post-filter cap: stop once we've collected enough
-            // passing entries. See the comment next to
-            // effective_limit above for why this is the C++
-            // loop's job rather than a SQL LIMIT.
+            // passing entries (see post_filter above).
             if (effective_limit > 0 &&
                 (int)out.size() >= effective_limit)
                 break;
         }
     }
 
-    sqlite3_finalize(stmt);
+    // A step error (I/O, full disk under the FTS sorter's temp file,
+    // corruption) would otherwise end the loop like the last row and
+    // show a truncated list as if it were complete.
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        elfeed_log(app, LOG_ERROR, "db_query_entries: %s",
+                   sqlite3_errmsg(app->db));
 }
 
 void db_entry_load_details(Elfeed *app, Entry &e)
