@@ -188,7 +188,21 @@ std::string db_open(Elfeed *app)
         return msg;
     };
 
-    int rc = sqlite3_open(app->db_path.c_str(), &app->db);
+#if defined(_WIN32) || defined(__APPLE__)
+    // SQLite's Windows VFS takes UTF-8, and macOS file names are UTF-8.
+    const char *open_path = app->db_path.c_str();
+#else
+    // wx made the directory with the name in the locale charset
+    // (wxConvFileName), which under a legacy locale such as
+    // ISO-8859-1 is not the UTF-8 db_path, while SQLite hands its
+    // argument to open() unchanged. Give it the same bytes wx used.
+    // Identity under a UTF-8 or C locale; empty when the name can't
+    // be represented, in which case UTF-8 is the best remaining guess.
+    wxCharBuffer native = wxString::FromUTF8(app->db_path).fn_str();
+    const char *open_path = native.length() ? native.data()
+                                            : app->db_path.c_str();
+#endif
+    int rc = sqlite3_open(open_path, &app->db);
     if (rc != SQLITE_OK) {
         std::string msg = "Cannot open database " + app->db_path + ": " +
                           sqlite3_errmsg(app->db);
