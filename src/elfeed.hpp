@@ -438,6 +438,9 @@ struct FeedParseResult {
     // and not store the validators, or later 304s pin the bad state.
     // An empty <feed/> or channel is a valid feed and leaves it empty.
     std::string error;
+    // Set when the feed had more entries than one parse keeps; the
+    // rest are dropped and the fetcher should say so in the log.
+    bool truncated = false;
 };
 FeedParseResult parse_feed(const std::string &url, const std::string &xml_body);
 

@@ -828,7 +828,10 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
     std::string xml_base = resolve_base(url, attr_val(feed_node, "base"));
 
     for (auto entry_node : find_children(feed_node, "entry")) {
-        if (result.entries.size() >= max_entries) break;
+        if (result.entries.size() >= max_entries) {
+            result.truncated = true;
+            break;
+        }
         Entry e;
         e.feed_url = url;
         e.namespace_ = ns;
@@ -971,7 +974,10 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
     std::string ns = url_to_namespace(url);
 
     for (auto item : find_children(channel, "item")) {
-        if (result.entries.size() >= max_entries) break;
+        if (result.entries.size() >= max_entries) {
+            result.truncated = true;
+            break;
+        }
         Entry e;
         e.feed_url = url;
         e.namespace_ = ns;
@@ -1053,7 +1059,10 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
         result.error = "not a feed: <RDF> has no <channel> or <item>";
 
     for (auto item : find_children(rdf, "item")) {
-        if (result.entries.size() >= max_entries) break;
+        if (result.entries.size() >= max_entries) {
+            result.truncated = true;
+            break;
+        }
         Entry e;
         e.feed_url = url;
         e.namespace_ = ns;
