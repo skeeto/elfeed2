@@ -15,6 +15,7 @@
 
 #include "util.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <iterator>
 
@@ -283,16 +284,28 @@ void log_drain_to_db(Elfeed *app)
     // Copy out the new range under the mutex (cheap) so worker
     // threads aren't blocked on the DB write that follows. Tracks
     // log_db_committed as the high-water mark of "already persisted"
-    // entries — touched only here on the UI thread.
-    std::vector<LogEntry> batch;
-    {
+    // entries — touched only on the UI thread.
+    //
+    // Advance the mark only once the rows are stored, so a failed
+    // write (busy or full disk) is retried on the next tick rather
+    // than dropped. Copy at most a chunk per attempt: under a write
+    // that keeps failing, the unsaved range only grows, and copying
+    // all of it every 5 s would cost more each time.
+    const size_t chunk = 10000;
+    for (;;) {
+        std::vector<LogEntry> batch;
+        size_t end;
+        {
+            std::lock_guard lock(app->log_mutex);
+            size_t start = app->log_db_committed;
+            end = std::min(app->log.size(), start + chunk);
+            if (start >= end) return;
+            batch.assign(app->log.begin() + start, app->log.begin() + end);
+        }
+        if (!db_log_save(app, batch)) return;
         std::lock_guard lock(app->log_mutex);
-        if (app->log_db_committed >= app->log.size()) return;
-        batch.assign(app->log.begin() + app->log_db_committed,
-                     app->log.end());
-        app->log_db_committed = app->log.size();
+        app->log_db_committed = end;
     }
-    db_log_save(app, batch);
 }
 
 void config_reload(Elfeed *app)

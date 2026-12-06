@@ -1832,25 +1832,40 @@ void db_log_load(Elfeed *app, double since_epoch,
     sqlite3_finalize(stmt);
 }
 
-void db_log_save(Elfeed *app, const std::vector<LogEntry> &entries)
+bool db_log_save(Elfeed *app, const std::vector<LogEntry> &entries)
 {
-    if (!app->db || entries.empty()) return;
-    sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr);
+    // Without a database there is nothing to store and nothing to
+    // retry; failing would make log_drain_to_db re-copy the whole log
+    // on every tick of a session run without one.
+    if (!app->db) return true;
+    if (entries.empty()) return true;
+    // No elfeed_log on failure: the message would join the very batch
+    // that failed and grow it on every retry.
+    if (sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr)
+        != SQLITE_OK)
+        return false;
     const char *sql =
         "INSERT INTO log_entry (time, kind, message) VALUES (?,?,?)";
-    sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
-        for (const auto &e : entries) {
-            sqlite3_bind_double(stmt, 1, e.time);
-            sqlite3_bind_int(stmt, 2, (int)e.kind);
-            sqlite3_bind_text(stmt, 3, e.message.c_str(), -1,
-                              SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_reset(stmt);
-        }
-        sqlite3_finalize(stmt);
+    Stmt stmt;
+    bool ok = sqlite3_prepare_v2(app->db, sql, -1, &stmt.p, nullptr)
+              == SQLITE_OK;
+    for (size_t i = 0; ok && i < entries.size(); i++) {
+        const LogEntry &e = entries[i];
+        sqlite3_bind_double(stmt, 1, e.time);
+        sqlite3_bind_int(stmt, 2, (int)e.kind);
+        sqlite3_bind_text(stmt, 3, e.message.c_str(), -1,
+                          SQLITE_TRANSIENT);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_reset(stmt);
     }
-    sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr);
+    if (ok && sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr)
+                  == SQLITE_OK)
+        return true;
+    // After SQLITE_FULL or an I/O error SQLite may already have rolled
+    // back, and then this ROLLBACK fails harmlessly.
+    if (!sqlite3_get_autocommit(app->db))
+        sqlite3_exec(app->db, "ROLLBACK", nullptr, nullptr, nullptr);
+    return false;
 }
 
 void db_log_purge(Elfeed *app, double older_than_epoch)
