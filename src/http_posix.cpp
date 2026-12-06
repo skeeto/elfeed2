@@ -11,12 +11,17 @@
 #include <chrono>
 #include <csignal>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <vector>
+
+#ifdef CPPHTTPLIB_ZLIB_SUPPORT
+#include <zlib.h>
+#endif
 
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
 #include <mbedtls/error.h>
@@ -151,6 +156,32 @@ static char ascii_lower(char c)
     return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
 }
 
+// Percent-encode only what can't appear raw in a request line:
+// controls, space, non-ASCII, and the printables browsers also escape
+// in paths. Reserved characters and existing escapes pass through, so
+// the server sees the URL as configured, as WinHTTP sends it.
+// httplib's own encode_path (switched off in configure_client) also
+// escaped ; , + and ', which breaks path parameters and URLs signed
+// over their exact text. httplib still re-encodes the query itself,
+// with no switch to turn that off.
+static std::string escape_target(const std::string &s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>' ||
+            c == '`' || c == '{' || c == '}') {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        } else {
+            out += char(c);
+        }
+    }
+    return out;
+}
+
 struct UrlParts {
     std::string origin;  // lower-case scheme://host[:port], for httplib
     std::string host;    // without IPv6 brackets, for verification
@@ -217,6 +248,7 @@ static bool split_url(const std::string &url, UrlParts &u)
     size_t hash = u.path.find('#');
     if (hash != std::string::npos) u.path.erase(hash);
     if (u.path.empty() || u.path[0] != '/') u.path.insert(0, "/");
+    u.path = escape_target(u.path);
     return true;
 }
 
@@ -348,10 +380,21 @@ public:
 };
 #endif
 
+// split_url already escaped the path. A template so the requires
+// check can fail quietly on an older distro httplib without the knob,
+// where encode_path then leaves those escapes alone anyway.
+template <class Client>
+static void disable_path_encode(Client &cli)
+{
+    if constexpr (requires { cli.set_path_encode(false); })
+        cli.set_path_encode(false);
+}
+
 // Settings shared by feed fetches and downloads.
 static void configure_client(httplib::Client &cli, const UrlParts &u)
 {
     cli.set_follow_location(false);  // we handle redirects
+    disable_path_encode(cli);
     cli.set_compress(false);
     cli.set_keep_alive(false);
     cli.set_socket_options(no_sigpipe);
@@ -438,6 +481,88 @@ static bool is_redirect_status(int status)
            status == 307 || status == 308;
 }
 
+// httplib percent-decodes every response header value but Location,
+// so a validator can come back with a raw CR or LF in it. Sent back,
+// that makes httplib refuse to write the request at all, and the feed
+// would fail on every fetch from then on. Drop such a value instead,
+// both on receipt and for one already stored.
+static bool valid_header_value(const std::string &v)
+{
+    for (unsigned char c : v)
+        if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
+    return true;
+}
+
+// Content-Encoding handling for http_fetch. httplib's own decoder
+// fails the whole response with "Failed to read connection" for any
+// coding but exact lower-case "gzip" and "deflate", including the
+// harmless "identity", "GZIP", "x-gzip", or a bogus "UTF-8" that
+// browsers shrug off. Decode the zlib codings here and hand anything
+// else to the parser untouched.
+[[maybe_unused]] static bool wants_inflate(const std::string &header)
+{
+    int codings = 0;
+    bool zlib = false;
+    size_t i = 0;
+    while (i <= header.size()) {
+        size_t end = header.find(',', i);
+        if (end == std::string::npos) end = header.size();
+        std::string t;
+        for (size_t j = i; j < end; j++)
+            if (header[j] != ' ' && header[j] != '\t')
+                t += ascii_lower(header[j]);
+        if (!t.empty() && t != "identity") {
+            codings++;
+            zlib = t == "gzip" || t == "x-gzip" || t == "deflate";
+        }
+        i = end + 1;
+    }
+    // Stacked codings are vanishingly rare; leave them raw.
+    return codings == 1 && zlib;
+}
+
+#ifdef CPPHTTPLIB_ZLIB_SUPPORT
+// Same zlib setup as httplib's gzip_decompressor: gzip or zlib-wrapped
+// deflate, autodetected, and anything after the end of the stream is
+// ignored.
+class Inflater {
+    z_stream z_{};
+    bool ok_ = false;
+    bool done_ = false;
+public:
+    Inflater() { ok_ = inflateInit2(&z_, 32 + 15) == Z_OK; }
+    ~Inflater() { if (ok_) inflateEnd(&z_); }
+    Inflater(const Inflater &) = delete;
+    Inflater &operator=(const Inflater &) = delete;
+
+    template <class Sink>
+    bool feed(const char *data, size_t n, Sink &&sink)
+    {
+        if (!ok_) return false;
+        char buf[16384];
+        while (n > 0 && !done_) {
+            uInt chunk = (uInt)std::min<size_t>(n, 1u << 30);
+            z_.next_in = (Bytef *)data;
+            z_.avail_in = chunk;
+            do {
+                z_.next_out = (Bytef *)buf;
+                z_.avail_out = sizeof(buf);
+                int r = inflate(&z_, Z_NO_FLUSH);
+                if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR)
+                    return false;
+                size_t got = sizeof(buf) - z_.avail_out;
+                if (got && !sink(buf, got)) return false;
+                if (r == Z_STREAM_END) { done_ = true; break; }
+                if (r == Z_BUF_ERROR) break;
+            } while (z_.avail_in > 0 || z_.avail_out == 0);
+            data += chunk;
+            n -= chunk;
+        }
+        return true;
+    }
+};
+#endif
+
 static void fetch_impl(const HttpRequest &req, HttpResponse &out)
 {
     using clock = std::chrono::steady_clock;
@@ -484,13 +609,12 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
         cli.set_write_timeout(secs, 0);
         configure_client(cli, u);
         // The body goes through a receiver (below) so the response size
-        // can be capped here. That also skips httplib's up-front
-        // reserve(Content-Length), which threw bad_alloc on a bogus
-        // huge length. With a receiver httplib no longer asks for
-        // compression itself, so ask explicitly: some feed servers
-        // (Cloudflare, various nginx configs) gzip regardless, and
-        // decompression still happens before the receiver sees bytes.
-        cli.set_decompress(true);
+        // can be capped here, after decoding. That also skips httplib's
+        // up-front reserve(Content-Length), which threw bad_alloc on a
+        // bogus huge length. Decoding is ours (see wants_inflate), and
+        // with a receiver httplib wouldn't ask for compression anyway,
+        // so ask explicitly. Older distro httplib never asks at all.
+        cli.set_decompress(false);
 
         httplib::Headers headers;
 #ifdef CPPHTTPLIB_ZLIB_SUPPORT
@@ -498,9 +622,9 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
 #endif
         if (!req.user_agent.empty())
             headers.emplace("User-Agent", req.user_agent);
-        if (!req.etag.empty())
+        if (!req.etag.empty() && valid_header_value(req.etag))
             headers.emplace("If-None-Match", req.etag);
-        if (!req.last_modified.empty())
+        if (!req.last_modified.empty() && valid_header_value(req.last_modified))
             headers.emplace("If-Modified-Since", req.last_modified);
 
         LiveGuard live(cli, req.active);
@@ -509,26 +633,53 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
             return;
         }
         std::string body;
-        bool too_large = false, too_slow = false;
-        auto receive = [&](const char *data, size_t n) {
+        bool too_large = false, too_slow = false, bad_coding = false;
+        auto append = [&](const char *data, size_t n) {
             if (n > req.max_body_bytes - body.size()) {
                 too_large = true;
                 return false;
             }
+            body.append(data, n);
+            return true;
+        };
+#ifdef CPPHTTPLIB_ZLIB_SUPPORT
+        std::unique_ptr<Inflater> inflater;
+#endif
+        auto on_response = [&](const httplib::Response &resp) {
+#ifdef CPPHTTPLIB_ZLIB_SUPPORT
+            // A redirect's body is thrown away, so don't let a broken
+            // one fail the hop.
+            if (!is_redirect_status(resp.status) &&
+                wants_inflate(resp.get_header_value("Content-Encoding")))
+                inflater = std::make_unique<Inflater>();
+#else
+            (void)resp;
+#endif
+            return true;
+        };
+        auto receive = [&](const char *data, size_t n) {
             if (bounded && clock::now() > deadline) {
                 too_slow = true;
                 return false;
             }
             if (req.active && !req.active->load()) return false;
-            body.append(data, n);
-            return true;
+#ifdef CPPHTTPLIB_ZLIB_SUPPORT
+            if (inflater) {
+                if (inflater->feed(data, n, append)) return true;
+                bad_coding = !too_large;
+                return false;
+            }
+#endif
+            return append(data, n);
         };
-        auto res = cli.Get(u.path, headers, receive);
+        auto res = cli.Get(u.path, headers, on_response, receive);
         if (!res) {
             if (too_large)
                 out.error = "response too large";
             else if (too_slow)
                 out.error = "timed out";
+            else if (bad_coding)
+                out.error = "corrupt compressed response";
             else if (!live.ok(req.active))
                 out.error = "cancelled";
             else
@@ -548,10 +699,15 @@ static void fetch_impl(const HttpRequest &req, HttpResponse &out)
         // Anything else, including a Location-less redirect: final.
         out.status = res->status;
         out.body = std::move(body);
+        // A percent escape in a validator is still lost (httplib keeps
+        // no raw value), which only costs full refetches of that feed.
         auto etag_it = res->headers.find("ETag");
-        if (etag_it != res->headers.end()) out.etag = etag_it->second;
+        if (etag_it != res->headers.end() &&
+            valid_header_value(etag_it->second))
+            out.etag = etag_it->second;
         auto lm_it = res->headers.find("Last-Modified");
-        if (lm_it != res->headers.end()) out.last_modified = lm_it->second;
+        if (lm_it != res->headers.end() && valid_header_value(lm_it->second))
+            out.last_modified = lm_it->second;
         if (current_url != req.url) out.final_url = current_url;
         return;
     }
