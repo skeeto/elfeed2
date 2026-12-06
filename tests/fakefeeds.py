@@ -15,16 +15,18 @@ deterministic per feed (driven by a per-feed RNG seed) so
 re-fetching the same URL returns the same entries unless you
 pass --rotate.
 
-The script also prints an Elfeed2 config snippet to stdout that
-you can paste into the file passed to `--config` on the
-elfeed2 command line. Combine with `--db` for a fully isolated
+--print-config writes an Elfeed2 config listing every feed to
+stdout and exits without serving; pass the same --port and
+--feeds as the server. Combine with `--db` for a fully isolated
 test instance:
 
-    python3 tests/fakefeeds.py --feeds 50 > /tmp/elfeed2-test.conf
+    python3 tests/fakefeeds.py --feeds 50 --print-config > /tmp/elfeed2-test.conf
+    python3 tests/fakefeeds.py --feeds 50
     elfeed2 --db /tmp/elfeed2-test.db --config /tmp/elfeed2-test.conf
 
-Press F5 inside Elfeed2 to fetch all feeds in parallel and
-watch the Log panel + Downloads panel under realistic load.
+Press F5 (Cmd+R on macOS, or `f` anywhere) inside Elfeed2 to
+fetch all feeds in parallel and watch the Log panel + Downloads
+panel under realistic load.
 """
 
 import argparse
@@ -46,6 +48,10 @@ WORDS = (
 ).split()
 
 
+# Entries per feed that get fresh ids each minute under --rotate.
+ROTATE_NEW = 2
+
+
 def words(rng, n):
     return " ".join(rng.choice(WORDS) for _ in range(n))
 
@@ -55,8 +61,9 @@ def render_feed(feed_id: int, n_entries: int, rotate: bool) -> bytes:
     unless rotate=True (in which case content shifts by current
     minute, useful for testing 'new entries on refetch')."""
     seed = feed_id * 7919
+    minute = int(time.time()) // 60
     if rotate:
-        seed += int(time.time()) // 60
+        seed += minute
     rng = random.Random(seed)
     title = "Fake Feed " + str(feed_id) + " — " + words(rng, 3)
     entries = []
@@ -65,6 +72,13 @@ def render_feed(feed_id: int, n_entries: int, rotate: bool) -> bytes:
         entry_title = words(rng, rng.randint(3, 10)).capitalize()
         # Entries dated within the last 30 days, deterministic
         published = (time.time() - rng.randint(0, 30 * 86400))
+        if rotate and i < ROTATE_NEW:
+            # A few unseen ids per minute exercise the insert path;
+            # the rest keep stable ids so refetches still go through
+            # the merge / tag-preservation path instead of adding
+            # feeds x entries rows every minute.
+            entry_id = "urn:fakefeed:%d:m%d:%d" % (feed_id, minute, i)
+            published = minute * 60
         # ISO-8601 UTC
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                            time.gmtime(published))
@@ -168,8 +182,10 @@ def main():
         help="Fraction of requests to fail with HTTP 500 "
              "(default 0; try 0.1 to exercise the retry path)")
     p.add_argument("--rotate", action="store_true",
-        help="Roll the per-minute seed so refetches return new "
-             "entries (exercises the merge / unread tag path)")
+        help="Roll the per-minute seed so refetches change titles "
+             "and content, and give a couple of entries per feed "
+             "new ids each minute (exercises the insert and the "
+             "merge / unread tag paths)")
     p.add_argument("--print-config", action="store_true",
         help="Print an Elfeed2 config snippet listing every feed "
              "URL, then exit without serving.  Pipe to a file you "
