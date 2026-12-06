@@ -162,6 +162,19 @@ static void apply_tag_rules(Entry &entry, const std::vector<TagRule> &rules)
     }
 }
 
+// Must match url_host in feed.cpp, which derives the entry namespace.
+static std::string entry_namespace_host(const std::string &url)
+{
+    auto start = url.find("://");
+    if (start == std::string::npos) return url;
+    start += 3;
+    auto end = url.find('/', start);
+    if (end == std::string::npos) end = url.size();
+    auto colon = url.find(':', start);
+    if (colon != std::string::npos && colon < end) end = colon;
+    return url.substr(start, end - start);
+}
+
 bool fetch_process_results(Elfeed *app)
 {
     std::vector<FetchResult> results;
@@ -262,9 +275,14 @@ bool fetch_process_results(Elfeed *app)
             // changes, so repeated fetches of a stable redirect
             // chain don't spam the log on every cycle.
             if (feed->canonical_url != r.final_url) {
-                elfeed_log(app, LOG_INFO,
-                           "%s -> %s (consider updating config)",
-                           r.url.c_str(), r.final_url.c_str());
+                // Entries are keyed by the configured URL's host, so
+                // following the advice across hosts would re-add every
+                // item still in the feed as a new, unread duplicate.
+                bool same_ns = entry_namespace_host(r.url) ==
+                               entry_namespace_host(r.final_url);
+                elfeed_log(app, LOG_INFO, "%s -> %s%s", r.url.c_str(),
+                           r.final_url.c_str(),
+                           same_ns ? " (consider updating config)" : "");
             }
             feed->canonical_url = r.final_url;
         }
