@@ -364,8 +364,10 @@ Stepping back to an entry just marked with `u` marks it read again; use
 
 Images in the body are fetched in the background and cached. Those
 wider than the preview shrink to fit it, and clicking a shrunk image
-opens the original in the browser. `inline-images no` in the config
-skips fetching them altogether.
+opens the original in the browser. An image too large to decode
+quickly (over 1 MiB, or a huge pixel count) appears as a link to the
+original instead. `inline-images no` in the config skips fetching them
+altogether.
 
 ### Zoom
 
