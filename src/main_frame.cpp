@@ -1358,9 +1358,9 @@ void MainFrame::on_show_config(wxCommandEvent &)
 // Why `url` can't be subscribed as typed, or nullptr if it can. The
 // URL becomes a line of a line-oriented config file, so anything the
 // parser would split or reinterpret must be refused: whitespace ends
-// the token, a newline would start a new directive, and the
-// tokenizer's per-byte isspace makes non-ASCII bytes locale-
-// dependent. Pasted URLs are percent-encoded anyway.
+// the token and a newline would start a new directive. Non-ASCII is
+// refused too, so the file holds the percent-encoded form a request
+// line needs; pasted URLs are percent-encoded already.
 static const char *subscribe_url_error(const std::string &url)
 {
     for (unsigned char c : url)
