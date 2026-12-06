@@ -2646,8 +2646,9 @@ void MainFrame::action_edit_tags(bool add)
 
     visual_anchor_ = -1;
     update_status();
-    if (std::binary_search(tags.begin(), tags.end(), "unread"))
-        refresh_feed_counts();
+    // Any tag, not just unread: the category headers count unread
+    // entries per tag, so tagging an unread entry "news" moves them.
+    if (!changed.empty()) refresh_feed_counts();
     // Not gated on the pane: refresh_tags must also run while hidden.
     for (const Entry *e : changed) preview_tags_changed(*e);
 
