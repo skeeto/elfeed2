@@ -1,6 +1,17 @@
 cmake_minimum_required(VERSION 3.25)
 project(elfeed2 VERSION 0.4.0 LANGUAGES C CXX)
 
+# Single-config generators otherwise compile everything, wxWidgets and
+# SQLite included, with no -O and no NDEBUG: several times slower, and
+# wx asserts pop up as dialogs. wx's own Debug default is a no-op since
+# project() has already created the empty cache entry, which is also
+# why this needs FORCE. An explicit -DCMAKE_BUILD_TYPE wins, and
+# multi-config generators are left alone.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING
+      "Build type for single-config generators" FORCE)
+endif()
+
 # Local CMake modules (helpers + per-dep Fetch<X>.cmake files).
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FetchContentBundled)
