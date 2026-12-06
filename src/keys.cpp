@@ -23,17 +23,22 @@ int command_char(const wxKeyEvent &e)
         if (code > 0x20 && code < 0x7F && !e.ShiftDown()) return code;
         return 0;
     }
+    bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    // A letter key on a non-Latin layout (Cyrillic, Greek, Hebrew,
+    // ...). Every port reports the Latin letter of the key as its
+    // code, which is how these layouts have reached j/k all along.
+    // Only letter keys: the AZERTY `é` key reports '2', and must not
+    // arm a count. Where such a key types ASCII punctuation (Greek Q
+    // is `;`), the Latin letter still wins, but only on a layout that
+    // is non-Latin, since Dvorak's `'` on the Q key is meant as typed.
+    if (!letter && c && !e.HasModifiers() && code >= 'A' && code <= 'Z' &&
+        (c >= 0x80 || (c > 0x20 && c < 0x7F && layout_non_latin(e))))
+        return e.ShiftDown() ? code : code - 'A' + 'a';
     if (c > 0x20 && c < 0x7F) {
         if (c >= 'a' && c <= 'z' && e.ShiftDown()) c -= 'a' - 'A';
         else if (c >= 'A' && c <= 'Z' && !e.ShiftDown()) c += 'a' - 'A';
         return (int)c;
     }
-    // A non-Latin letter (Cyrillic, Greek, Hebrew, ...). Every port
-    // reports the Latin letter of the key as its code, which is how
-    // these layouts have reached j/k all along. Only letters: the
-    // AZERTY `é` key reports '2', and must not arm a count.
-    if (c >= 0x80 && !e.HasModifiers() && code >= 'A' && code <= 'Z')
-        return e.ShiftDown() ? code : code - 'A' + 'a';
     return 0;
 }
 
@@ -76,6 +81,15 @@ uint32_t key_event_char(const wxKeyEvent &e)
         if (msw_key_char(vk, scan, state, hkl) == c) return 0;
     }
     return c;
+}
+
+bool layout_non_latin(const wxKeyEvent &)
+{
+    HKL hkl = GetKeyboardLayout(0);
+    unsigned scan = 0x1E;  // the US `A` position on every PC keyboard
+    unsigned vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, hkl);
+    BYTE state[256] = {};
+    return msw_key_char(vk, scan, state, hkl) >= 0x80;
 }
 
 void watch_composition(wxWindow *) {}
@@ -127,6 +141,24 @@ uint32_t key_event_char(const wxKeyEvent &e)
     return c;
 }
 
+bool layout_non_latin(const wxKeyEvent &)
+{
+    GdkKeymap *map = gdk_keymap_get_for_display(gdk_display_get_default());
+    int group = 0;
+    if (GdkEvent *ev = gtk_get_current_event()) {
+        if (ev->type == GDK_KEY_PRESS) group = ev->key.group;
+        gdk_event_free(ev);
+    }
+    // 38 is the US `A` position: evdev's KEY_A plus the X offset of
+    // 8, which GDK keeps on Wayland too.
+    guint keyval;
+    if (!gdk_keymap_translate_keyboard_state(map, 38, (GdkModifierType)0,
+                                             group, &keyval,
+                                             nullptr, nullptr, nullptr))
+        return false;
+    return gdk_keyval_to_unicode(keyval) >= 0x80;
+}
+
 static const char composing_key[] = "elfeed2-composing";
 
 static void on_preedit_changed(GtkEntry *entry, gchar *preedit, gpointer)
@@ -155,6 +187,7 @@ bool text_composing(wxWindow *w)
 #elif !defined(__WXOSX__)
 
 uint32_t key_event_char(const wxKeyEvent &) { return KEY_CHAR_UNKNOWN; }
+bool layout_non_latin(const wxKeyEvent &) { return false; }
 void watch_composition(wxWindow *) {}
 bool text_composing(wxWindow *) { return false; }
 

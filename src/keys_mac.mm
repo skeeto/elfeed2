@@ -59,6 +59,19 @@ uint32_t key_event_char(const wxKeyEvent &e)
     return c;
 }
 
+bool layout_non_latin(const wxKeyEvent &)
+{
+    TISInputSourceRef src = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!src) return false;
+    bool r = false;
+    CFDataRef data = (CFDataRef)TISGetInputSourceProperty(
+        src, kTISPropertyUnicodeKeyLayoutData);
+    if (data)
+        r = mac_key_char(CFDataGetBytePtr(data), kVK_ANSI_A, 0) >= 0x80;
+    CFRelease(src);
+    return r;
+}
+
 void watch_composition(wxWindow *) {}
 
 // CHAR_HOOK comes from the field editor's keyDown: before the input

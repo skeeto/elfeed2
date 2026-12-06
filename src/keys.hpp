@@ -23,7 +23,8 @@ class wxWindow;
 // Letters take their case from Shift alone, never Caps Lock, as the
 // key-code dispatch did. On non-Latin layouts (Russian, Greek, ...)
 // a letter key falls back to the Latin letter the port reports, so
-// those users keep the bindings they had.
+// those users keep the bindings they had, even where the key types
+// punctuation (Greek Q is `;`, Hebrew Q is `/`).
 int command_char(const wxKeyEvent &e);
 
 // True while an input method is composing in text control `w`: the
@@ -40,6 +41,13 @@ bool text_composing(wxWindow *w);
 // can't say (no layout data), so the caller uses the key code.
 constexpr uint32_t KEY_CHAR_UNKNOWN = 0xFFFFFFFF;
 uint32_t key_event_char(const wxKeyEvent &e);
+
+// True when the active layout writes a non-Latin script, judged by
+// the key in the US `A` position typing a non-ASCII character. That
+// tells Greek, where the Q key's `;` stands in for `q`, apart from
+// Dvorak, where the same key's `'` really is meant (and where the
+// macOS "QWERTY Cmd" variant and GTK still report it as Q).
+bool layout_non_latin(const wxKeyEvent &e);
 
 // Per-platform translators behind command_char, free of wx so they
 // can be exercised against arbitrary layouts. They return the UTF-16
