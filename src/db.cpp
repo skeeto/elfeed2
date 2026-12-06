@@ -126,9 +126,9 @@ CREATE INDEX IF NOT EXISTS idx_log_entry_time
     ON log_entry(time);
 
 -- Full-text search index over every entry's title + link + content.
--- Shadows the main entry table via rowid: triggers below mirror
--- INSERT / UPDATE / DELETE so the two stay in lockstep without the
--- write paths needing to know about FTS. The default unicode61
+-- Shadows the main entry table via rowid. db_add_entries, the only
+-- writer of entry rows, writes it at the end of each batch; the
+-- DELETE trigger below covers removals. The default unicode61
 -- tokenizer case-folds and splits on unicode word boundaries,
 -- which matches what a feed reader's bare keyword filter wants
 -- (no special tokenizer knobs, same behavior on every platform).
@@ -137,28 +137,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
     tokenize='unicode61'
 );
 
-CREATE TRIGGER IF NOT EXISTS entry_fts_ai AFTER INSERT ON entry
-BEGIN
-    INSERT INTO entry_fts(rowid, title, link, content)
-    VALUES (new.rowid, new.title, new.link, new.content);
-END;
-
 CREATE TRIGGER IF NOT EXISTS entry_fts_ad AFTER DELETE ON entry
 BEGIN
     DELETE FROM entry_fts WHERE rowid = old.rowid;
 END;
 
--- db_add_entries uses ON CONFLICT(namespace,id) DO UPDATE on
--- refetches, which fires AFTER UPDATE (not INSERT+DELETE), so
--- the rowid is stable and we just refresh the indexed columns.
-CREATE TRIGGER IF NOT EXISTS entry_fts_au AFTER UPDATE ON entry
-BEGIN
-    UPDATE entry_fts SET
-        title   = new.title,
-        link    = new.link,
-        content = new.content
-    WHERE rowid = old.rowid;
-END;
+-- INSERT and UPDATE triggers once mirrored entry writes into
+-- entry_fts. A trigger makes the entry upsert a multi-write
+-- statement with a statement journal, and opening one inside a
+-- transaction makes FTS5 flush its pending data, so every entry
+-- became its own index segment: a classic import took three times
+-- as long. db_add_entries now writes the index itself after all row
+-- writes in a batch.
+DROP TRIGGER IF EXISTS entry_fts_ai;
+DROP TRIGGER IF EXISTS entry_fts_au;
 )";
 
 // --- Database operations ---
@@ -499,10 +491,11 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     // content so the pair stays consistent.
     //
     // The WHERE skips the write when nothing changed. Without it
-    // SQLite rewrites the row anyway and entry_fts_au re-tokenizes
-    // the whole document, for every entry of every feed that answers
-    // 200 instead of 304. IS NOT rather than != because empty
-    // content and content_type are bound as NULL.
+    // SQLite rewrites the row anyway, and the entry's FTS document
+    // gets re-tokenized, for every entry of every feed that answers
+    // 200 instead of 304. sqlite3_changes() then reads 0, which is
+    // how the FTS pass below knows to skip it. IS NOT rather than !=
+    // because empty content and content_type are bound as NULL.
     const char *upsert =
         "INSERT INTO entry (namespace,id,feed_url,title,link,date,"
         "content,content_type)"
@@ -525,18 +518,27 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     // elfeed-entry-merge, which preserves the existing entry's tag
     // set verbatim across a refetch. Without this, every refetch
     // would silently restore "unread" on entries the user has read.
+    // Its rowid is the entry's FTS key when the upsert updates.
     const char *exists_sql =
-        "SELECT 1 FROM entry WHERE namespace=? AND id=?";
+        "SELECT rowid FROM entry WHERE namespace=? AND id=?";
 
     // Tag insert is only used when an entry is new (see above).
     const char *tag_sql =
         "INSERT OR IGNORE INTO entry_tag (namespace,entry_id,tag)"
         " VALUES (?,?,?)";
 
-    // Authors and enclosures come from the feed; refresh on each write
-    // by wiping the existing rows for this (namespace,entry_id) and
-    // re-inserting. This lets a re-fetched entry swap its author list
-    // without leaving stale rows behind.
+    // Authors and enclosures come from the feed. When a refetched
+    // entry's list differs from the stored one, wipe the rows for
+    // this (namespace,entry_id) and re-insert, so a swapped list
+    // leaves no stale rows. An unchanged list is left alone: deleting
+    // and re-inserting it gave the rows new rowids and dirtied pages
+    // for every entry of every feed that answered 200.
+    const char *author_sel =
+        "SELECT name,email,uri FROM entry_author"
+        " WHERE namespace=? AND entry_id=? ORDER BY seq";
+    const char *enc_sel =
+        "SELECT url,type,length FROM entry_enclosure"
+        " WHERE namespace=? AND entry_id=? ORDER BY seq";
     const char *author_del =
         "DELETE FROM entry_author WHERE namespace=? AND entry_id=?";
     const char *author_ins =
@@ -548,12 +550,25 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         "INSERT INTO entry_enclosure (namespace,entry_id,seq,url,type,length)"
         " VALUES (?,?,?,?,?,?)";
 
-    Stmt stmt, exists_stmt, tag_stmt;
-    Stmt auth_del_stmt, auth_ins_stmt, enc_del_stmt, enc_ins_stmt;
+    // Single-row VALUES, not INSERT ... SELECT: a SELECT source makes
+    // it a multi-write statement, which would flush FTS5's pending
+    // data per entry all over again. REPLACE covers updated entries
+    // and an entry seen twice in one batch.
+    const char *fts_sel =
+        "SELECT title,link,content FROM entry WHERE rowid=?";
+    const char *fts_ins =
+        "INSERT OR REPLACE INTO entry_fts(rowid,title,link,content)"
+        " VALUES (?,?,?,?)";
 
-    // A database created with FTS5 can't compile the entry_fts
-    // triggers on a library without it, so every write here fails to
-    // prepare. Say so rather than dropping every entry silently.
+    Stmt stmt, exists_stmt, tag_stmt;
+    Stmt auth_sel_stmt, auth_del_stmt, auth_ins_stmt;
+    Stmt enc_sel_stmt, enc_del_stmt, enc_ins_stmt;
+    Stmt fts_sel_stmt, fts_ins_stmt;
+
+    // A library without FTS5 can't prepare the entry_fts write, and
+    // on a database created with FTS5 not even the entry upsert
+    // (the DELETE trigger names entry_fts). Say so rather than
+    // dropping every entry silently.
     auto prep = [&](const char *sql, Stmt &out) {
         if (sqlite3_prepare_v2(app->db, sql, -1, &out.p, nullptr)
             == SQLITE_OK)
@@ -565,8 +580,11 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
     if (!prep(upsert, stmt) ||
         !prep(exists_sql, exists_stmt) ||
         !prep(tag_sql, tag_stmt) ||
+        !prep(author_sel, auth_sel_stmt) ||
         !prep(author_del, auth_del_stmt) || !prep(author_ins, auth_ins_stmt) ||
-        !prep(enc_del, enc_del_stmt) || !prep(enc_ins, enc_ins_stmt))
+        !prep(enc_sel, enc_sel_stmt) ||
+        !prep(enc_del, enc_del_stmt) || !prep(enc_ins, enc_ins_stmt) ||
+        !prep(fts_sel, fts_sel_stmt) || !prep(fts_ins, fts_ins_stmt))
         return false;
 
     // The batch is all or nothing. On SQLITE_FULL, SQLITE_IOERR and
@@ -588,9 +606,61 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         return rc == SQLITE_DONE || rc == SQLITE_ROW;
     };
 
+    // The inserts bind empty strings, never NULL, but treat NULL as
+    // empty anyway so rows written by anything else still compare.
+    auto col = [](sqlite3_stmt *s, int i) {
+        auto *t = (const char *)sqlite3_column_text(s, i);
+        return std::string(t ? t : "");
+    };
+    // Whether the stored rows equal the parsed list: 1 equal, 0 not,
+    // -1 on a read error.
+    auto same_authors = [&](const Entry &e) {
+        sqlite3_bind_text(auth_sel_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(auth_sel_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
+        size_t i = 0;
+        int rc, same = 1;
+        while ((rc = sqlite3_step(auth_sel_stmt)) == SQLITE_ROW) {
+            if (i >= e.authors.size() ||
+                col(auth_sel_stmt, 0) != e.authors[i].name ||
+                col(auth_sel_stmt, 1) != e.authors[i].email ||
+                col(auth_sel_stmt, 2) != e.authors[i].uri) {
+                same = 0;
+                break;
+            }
+            i++;
+        }
+        sqlite3_reset(auth_sel_stmt);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) return -1;
+        return same && i == e.authors.size() ? 1 : 0;
+    };
+    auto same_enclosures = [&](const Entry &e) {
+        sqlite3_bind_text(enc_sel_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(enc_sel_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
+        size_t i = 0;
+        int rc, same = 1;
+        while ((rc = sqlite3_step(enc_sel_stmt)) == SQLITE_ROW) {
+            if (i >= e.enclosures.size() ||
+                col(enc_sel_stmt, 0) != e.enclosures[i].url ||
+                col(enc_sel_stmt, 1) != e.enclosures[i].type ||
+                sqlite3_column_int64(enc_sel_stmt, 2) !=
+                    (sqlite3_int64)e.enclosures[i].length) {
+                same = 0;
+                break;
+            }
+            i++;
+        }
+        sqlite3_reset(enc_sel_stmt);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) return -1;
+        return same && i == e.enclosures.size() ? 1 : 0;
+    };
+
     if (sqlite3_exec(app->db, "BEGIN", nullptr, nullptr, nullptr)
         != SQLITE_OK)
         return fail("begin");
+
+    // Rowids whose title, link or content was written, for the FTS
+    // pass after the loop.
+    std::vector<sqlite3_int64> fts_rowids;
 
     for (auto &e : entries) {
         // First-sight check: tags only flow through on INSERT, not on
@@ -600,10 +670,12 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         sqlite3_bind_text(exists_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(exists_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
         int erc = sqlite3_step(exists_stmt);
+        bool existed = erc == SQLITE_ROW;
+        sqlite3_int64 rowid =
+            existed ? sqlite3_column_int64(exists_stmt, 0) : 0;
         sqlite3_reset(exists_stmt);
         if (erc != SQLITE_ROW && erc != SQLITE_DONE)
             return fail("lookup");
-        bool existed = erc == SQLITE_ROW;
 
         sqlite3_bind_text(stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
@@ -620,6 +692,7 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
         else
             sqlite3_bind_null(stmt, 8);
         int urc = sqlite3_step(stmt);
+        bool written = urc == SQLITE_DONE && sqlite3_changes(app->db) > 0;
         sqlite3_reset(stmt);
         if (urc != SQLITE_DONE) {
             // A constraint failure (say, a feed row that isn't there)
@@ -635,6 +708,9 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
             }
             return fail("insert entry");
         }
+        if (written)
+            fts_rowids.push_back(existed ? rowid
+                                         : sqlite3_last_insert_rowid(app->db));
 
         if (!existed) {
             for (auto &tag : e.tags) {
@@ -645,11 +721,14 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
             }
         }
 
-        // Refresh authors: delete existing, insert current list.
-        sqlite3_bind_text(auth_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(auth_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
-        if (!step(auth_del_stmt)) return fail("delete authors");
-        for (size_t i = 0; i < e.authors.size(); i++) {
+        int same = existed ? same_authors(e) : 1;
+        if (same < 0) return fail("read authors");
+        if (existed && !same) {
+            sqlite3_bind_text(auth_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(auth_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
+            if (!step(auth_del_stmt)) return fail("delete authors");
+        }
+        for (size_t i = 0; (!existed || !same) && i < e.authors.size(); i++) {
             const Author &a = e.authors[i];
             sqlite3_bind_text(auth_ins_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(auth_ins_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
@@ -660,11 +739,14 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
             if (!step(auth_ins_stmt)) return fail("insert author");
         }
 
-        // Refresh enclosures.
-        sqlite3_bind_text(enc_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(enc_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
-        if (!step(enc_del_stmt)) return fail("delete enclosures");
-        for (size_t i = 0; i < e.enclosures.size(); i++) {
+        same = existed ? same_enclosures(e) : 1;
+        if (same < 0) return fail("read enclosures");
+        if (existed && !same) {
+            sqlite3_bind_text(enc_del_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(enc_del_stmt, 2, e.id.c_str(), -1, SQLITE_TRANSIENT);
+            if (!step(enc_del_stmt)) return fail("delete enclosures");
+        }
+        for (size_t i = 0; (!existed || !same) && i < e.enclosures.size(); i++) {
             const Enclosure &enc = e.enclosures[i];
             sqlite3_bind_text (enc_ins_stmt, 1, e.namespace_.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text (enc_ins_stmt, 2, e.id.c_str(),         -1, SQLITE_TRANSIENT);
@@ -674,6 +756,24 @@ bool db_add_entries(Elfeed *app, std::vector<Entry> &entries)
             sqlite3_bind_int64(enc_ins_stmt, 6, (sqlite3_int64)enc.length);
             if (!step(enc_ins_stmt)) return fail("insert enclosure");
         }
+    }
+
+    // Index after every row write in the batch: any statement with a
+    // statement journal (the upsert, the tag inserts) flushes FTS5's
+    // pending data, so interleaving would cut a segment per entry.
+    for (sqlite3_int64 r : fts_rowids) {
+        sqlite3_bind_int64(fts_sel_stmt, 1, r);
+        if (sqlite3_step(fts_sel_stmt) != SQLITE_ROW) {
+            sqlite3_reset(fts_sel_stmt);
+            return fail("read entry for index");
+        }
+        sqlite3_bind_int64(fts_ins_stmt, 1, r);
+        for (int i = 0; i < 3; i++)
+            sqlite3_bind_value(fts_ins_stmt, i + 2,
+                               sqlite3_column_value(fts_sel_stmt, i));
+        bool ok = step(fts_ins_stmt);
+        sqlite3_reset(fts_sel_stmt);
+        if (!ok) return fail("index entry");
     }
 
     if (sqlite3_exec(app->db, "COMMIT", nullptr, nullptr, nullptr)
