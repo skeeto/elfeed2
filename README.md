@@ -231,20 +231,30 @@ of the same letter.
 ### Filter syntax
 
 The filter bar controls which entries are displayed. Press **s** or
-**/** to edit the filter, **Enter** to submit, **Escape** to cancel.
-Tokens are space-separated:
+**/** to edit the filter, and **Enter** or **Escape** to submit it and
+return to the list. Tokens are space-separated:
 
-| Prefix | Meaning                       | Example               |
-|--------|-------------------------------|-----------------------|
-| `+`    | Must have tag                 | `+unread`             |
-| `-`    | Must not have tag             | `-junk`               |
-| `@`    | Age limit                     | `@6-months-ago`       |
-| `@`    | Age range                     | `@1-year-ago--1-week` |
-| `#`    | Limit result count            | `#50`                 |
-| `=`    | Feed URL must contain         | `=example.com`        |
-| `~`    | Feed URL must not contain     | `~spam.example`       |
-| `!`    | Title must not match          | `!sponsor`            |
-| (bare) | Title must match              | `linux`               |
+| Prefix | Meaning                            | Example               |
+|--------|------------------------------------|-----------------------|
+| `+`    | Must have tag                      | `+unread`             |
+| `-`    | Must not have tag                  | `-junk`               |
+| `@`    | Age limit                          | `@6-months-ago`       |
+| `@`    | Age range                          | `@1-year-ago--1-week` |
+| `#`    | Limit result count                 | `#50`                 |
+| `=`    | Feed URL or title contains         | `=example.com`        |
+| `~`    | Feed URL or title must not contain | `~spam.example`       |
+| `!`    | Must not match                     | `!sponsor`            |
+| (bare) | Must match                         | `linux`               |
+
+`=` and `~` ignore case and match substrings, not regular
+expressions, since feed URLs are full of regex metacharacters. A bare
+term that is a plain word (letters, digits and `_`) matches a whole
+word in the entry's title, link or content. Any other bare term is a
+case-insensitive regular expression over the title and link. A `!`
+term hides what it matches: alongside a plain bare word, a plain
+`!word` is a whole-word match over title, link and content; otherwise
+a `!` term is a case-insensitive regular expression over title and
+link.
 
 Age units: `year`/`y`, `month`/`M`, `week`/`w`, `day`/`d`, `hour`/`h`,
 `min`, `sec`/`s`. Suffixes like `-ago` and `-old` are ignored.
@@ -307,8 +317,8 @@ that digit away from counting.
 
 | Key         | Action                                   |
 |-------------|------------------------------------------|
-| `Enter`     | Submit filter                            |
-| `Escape`    | Cancel and restore previous filter       |
+| `Enter`     | Submit filter and return to the list     |
+| `Escape`    | Submit filter and return to the list     |
 | `Backspace` | Delete character                         |
 | `Ctrl+W`    | Delete word                              |
 

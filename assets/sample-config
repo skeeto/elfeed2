@@ -20,14 +20,22 @@ yt-dlp-program       yt-dlp
 yt-dlp-arg           --no-warnings
 yt-dlp-arg           --embed-metadata
 
-# Initial filter applied to the entry list at startup. This is also
-# what Reset Layout falls back to. Filter syntax:
+# Filter shown in the entry list on first launch, before any filter
+# has been saved; after that the last filter is restored. Syntax:
 #   +tag    must have tag         -tag    must NOT have tag
 #   @age    newer than            (e.g. @6-months-ago, @1-week)
 #   @a--b   between two ages      (e.g. @1-year-ago--1-week)
-#   =text   feed URL contains     ~text   feed URL must not contain
-#   !text   title regex must NOT match    bare term: title regex
+#   =text   feed URL or title contains
+#   ~text   feed URL or title must NOT contain
+#   word    plain word (letters, digits, _): whole word in title,
+#           link or content
+#   text    any other bare term: case-insensitive regex over
+#           title and link
+#   !text   must NOT match: whole word over title, link and
+#           content when there's also a plain word, otherwise a
+#           case-insensitive regex over title and link
 #   #N      cap result count to N
+# = and ~ ignore case and match substrings, not regexes.
 default-filter       @6-months-ago +unread
 
 # Number of feeds to fetch in parallel.
