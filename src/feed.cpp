@@ -596,6 +596,11 @@ static std::string generate_id(const std::string &content,
     return "urn:sha1:" + sha1_hex(content);
 }
 
+// Entries kept from one parse. A 150 KB gzip response can inflate to
+// millions of empty <item/>, each becoming an Entry and a DB upsert
+// on the UI thread. Real feeds carry tens, archives a few thousand.
+static constexpr size_t max_entries = 10000;
+
 // --- Atom parsing ---
 
 static std::string atom_node_content(pugi::xml_node content_node)
@@ -709,6 +714,7 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
     std::string xml_base = resolve_base(url, attr_val(feed_node, "base"));
 
     for (auto entry_node : find_children(feed_node, "entry")) {
+        if (result.entries.size() >= max_entries) break;
         Entry e;
         e.feed_url = url;
         e.namespace_ = ns;
@@ -832,6 +838,7 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
     std::string ns = url_to_namespace(url);
 
     for (auto item : find_children(channel, "item")) {
+        if (result.entries.size() >= max_entries) break;
         Entry e;
         e.feed_url = url;
         e.namespace_ = ns;
@@ -913,6 +920,7 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
     std::string ns = url_to_namespace(url);
 
     for (auto item : find_children(rdf, "item")) {
+        if (result.entries.size() >= max_entries) break;
         Entry e;
         e.feed_url = url;
         e.namespace_ = ns;
@@ -952,18 +960,76 @@ static FeedType detect_feed_type(pugi::xml_node root)
     return FeedType::UNKNOWN;
 }
 
+// True if the body should be transcoded from Windows-1252. pugixml
+// decodes Latin-1 itself but knows nothing of Windows-1252, and
+// treats everything it doesn't recognise as UTF-8, so every é in such
+// a feed became an invalid byte that blanked its whole title. Latin-1
+// is included because browsers decode it as Windows-1252 (HTML5), and
+// feeds labelled that way use 0x80-0x9F for curly quotes and dashes.
+// A Windows-1252 label on a body that is valid UTF-8 is left to
+// pugixml as before: sites that moved to UTF-8 often kept the old
+// declaration, and real Windows-1252 text with any byte past ASCII
+// is almost never valid UTF-8.
+static bool wants_windows1252(const std::string &body)
+{
+    if (!body.starts_with("<?xml")) return false;
+    size_t end = body.find("?>");
+    if (end == std::string::npos || end > 256) return false;
+    std::string decl = body.substr(0, end);
+    for (auto &c : decl) c = (char)std::tolower((unsigned char)c);
+    size_t p = decl.find("encoding");
+    if (p == std::string::npos) return false;
+    p = decl.find_first_of("\"'", p);
+    if (p == std::string::npos) return false;
+    size_t q = decl.find(decl[p], p + 1);
+    if (q == std::string::npos) return false;
+    std::string enc = decl.substr(p + 1, q - p - 1);
+    if (enc == "iso-8859-1" || enc == "latin1") return true;
+    return (enc == "windows-1252" || enc == "cp1252" || enc == "x-cp1252") &&
+           !utf8_valid(body);
+}
+
+// Display strings must be valid UTF-8: every wx display site uses
+// strict FromUTF8, which turns a single bad byte (a mislabelled
+// legacy encoding, a description truncated mid-character, a pair of
+// surrogate references) into an empty string. Ids and links are left
+// byte-for-byte alone so existing entries keep matching.
+static void sanitize_result(FeedParseResult &result)
+{
+    result.feed_title = utf8_sanitize(result.feed_title);
+    result.feed_author = utf8_sanitize(result.feed_author);
+    for (auto &e : result.entries) {
+        e.title = utf8_sanitize(e.title);
+        e.content = utf8_sanitize(e.content);
+        for (auto &a : e.authors) {
+            a.name = utf8_sanitize(a.name);
+            a.email = utf8_sanitize(a.email);
+        }
+    }
+}
+
 FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
 {
     FeedParseResult result;
+
+    std::string transcoded;
+    const std::string *body = &xml_body;
+    pugi::xml_encoding encoding = pugi::encoding_auto;
+    if (wants_windows1252(xml_body)) {
+        transcoded = windows1252_to_utf8(xml_body);
+        body = &transcoded;
+        encoding = pugi::encoding_utf8;
+    }
 
     pugi::xml_document doc;
     // parse_ws_pcdata keeps the whitespace between inline elements in
     // XHTML content ("<b>a</b> <i>b</i>"); node_text skips those
     // nodes everywhere else.
-    auto parse_result = doc.load_buffer(xml_body.data(), xml_body.size(),
+    auto parse_result = doc.load_buffer(body->data(), body->size(),
                                         pugi::parse_default |
                                         pugi::parse_cdata |
-                                        pugi::parse_ws_pcdata);
+                                        pugi::parse_ws_pcdata,
+                                        encoding);
     if (!parse_result) {
         // Expose the pugixml failure as a "parse_error" pseudo-title so
         // it shows up in the fetch log instead of silently giving 0
@@ -972,8 +1038,11 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
         // XML. Include a short prefix of the body for quick diagnosis.
         std::string prefix = xml_body.substr(
             0, std::min<size_t>(32, xml_body.size()));
-        // Replace unprintable bytes with '.'
-        for (auto &c : prefix) if ((unsigned char)c < 0x20) c = '.';
+        // Replace unprintable bytes with '.', including everything
+        // past ASCII: a binary body or a character cut at byte 32
+        // would make the string invalid UTF-8, which displays as blank.
+        for (auto &c : prefix)
+            if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7E) c = '.';
         result.feed_title = std::string("parse_error: ") +
                             parse_result.description() +
                             " [body: " + prefix + "]";
@@ -990,5 +1059,6 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body)
     case FeedType::UNKNOWN: break;
     }
 
+    sanitize_result(result);
     return result;
 }

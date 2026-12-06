@@ -117,15 +117,27 @@ static size_t cesu_surrogate(const std::string &s, size_t i, uint32_t &cp)
     return 3;
 }
 
-std::string utf8_sanitize(const std::string &s)
+// Length of the longest valid UTF-8 prefix of s.
+static size_t utf8_valid_prefix(const std::string &s)
 {
-    // Fast path: almost every string is already valid.
     size_t i = 0;
     for (uint32_t cp; i < s.size(); ) {
         size_t n = utf8_decode(s, i, cp);
         if (!n) break;
         i += n;
     }
+    return i;
+}
+
+bool utf8_valid(const std::string &s)
+{
+    return utf8_valid_prefix(s) == s.size();
+}
+
+std::string utf8_sanitize(const std::string &s)
+{
+    // Fast path: almost every string is already valid.
+    size_t i = utf8_valid_prefix(s);
     if (i == s.size()) return s;
 
     std::string out(s, 0, i);

@@ -439,6 +439,7 @@ std::string html_strip(const std::string &html);
 std::string elfeed_cleanup(const std::string &s);
 // Replace invalid UTF-8 with U+FFFD, joining CESU-8 surrogate pairs.
 std::string utf8_sanitize(const std::string &s);
+bool utf8_valid(const std::string &s);
 std::string windows1252_to_utf8(const std::string &s);
 
 // Filter
