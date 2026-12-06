@@ -176,7 +176,7 @@ value at launch (`env_restore`).
   the parent chain. No back-pointer members. Not
   `dynamic_cast<MainFrame *>(wxGetTopLevelParent(this))`: a floated
   AUI pane lives in a wxAuiFloatingFrame, itself top-level, so the
-  cast yields nullptr there (some older call sites still do this).
+  cast yields nullptr there.
   See `flash_status`, `try_preset_key`, `copy_to_clipboard`.
 
 ## wxWidgets gotchas we've hit
