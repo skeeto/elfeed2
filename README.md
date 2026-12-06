@@ -81,12 +81,12 @@ scratch instance alongside your real one — the single-instance guard is
 per-DB, so multiple instances against different databases don't conflict.
 
 The configuration is a line-oriented format similar to `ssh_config`.
-Directives are `keyword value` and blank lines are cosmetic. A comment
-is a `#` followed by whitespace or the end of the line, at the start of
-a line or after whitespace, so `#`-prefixed values like `#f9f` aren't
-mistaken for comments. A line such as `#https://...`, with no space
-after the `#`, is not a comment: Elfeed2 ignores it (and the body of a
-feed commented out that way) and logs a warning.
+Directives are `keyword value` and blank lines are cosmetic. A line
+starting with `#` is a comment. Later in a line, a comment is a `#`
+after whitespace and followed by whitespace or the end of the line, so
+`#`-prefixed values like `#f9f` aren't mistaken for comments.
+Commenting out a feed's URL line as `#https://...` also drops the
+`title` and `tag` lines of its stanza.
 
 **Nothing in the configuration is entered into the database.** The
 database only contains run-time data, such as fetched feed data and UI

@@ -140,12 +140,10 @@ writes from a high-frequency callback.
 
 ### Config file
 
-`ssh_config`-style. Keyword value, blank lines cosmetic. A comment
-is a `#` followed by whitespace or end of line, at line start or
-after whitespace (so hex colors like `#f9f` survive). A line
-starting with `#` and no space (e.g. `#https://...`) is not a
-comment: it is warned about and ignored, along with the body of a
-feed commented out that way. URL lines open a stanza; subsequent
+`ssh_config`-style. Keyword value, blank lines cosmetic. A line
+starting with `#` is a comment; later in a line a comment is
+whitespace-`#`-whitespace (so hex colors like `#f9f` survive). A
+feed commented out as `#https://...` takes its stanza body with it. URL lines open a stanza; subsequent
 lines apply until the next URL/alias line. `alias NAME TEMPLATE`
 defines macros with `{}` substitution.
 

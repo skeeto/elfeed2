@@ -1,11 +1,10 @@
 # Elfeed2 configuration — seeded on first launch.
 #
 # Format: ssh_config-style. `keyword value`, blank lines are
-# cosmetic. A comment is a `#` followed by a space (or the end of
-# the line), at the start of a line or after whitespace, so
-# #-prefixed values like hex colors aren't eaten as comments. A
-# line like `#https://...` is not a comment: it is ignored with a
-# warning in the log.
+# cosmetic. A line starting with `#` is a comment. Later in a line,
+# a comment is a `#` after whitespace and followed by a space (or the
+# end of the line), so #-prefixed values like hex colors aren't eaten
+# as comments.
 #
 # Edit anything below, then Elfeed → Reload Config (Ctrl+Shift+R).
 

@@ -44,10 +44,11 @@
 //     tag-link  /shorts/ -unread         # "-tag" removes instead
 //
 // Lines following a URL/alias line apply to that "current" stanza
-// until the next URL/alias line. Blank lines are cosmetic. A comment
-// is a `#` followed by whitespace or end of line, either at line start
-// or after whitespace; `#` embedded in a token (a URL fragment) or
-// starting one (a `#f9f` color) is kept.
+// until the next URL/alias line. Blank lines are cosmetic. A line
+// whose first non-blank character is `#` is a comment. Later in a
+// line, a comment is a `#` after whitespace and followed by whitespace
+// or end of line; `#` embedded in a token (a URL fragment) or starting
+// one (a `#f9f` color value) is kept.
 
 namespace {
 
@@ -82,14 +83,18 @@ std::string trim(const std::string &s)
 
 std::string strip_comment(const std::string &line)
 {
-    // A `#` starts a comment iff it's at line start OR preceded by
-    // whitespace AND followed by whitespace or end-of-line. That
-    // catches the common `key value  # description` pattern but
-    // leaves `#`-prefixed values alone — notably hex colors like
-    // `#f9f` in the `color` directive, which are values, not
-    // comments. Token-internal `#` (e.g. inside a URL fragment) is
-    // already excluded by the preceding-whitespace requirement.
-    for (size_t i = 0; i < line.size(); i++) {
+    // A line that starts with `#` is a comment however it continues:
+    // no directive begins with `#`, so `#https://...` or `#tag x` can
+    // only be something commented out. Later in the line a `#` starts
+    // a comment only after whitespace and before whitespace or end of
+    // line. That catches `key value  # description` but leaves
+    // `#`-prefixed values alone, notably hex colors like `#f9f` in the
+    // `color` directive. Token-internal `#` (a URL fragment) is already
+    // excluded by the preceding-whitespace requirement.
+    size_t first = 0;
+    while (first < line.size() && is_space(line[first])) first++;
+    if (first < line.size() && line[first] == '#') return {};
+    for (size_t i = first; i < line.size(); i++) {
         if (line[i] != '#') continue;
         if (i > 0 && !is_space(line[i - 1])) continue;
         if (i + 1 < line.size() &&
@@ -497,8 +502,8 @@ void config_load(Elfeed *app)
     // directive ("titel Foo"), whose dropped follow-up lines then need
     // a word of their own: autotags apply only on first sight, so a
     // silently lost tag line loses tags for good. Cleared once warned.
-    // A "#https://..." head is plainly a commented-out feed, and its
-    // body goes quietly.
+    // A feed commented out as "#https://..." (or "#alias arg") is
+    // plainly meant to go along with its body, which goes quietly.
     size_t skip_warn_line = SIZE_MAX;
 
     // Handed to the HTTP layer only once the whole file is read, so
@@ -511,6 +516,21 @@ void config_load(Elfeed *app)
     };
 
     for (size_t ln = 0; ln < lines.size(); ln++) {
+        std::string raw = trim(lines[ln]);
+        if (!raw.empty() && raw[0] == '#') {
+            // A feed's URL line commented out without its body
+            // ("#https://..." or "#youtube ID", '#' touching the head)
+            // must not move the body's tags and title onto the feed
+            // above. Prose comments ("# see https://...") have a space
+            // after the '#' and leave the stanza alone.
+            std::vector<std::string> ctoks = tokenize(raw.substr(1));
+            if (raw.size() > 1 && !is_space(raw[1]) && !ctoks.empty() &&
+                (is_url(ctoks[0]) || aliases.count(ctoks[0]))) {
+                skipping = true;
+                skip_warn_line = SIZE_MAX;
+            }
+            continue;
+        }
         std::string line = trim(strip_comment(lines[ln]));
         if (line.empty()) continue;
 
@@ -784,19 +804,7 @@ void config_load(Elfeed *app)
 
         // --- stanza head: URL, or alias invocation ------------------
         std::string url;
-        if (dir0[0] == '#') {
-            // "#https://..." or "#title x" is not a comment (that needs
-            // whitespace after the '#', so "#f9f" colors survive), but
-            // it is surely meant as one: ignore the line, and the body
-            // of a feed commented out this way along with it.
-            warn("'#' must be followed by a space to start a comment; "
-                 "ignoring " + dir0, ln);
-            if (is_url(dir0)) {
-                skipping = true;
-                skip_warn_line = SIZE_MAX;
-            }
-            continue;
-        } else if (is_url(dir0)) {
+        if (is_url(dir0)) {
             // Direct URL. The line shouldn't have trailing tokens but
             // we forgive that (they'd only appear if the user mixes
             // old-style syntax); we just use the URL.

@@ -9,14 +9,13 @@ if exists('b:current_syntax')
   finish
 endif
 
-" Comments. A `#` introduces a comment iff:
-"   * it's at line start OR preceded by whitespace, AND
-"   * it's followed by whitespace OR end-of-line.
-" So `# blah`, ` # blah`, and a bare `#` at EOL are comments;
-" `#aabbcc` (color value), `foo#bar` (token-internal), and even
-" `#abc` at a line start (no whitespace after) are NOT. This
-" exactly matches src/config.cpp's strip_comment.
-syn match elfeed2Comment "\v(^|\s)#(\s|$).*$" contains=elfeed2Todo,@Spell
+" Comments. A line whose first non-blank character is `#` is a
+" comment. Later in a line, a `#` introduces a comment iff it's
+" preceded by whitespace AND followed by whitespace or end-of-line,
+" so `#aabbcc` (color value) and `foo#bar` (token-internal) are NOT
+" comments. This matches src/config.cpp's strip_comment.
+syn match elfeed2Comment "\v^\s*#.*$" contains=elfeed2Todo,@Spell
+syn match elfeed2Comment "\v\s#(\s|$).*$" contains=elfeed2Todo,@Spell
 syn keyword elfeed2Todo TODO FIXME XXX NOTE contained
 
 " Stanza-body / global directives, recognized only as the first
