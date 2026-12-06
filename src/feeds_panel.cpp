@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <unordered_set>
 
 class FeedsPanelModel : public wxDataViewVirtualListModel {
@@ -101,6 +102,63 @@ struct Quiet {
 };
 }
 
+// Default Unread width in DIP, shared with the 0.3.x upgrade below
+// so the space it takes from Title is exactly what the column gets.
+// Counts need far less, but the header itself is cut off under about
+// 55 on Windows, and GTK's larger header font still cuts it at 65.
+static constexpr int unread_width_dip = 75;
+
+// Title + Unread + Updated must fit the Feeds pane's default 350 DIP
+// (main_frame.cpp), or the last column starts out of sight. Windows
+// needs room for a vertical scrollbar besides. NSTableView on macOS
+// adds about 17 pt between cells and 10 pt at each edge on top of the
+// column widths, about 70 pt for three columns, so Title gives that up
+// there.
+#ifdef __WXMAC__
+static constexpr int title_width_dip = 110;
+#else
+static constexpr int title_width_dip = 160;
+#endif
+
+// A cols.feeds string saved by 0.3.x has no Unread entry, so the merge
+// inserts the column after Title at its default width, and with Title
+// and Updated already filling the pane it lands out of view. Take its
+// width out of the saved Title, as if the user had made room for it.
+// The string isn't rewritten here; the next save_columns records the
+// Unread entry, after which this no longer applies, so it happens
+// once. 0.3.x strings carry no DPI tag and are applied as raw widths,
+// so the adjustment is in the control's own units too.
+static std::string make_room_for_unread(const std::string &saved,
+                                        int unread_w, int min_title_w)
+{
+    auto order = dataview_parse_column_order(saved);
+    if (order.empty() ||
+        std::find(order.begin(), order.end(), "Unread") != order.end())
+        return saved;
+    std::string out;
+    size_t pos = 0;
+    while (pos < saved.size()) {
+        size_t comma = saved.find(',', pos);
+        if (comma == std::string::npos) comma = saved.size();
+        std::string item = saved.substr(pos, comma - pos);
+        pos = comma + 1;
+        size_t colon = item.find(':');
+        // Width 0 means "default" and a hidden Title gives up no room
+        // on screen, so only a visible, sized Title shrinks.
+        if (item.rfind("Title=", 0) == 0 && colon != std::string::npos &&
+            item.substr(colon) == ":0") {
+            int w = std::atoi(item.substr(6, colon - 6).c_str());
+            if (w > 0) {
+                w = std::max(w - unread_w, std::min(w, min_title_w));
+                item = "Title=" + std::to_string(w) + item.substr(colon);
+            }
+        }
+        if (!out.empty()) out += ',';
+        out += item;
+    }
+    return out;
+}
+
 FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
                        std::function<void(const std::string &,
                                           const std::string &, bool)>
@@ -123,7 +181,9 @@ FeedsPanel::FeedsPanel(wxWindow *parent, Elfeed *app,
     // Build columns in the saved display order (if any), then apply
     // saved widths / hidden / sort on top. First-run: no saved data,
     // build_columns(empty) falls back to default_order_.
-    std::string saved_cols = db_load_ui_state(app_, "cols.feeds");
+    std::string saved_cols = make_room_for_unread(
+        db_load_ui_state(app_, "cols.feeds"),
+        FromDIP(unread_width_dip), FromDIP(80));
     build_columns(dataview_parse_column_order(saved_cols));
     dataview_apply_columns(list_, saved_cols);
     dataview_apply_sort(list_, db_load_ui_state(app_, "sort.feeds"));
@@ -471,13 +531,15 @@ void FeedsPanel::append_column(const wxString &title)
                       wxDATAVIEW_COL_SORTABLE;
     if (title == "Title") {
         list_->AppendTextColumn("Title", 0, wxDATAVIEW_CELL_INERT,
-                                FromDIP(200), wxALIGN_LEFT, flags);
+                                FromDIP(title_width_dip), wxALIGN_LEFT,
+                                flags);
     } else if (title == "Unread") {
         // Model column 3, not 1: sort state persists by model column
         // index, so existing indices must stay put for saved
         // "sort.feeds" values to keep meaning the same column.
         list_->AppendTextColumn("Unread", 3, wxDATAVIEW_CELL_INERT,
-                                FromDIP(60), wxALIGN_RIGHT, flags);
+                                FromDIP(unread_width_dip), wxALIGN_RIGHT,
+                                flags);
     } else if (title == "Updated") {
         list_->AppendTextColumn("Updated", 1, wxDATAVIEW_CELL_INERT,
                                 FromDIP(90), wxALIGN_LEFT, flags);

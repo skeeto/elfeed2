@@ -474,11 +474,17 @@ void MainFrame::build_widgets()
     activity_  = new ActivityPanel(aui_host, app_);
 
     // Default layout at the 1500x900 default client size:
-    //   Feeds   left   250 px (1/6 of width), full height
+    //   Feeds   left   350 px, full height
     //   Preview right  500 px (1/3 of width), full height
     //   Center: entry list on top + Downloads docked beneath, sharing
-    //           the middle 750 px column. Downloads is 180 px (1/5
+    //           the middle 650 px column. Downloads is 180 px (1/5
     //           of height); list takes the remaining 720 px (4/5).
+    //
+    // The panels' default column widths are sized to these panes:
+    // Feeds holds Title + Unread + Updated, and the entry list holds
+    // all four columns with Tags still in view. Change one side and
+    // check the other, or the last column starts out of sight. On
+    // macOS NSTableView's cell spacing comes out of the Title columns.
     //
     // Layer matters: feeds and preview at Layer(1) become outer columns
     // that span the full window height, while downloads at Layer(0)
@@ -506,7 +512,7 @@ void MainFrame::build_widgets()
                      .Caption("Feeds")
                      .Left()
                      .Layer(1)
-                     .MinSize(FromDIP(wxSize(250, -1)))
+                     .MinSize(FromDIP(wxSize(350, -1)))
                      .Show());
     mgr_.AddPane(detail_,
                  wxAuiPaneInfo()

@@ -474,8 +474,17 @@ void EntryList::append_column(const wxString &title)
             "Date", new TabularTextRenderer(), 0,
             width(90), wxALIGN_LEFT, flags));
     } else if (title == "Title") {
+        // All four columns fit the default 650 DIP centre pane
+        // (main_frame.cpp) with Tags in view. NSTableView adds about
+        // 17 pt between cells and 10 pt at each edge, about 90 pt for
+        // four columns, so Title gives that up on macOS.
+#ifdef __WXMAC__
+        const int title_dip = 200;
+#else
+        const int title_dip = 260;
+#endif
         AppendTextColumn("Title", 1, wxDATAVIEW_CELL_INERT,
-                         width(400), wxALIGN_LEFT, flags);
+                         width(title_dip), wxALIGN_LEFT, flags);
     } else if (title == "Feed") {
         AppendTextColumn("Feed",  2, wxDATAVIEW_CELL_INERT,
                          width(150), wxALIGN_LEFT, flags);
