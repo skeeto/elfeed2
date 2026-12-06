@@ -297,6 +297,12 @@ private:
     // than read from IsRunning(), whose state inside and after a
     // one-shot's notification isn't something to lean on.
     bool flashing_ = false;
+    // Shown by update_status in place of the regular line, so a wake
+    // or the minute tick can't erase it the way they would a plain
+    // SetStatusText. Set by Edit Config; cleared by Reload Config or
+    // the next key in the entry list, by which point the user is back
+    // and has seen it. Flashes still show over it and revert to it.
+    wxString sticky_status_;
 
     // Coalesces log_drain_to_db calls. Without it, every UI wake
     // (and there are many during a fetch storm) does its own

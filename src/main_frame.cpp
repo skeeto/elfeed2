@@ -808,6 +808,10 @@ void MainFrame::update_status()
         SetStatusText(wxString::Format("Count: %ld", pending_count_));
         return;
     }
+    if (!sticky_status_.empty()) {
+        SetStatusText(sticky_status_);
+        return;
+    }
     int unread = 0;
     for (auto &e : app_->entries) {
         if (std::find(e.tags.begin(), e.tags.end(), "unread")
@@ -1051,6 +1055,7 @@ void MainFrame::on_reload_config(wxCommandEvent &)
     elfeed_log(app_, LOG_INFO, "reloading config from %s",
                app_->config_path.c_str());
     config_reload(app_);
+    sticky_status_.clear();
 
     // The subscription list, feed titles, and autotags may all have
     // changed. Refresh the feeds panel, re-run the query so the entry
@@ -1105,10 +1110,15 @@ void MainFrame::on_edit_config(wxCommandEvent &)
     // Not flash_status: its 2 s timer runs out while focus is in the
     // editor, and this hint is the only pointer to Reload Config.
 #ifdef __WXOSX__
-    SetStatusText("Editing config; Reload Config (Cmd+Shift+R) to apply");
+    sticky_status_ = "Editing config; Reload Config (Cmd+Shift+R) to apply";
 #else
-    SetStatusText("Editing config; Reload Config (Ctrl+Shift+R) to apply");
+    sticky_status_ = "Editing config; Reload Config (Ctrl+Shift+R) to apply";
 #endif
+    // A flash still pending would otherwise hold off background
+    // updates for its remainder; the sticky text replaces it now.
+    flash_timer_.Stop();
+    flashing_ = false;
+    update_status();
 }
 
 void MainFrame::on_show_config(wxCommandEvent &)
@@ -1422,6 +1432,7 @@ void MainFrame::on_reset_layout(wxCommandEvent &)
         // Re-run the query so entries come back in SQL order (date
         // DESC) rather than whatever the previous sort produced.
         requery();
+        update_status();
     }
     update_menu_checks();
 }
@@ -1868,6 +1879,10 @@ void MainFrame::on_list_key(wxKeyEvent &e)
     int code = e.GetKeyCode();
     bool plain = !e.HasAnyModifiers();
     if (is_modifier_key(code)) { e.Skip(); return; }
+    if (!sticky_status_.empty()) {
+        sticky_status_.clear();
+        update_status();
+    }
     if (feed_count(e)) return;
     long count = take_count();
     long step = std::max(count, 1L);
@@ -1890,6 +1905,7 @@ void MainFrame::on_list_key(wxKeyEvent &e)
     if (code == 'L' && e.RawControlDown() &&
         !e.AltDown() && !e.MetaDown()) {
         requery();
+        update_status();  // the row count just changed
         return;
     }
     // Escape: two-stage reset. If visual-selection mode is on, the
@@ -2965,6 +2981,8 @@ void MainFrame::action_download_url()
 
     download_tick(app_);
     if (pane_shown("downloads") && downloads_) downloads_->refresh();
-    flash_status("Download queued");
+    // update_status first: it ignores flashing_, so run the other
+    // way round it replaced the confirmation before it painted.
     update_status();
+    flash_status("Download queued");
 }
