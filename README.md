@@ -154,6 +154,17 @@ entry the new URL also serves moves over on its next fetch. If the old
 URL redirected to the new one (the Log's "consider updating config"),
 its whole history moves at the next launch or Reload Config.
 
+Known limitations, both inherited from how classic Elfeed identifies
+entries (the feed URL's host plus the entry's own id):
+
+* Two subscribed feeds on one host that share entries, such as a
+  YouTube channel and one of its playlists, share one copy of each.
+  Whichever feed fetched it first owns it, so the other feed's Unread
+  count and `==` filter leave it out and its `tag` lines never apply.
+* Classic Elfeed lower-cases that host and Elfeed2 does not, so after
+  an import, a feed whose URL has upper-case letters in its host
+  fetches its current entries again as new, unread copies.
+
 ### Tag rules
 
 `tag-title REGEX TAG` and `tag-link REGEX TAG` add `TAG` to a new entry
