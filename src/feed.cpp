@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <regex>
+#include <string_view>
 
 #include <pugixml.hpp>
 
@@ -35,43 +37,44 @@ static std::string url_host(const std::string &url)
     return url.substr(start, end - start);
 }
 
-// RFC 3986 §5.2.4 - Remove dot segments
+// RFC 3986 §5.2.4 - Remove dot segments. Walks the input with a
+// view: re-copying the remainder at every segment was quadratic, and
+// a feed controls these paths. Where the RFC rewrites a prefix to
+// "/" (rules B and C), advancing to the prefix's last '/' does the
+// same without a copy.
 static std::string remove_dot_segments(const std::string &input)
 {
     std::string out;
-    std::string s = input;
+    std::string_view s = input;
+    auto pop_segment = [&out] {
+        auto pos = out.rfind('/');
+        if (pos != std::string::npos) out.erase(pos);
+    };
     while (!s.empty()) {
         // A: ../  or ./
-        if (s.starts_with("../")) { s = s.substr(3); continue; }
-        if (s.starts_with("./"))  { s = s.substr(2); continue; }
+        if (s.starts_with("../")) { s.remove_prefix(3); continue; }
+        if (s.starts_with("./"))  { s.remove_prefix(2); continue; }
         // B: /./  or /.
-        if (s.starts_with("/./")) { s = "/" + s.substr(3); continue; }
-        if (s == "/.")            { s = "/"; continue; }
+        if (s.starts_with("/./")) { s.remove_prefix(2); continue; }
+        if (s == "/.")            { out += '/'; break; }
         // C: /../ or /..
         if (s.starts_with("/../")) {
-            s = "/" + s.substr(4);
-            auto pos = out.rfind('/');
-            if (pos != std::string::npos) out.erase(pos);
+            s.remove_prefix(3);
+            pop_segment();
             continue;
         }
         if (s == "/..") {
-            s = "/";
-            auto pos = out.rfind('/');
-            if (pos != std::string::npos) out.erase(pos);
-            continue;
+            pop_segment();
+            out += '/';
+            break;
         }
         // D: . or ..
         if (s == "." || s == "..") break;
         // E: move first path segment to output
-        size_t seg_end;
-        if (s[0] == '/') {
-            seg_end = s.find('/', 1);
-        } else {
-            seg_end = s.find('/');
-        }
-        if (seg_end == std::string::npos) seg_end = s.size();
-        out += s.substr(0, seg_end);
-        s = s.substr(seg_end);
+        size_t seg_end = s.find('/', s[0] == '/' ? 1 : 0);
+        if (seg_end == std::string_view::npos) seg_end = s.size();
+        out.append(s.substr(0, seg_end));
+        s.remove_prefix(seg_end);
     }
     return out;
 }
@@ -101,24 +104,25 @@ static std::string resolve_url(const std::string &base, const std::string &ref)
     // schemeless-but-absolute forms like data:..., mailto:...,
     // javascript:..., which don't have the '//'.
     if (has_uri_scheme(ref)) return ref;
+    // Nothing to resolve against; gluing the pieces together anyway
+    // would produce ":///path".
+    auto scheme_end = base.find("://");
+    if (scheme_end == std::string::npos) return ref;
+    std::string scheme = base.substr(0, scheme_end);
     // Protocol-relative?
     if (ref.size() >= 2 && ref[0] == '/' && ref[1] == '/') {
-        return url_protocol(base) + ":" + ref;
+        return scheme + ":" + ref;
     }
 
-    std::string scheme = url_protocol(base);
-    auto scheme_end = base.find("://");
     std::string authority;
     std::string base_path;
-    if (scheme_end != std::string::npos) {
-        auto path_start = base.find('/', scheme_end + 3);
-        if (path_start != std::string::npos) {
-            authority = base.substr(scheme_end + 3, path_start - scheme_end - 3);
-            base_path = base.substr(path_start);
-        } else {
-            authority = base.substr(scheme_end + 3);
-            base_path = "/";
-        }
+    auto path_start = base.find('/', scheme_end + 3);
+    if (path_start != std::string::npos) {
+        authority = base.substr(scheme_end + 3, path_start - scheme_end - 3);
+        base_path = base.substr(path_start);
+    } else {
+        authority = base.substr(scheme_end + 3);
+        base_path = "/";
     }
 
     std::string merged;
@@ -152,6 +156,33 @@ static bool ci_match_at(const std::string &s, size_t pos,
 // attribute values. No-op if the attribute isn't present or the
 // value is already absolute (resolve_url returns ref unchanged
 // in that case, so tag.replace sees no diff).
+static std::string trim_ws(std::string_view s)
+{
+    auto ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+    };
+    while (!s.empty() && ws(s.front())) s.remove_prefix(1);
+    while (!s.empty() && ws(s.back())) s.remove_suffix(1);
+    return std::string(s);
+}
+
+// Upper bound on an xml:base, and on a base after resolution. Each
+// relative URL in an entry gets the whole base spliced in, so a
+// hostile 100 KB base turned a 200 KB feed into 1 GB of content.
+// Real bases are short URLs.
+static constexpr size_t max_base_len = 2048;
+
+// Resolve an xml:base attribute value against the base in scope,
+// ignoring it when absent or absurdly long.
+static std::string resolve_base(const std::string &base,
+                                const std::string &attr)
+{
+    std::string ref = trim_ws(attr);
+    if (ref.empty() || ref.size() > max_base_len) return base;
+    std::string resolved = resolve_url(base, ref);
+    return resolved.size() > max_base_len ? base : resolved;
+}
+
 static void rewrite_tag_attr(std::string &tag, const char *attr,
                              const std::string &base)
 {
@@ -182,7 +213,10 @@ static void rewrite_tag_attr(std::string &tag, const char *attr,
                 ve++;
         }
         std::string val = tag.substr(vs, ve - vs);
-        std::string resolved = resolve_url(base, val);
+        // Browsers ignore padding in URL attributes. Left in, a leading
+        // space hides the scheme and the absolute URL gets appended to
+        // the base directory.
+        std::string resolved = resolve_url(base, trim_ws(val));
         if (resolved != val)
             tag.replace(vs, ve - vs, resolved);
         return;
@@ -203,11 +237,15 @@ static std::string rewrite_relative_urls_in_html(
     if (base.empty() || html.empty()) return html;
     std::string out;
     out.reserve(html.size());
+    // Even with the base capped, many relative URLs each grow by the
+    // base length. Past this budget the remaining URLs stay relative:
+    // ordinary content grows by far less than its own size.
+    size_t budget = 2 * html.size() + 32768;
     size_t i = 0;
     while (i < html.size()) {
         if (html[i] != '<') { out += html[i++]; continue; }
         size_t tag_end = html.find('>', i);
-        if (tag_end == std::string::npos) {
+        if (tag_end == std::string::npos || out.size() > budget) {
             out.append(html, i, std::string::npos);
             break;
         }
@@ -543,10 +581,17 @@ static std::string sha1_hex(const std::string &input)
     return hex;
 }
 
-static std::string generate_id(const std::string &content)
+// Fallback id for an entry with no id or link. Content-less items
+// (a status feed's "Deployed build 511", valid RSS) used to hash the
+// clock, which gave them a new id every fetch and one shared id
+// within a fetch. Hash the title and raw date string instead: stable,
+// unlike e.date, which falls back to the current time.
+static std::string generate_id(const std::string &content,
+                               const std::string &title,
+                               const std::string &date)
 {
     if (content.empty()) {
-        return "urn:sha1:" + sha1_hex(std::to_string((double)time(nullptr)));
+        return "urn:sha1:" + sha1_hex(title + '\n' + date);
     }
     return "urn:sha1:" + sha1_hex(content);
 }
@@ -660,8 +705,8 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
 
     std::string protocol = url_protocol(url);
     std::string ns = url_to_namespace(url);
-    std::string xml_base = attr_val(feed_node, "base");
-    if (xml_base.empty()) xml_base = url;
+    // A relative feed-level xml:base is relative to the feed URL.
+    std::string xml_base = resolve_base(url, attr_val(feed_node, "base"));
 
     for (auto entry_node : find_children(feed_node, "entry")) {
         Entry e;
@@ -671,17 +716,14 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
         e.title = elfeed_cleanup(atom_text_construct(entry_node, "title"));
 
         // xml:base for this entry
-        std::string entry_base = attr_val(entry_node, "base");
-        if (!entry_base.empty())
-            entry_base = resolve_url(xml_base, entry_base);
-        else
-            entry_base = xml_base;
+        std::string entry_base =
+            resolve_base(xml_base, attr_val(entry_node, "base"));
 
         // Link: prefer rel="alternate", fall back to any link href
         std::string link, any_link;
         for (auto link_node : find_children(entry_node, "link")) {
             std::string rel = attr_val(link_node, "rel");
-            std::string href = attr_val(link_node, "href");
+            std::string href = trim_ws(attr_val(link_node, "href"));
             if (href.empty()) continue;
             if (any_link.empty()) any_link = href;
             if (rel.empty() || rel == "alternate") {
@@ -690,7 +732,10 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
             }
         }
         if (link.empty()) link = any_link;
-        link = fixup_protocol(protocol, resolve_url(entry_base, link));
+        // With no link at all, resolving "" would yield the base, i.e.
+        // the feed URL, which then became the id of every such entry.
+        if (!link.empty())
+            link = fixup_protocol(protocol, resolve_url(entry_base, link));
         e.link = elfeed_cleanup(link);
 
         // Date: published > updated > date > modified > issued
@@ -706,7 +751,12 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
 
         pugi::xml_node content_node;
         std::string content = atom_content(entry_node, content_node);
-        e.content = rewrite_relative_urls_in_html(content, entry_base);
+        // RFC 4287 lets the content element carry its own xml:base.
+        std::string content_base = entry_base;
+        if (content_node)
+            content_base = resolve_base(entry_base,
+                                        attr_val(content_node, "base"));
+        e.content = rewrite_relative_urls_in_html(content, content_base);
 
         if (content_node) {
             std::string type = attr_val(content_node, "type");
@@ -717,7 +767,7 @@ static void parse_atom(const std::string &url, pugi::xml_node root,
         // ID: id > link > sha1(content)
         std::string id_str = child_text(entry_node, "id");
         if (id_str.empty()) id_str = e.link;
-        if (id_str.empty()) id_str = generate_id(e.content);
+        if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
         // Tags: start with "unread"
@@ -790,8 +840,10 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         e.title = elfeed_cleanup(html_strip(child_text(item, "title")));
 
         std::string guid = child_text(item, "guid");
-        std::string link = child_text(item, "link");
-        link = fixup_protocol(protocol, link.empty() ? guid : link);
+        // Trim before fixup_protocol looks for a leading "//".
+        std::string link = trim_ws(child_text(item, "link"));
+        if (link.empty()) link = trim_ws(guid);
+        link = fixup_protocol(protocol, link);
         e.link = elfeed_cleanup(link);
 
         // Date
@@ -824,7 +876,7 @@ static void parse_rss2(const std::string &url, pugi::xml_node root,
         // ID
         std::string id_str = guid;
         if (id_str.empty()) id_str = e.link;
-        if (id_str.empty()) id_str = generate_id(e.content);
+        if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
         e.tags.push_back("unread");
@@ -878,7 +930,7 @@ static void parse_rss1(const std::string &url, pugi::xml_node root,
             child_text(item, "description"), url);
 
         std::string id_str = e.link;
-        if (id_str.empty()) id_str = generate_id(e.content);
+        if (id_str.empty()) id_str = generate_id(e.content, e.title, date_str);
         e.id = elfeed_cleanup(id_str);
 
         e.tags.push_back("unread");
