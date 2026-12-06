@@ -274,20 +274,27 @@ std::string db_open(Elfeed *app)
                     " nothing will be saved");
 
     // One-time backfill: if the FTS table is empty but there are
-    // entries, we just added FTS to a pre-existing DB. Bulk-copy
-    // the rows in (same rowid so lookups join cleanly). Subsequent
-    // writes keep in sync via triggers, so this runs at most once
-    // per DB file.
+    // entries, we just added FTS to a pre-existing DB. Copy the rows
+    // in (same rowid so lookups join cleanly). Subsequent writes keep
+    // in sync via triggers.
     //
     // Only emptiness matters, so probe with EXISTS: COUNT(*) on an
     // FTS5 table has no shortcut and reads every stored document,
     // seconds on a large cold file at every launch.
+    //
+    // The backfill is one statement, so a failure (disk full, say)
+    // leaves the index empty, but the triggers already exist and the
+    // first entry fetched afterward makes it non-empty, and the probe
+    // would never fire again. The fts_repair flag, committed before
+    // the attempt, keeps retrying until it succeeds, and the copy
+    // skips rows already indexed so a retry adds only what's missing.
     {
         sqlite3_stmt *probe = nullptr;
         bool need_backfill = false;
         if (sqlite3_prepare_v2(app->db,
-                "SELECT NOT EXISTS(SELECT 1 FROM entry_fts)"
-                " AND EXISTS(SELECT 1 FROM entry)",
+                "SELECT (NOT EXISTS(SELECT 1 FROM entry_fts)"
+                "  AND EXISTS(SELECT 1 FROM entry))"
+                " OR EXISTS(SELECT 1 FROM ui_state WHERE key='fts_repair')",
                 -1, &probe, nullptr) == SQLITE_OK) {
             if (sqlite3_step(probe) == SQLITE_ROW)
                 need_backfill = sqlite3_column_int(probe, 0) != 0;
@@ -298,13 +305,26 @@ std::string db_open(Elfeed *app)
                 "elfeed: indexing entries for full-text search…\n");
             char *ferr = nullptr;
             int frc = sqlite3_exec(app->db,
-                "INSERT INTO entry_fts(rowid, title, link, content)"
-                " SELECT rowid, title, link, content FROM entry",
+                "INSERT OR REPLACE INTO ui_state (key,value)"
+                " VALUES ('fts_repair','1')",
                 nullptr, nullptr, &ferr);
+            if (frc == SQLITE_OK)
+                frc = sqlite3_exec(app->db,
+                    "BEGIN;"
+                    "INSERT INTO entry_fts(rowid, title, link, content)"
+                    " SELECT rowid, title, link, content FROM entry e"
+                    " WHERE NOT EXISTS (SELECT 1 FROM entry_fts f"
+                    "  WHERE f.rowid=e.rowid);"
+                    "DELETE FROM ui_state WHERE key='fts_repair';"
+                    "COMMIT",
+                    nullptr, nullptr, &ferr);
             if (frc != SQLITE_OK) {
                 std::string msg = std::string("Full-text index backfill: ") +
                                   (ferr ? ferr : sqlite3_errmsg(app->db));
                 sqlite3_free(ferr);
+                if (!sqlite3_get_autocommit(app->db))
+                    sqlite3_exec(app->db, "ROLLBACK",
+                                 nullptr, nullptr, nullptr);
                 return fail(msg);
             }
         }
