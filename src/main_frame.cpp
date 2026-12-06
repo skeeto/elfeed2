@@ -424,6 +424,23 @@ void MainFrame::bind_events()
     list_->Bind(wxEVT_DATAVIEW_ITEM_CONTEXT_MENU,
                 &MainFrame::on_list_context_menu, this);
     list_->Bind(wxEVT_CHAR_HOOK, &MainFrame::on_list_key, this);
+
+    // A count belongs to the list or reader it was typed into. Left
+    // armed while focus wanders (a click into the filter bar, whose
+    // Enter hands focus straight back to the list), it would pin the
+    // status bar to "Count: N" and then apply to a motion in an
+    // unrelated result set. CHILD_FOCUS reaches the frame for any
+    // descendant, unlike KILL_FOCUS on the native list control. Its
+    // event object stays the newly focused window as it propagates;
+    // FindFocus may still report the old one mid-handoff on Cocoa.
+    Bind(wxEVT_CHILD_FOCUS, [this](wxChildFocusEvent &e) {
+        e.Skip();  // wxControlContainer tracks the last focused child
+        if (pending_count_ == 0) return;
+        for (wxWindow *w = e.GetWindow(); w; w = w->GetParent()) {
+            if (w == list_ || w == detail_) return;
+        }
+        take_count();
+    });
 }
 
 // ---- Data plumbing -------------------------------------------------
@@ -508,6 +525,13 @@ void MainFrame::flash_status(const wxString &msg)
 
 void MainFrame::update_status()
 {
+    // A pending count owns the status bar until it's consumed, so a
+    // fetch wake or the minute tick can't hide what the next motion
+    // is about to do. take_count calls back here to restore.
+    if (pending_count_ > 0) {
+        SetStatusText(wxString::Format("Count: %ld", pending_count_));
+        return;
+    }
     int unread = 0;
     for (auto &e : app_->entries) {
         if (std::find(e.tags.begin(), e.tags.end(), "unread")
@@ -1138,10 +1162,57 @@ void MainFrame::on_list_context_menu(wxDataViewEvent &event)
     }
 }
 
+// Bare modifier presses arrive through wxEVT_CHAR_HOOK on Windows
+// and GTK. They must not consume a pending count, or the Shift
+// pressed on the way to `5G` would cancel the 5.
+static bool is_modifier_key(int code)
+{
+    return code == WXK_SHIFT || code == WXK_ALT ||
+           code == WXK_CONTROL || code == WXK_RAW_CONTROL ||
+           code == WXK_COMMAND || code == WXK_WINDOWS_LEFT ||
+           code == WXK_WINDOWS_RIGHT || code == WXK_CAPITAL;
+}
+
+bool MainFrame::feed_count(wxKeyEvent &e)
+{
+    if (e.HasAnyModifiers()) return false;
+    int code = e.GetKeyCode();
+    if (code < '0' || code > '9') return false;
+    // A leading 0 isn't a count in vi either; leave it to fall
+    // through like any other key.
+    if (code == '0' && pending_count_ == 0) return false;
+    // A `preset 5 ...` binding wins over counting, matching how
+    // presets beat every other built-in. try_preset_key then
+    // handles the key at its usual place in the caller.
+    if (app_->presets.count((char)code)) return false;
+    const long max_count = 9999;
+    pending_count_ = std::min(pending_count_ * 10 + (code - '0'),
+                              max_count);
+    // A flash revert would otherwise land mid-count; update_status
+    // shows the count itself.
+    flash_timer_.Stop();
+    update_status();
+    return true;
+}
+
+long MainFrame::take_count()
+{
+    long n = pending_count_;
+    if (n > 0) {
+        pending_count_ = 0;
+        update_status();
+    }
+    return n;
+}
+
 void MainFrame::on_list_key(wxKeyEvent &e)
 {
     int code = e.GetKeyCode();
     bool plain = !e.HasAnyModifiers();
+    if (is_modifier_key(code)) { e.Skip(); return; }
+    if (feed_count(e)) return;
+    long count = take_count();
+    long step = std::max(count, 1L);
     // Ctrl+A / Cmd+A: select every entry. ControlDown maps to Cmd
     // on macOS (the OS-native shortcut for Select All), while
     // RawControlDown is the physical Ctrl key on every platform —
@@ -1167,8 +1238,11 @@ void MainFrame::on_list_key(wxKeyEvent &e)
     // first press exits it (leaves the range selected, in case the
     // user still wants to act on it). The next press, with no
     // anchor active, collapses the multi-selection back to just
-    // the focused row — the "Clear selection" affordance.
+    // the focused row — the "Clear selection" affordance. A pending
+    // count is a stage ahead of both: Escape only cancels the count,
+    // as in vi, so a mistyped digit can't cost the visual range.
     if (code == WXK_ESCAPE && plain) {
+        if (count > 0) return;  // take_count already cancelled it
         if (visual_anchor_ >= 0) {
             visual_anchor_ = -1;
             flash_status("Visual selection off");
@@ -1195,15 +1269,21 @@ void MainFrame::on_list_key(wxKeyEvent &e)
         if (code == WXK_UP)   { move_selection(-1); return; }
     }
     switch (code) {
-    case 'J': if (plain) { move_selection(+1); return; } break;
-    case 'K': if (plain) { move_selection(-1); return; } break;
-    case 'G':
-        if (e.ShiftDown())
-            go_to((long)app_->entries.size() - 1);
+    case 'J': if (plain) { move_selection(+step); return; } break;
+    case 'K': if (plain) { move_selection(-step); return; } break;
+    case 'G': {
+        // With a count both g and G jump to that 1-based row, like
+        // vi's `5G` and `5gg` (our g stands in for vi's gg).
+        long n = (long)app_->entries.size();
+        if (count > 0 && (plain || e.ShiftDown()))
+            go_to(std::min(count, n) - 1);
+        else if (e.ShiftDown())
+            go_to(n - 1);
         else if (plain)
             go_to(0);
         else break;
         return;
+    }
     case 'U': if (plain) { action_mark_unread();      return; } break;
     case 'R': if (plain) { action_mark_read();        return; } break;
     case 'B': if (plain) { action_open_in_browser();  return; } break;
@@ -1285,6 +1365,10 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
     // Skip() for anything we don't recognize.
     int code = e.GetKeyCode();
     bool plain = !e.HasAnyModifiers();
+    if (is_modifier_key(code)) { e.Skip(); return; }
+    if (feed_count(e)) return;
+    long count = take_count();
+    long step = std::max(count, 1L);
     // User presets beat reader-mode built-ins too — see the
     // on_list_key comment. try_preset_key bails on non-printable
     // codes (WXK_ESCAPE is 0x1B, below the 0x20 floor), so
@@ -1293,13 +1377,16 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
     if (plain) {
         switch (code) {
         case WXK_ESCAPE:
+            // Same as the listing: Escape first cancels a count.
+            if (count > 0) return;
+            [[fallthrough]];
         case 'Q':
             // Return focus to the listing. The detail pane stays
             // visible; it's just no longer the keyboard target.
             list_->SetFocus();
             return;
-        case 'N': step_entry(+1);           return;
-        case 'P': step_entry(-1);           return;
+        case 'N': step_entry(+step);        return;
+        case 'P': step_entry(-step);        return;
         case 'B': action_open_in_browser(); return;
         case 'Y': action_copy_link();       return;
         case 'D': action_download();        return;
@@ -1310,10 +1397,10 @@ void MainFrame::on_detail_key(wxKeyEvent &e)
             // between entries" keys in reader mode, so j/k are free
             // to mean what they do in any vi-ish pager: move the
             // viewport, not the entry.
-            if (detail_) detail_->scroll_lines(+1);
+            if (detail_) detail_->scroll_lines((int)+step);
             return;
         case 'K':
-            if (detail_) detail_->scroll_lines(-1);
+            if (detail_) detail_->scroll_lines((int)-step);
             return;
         }
     }
@@ -1369,7 +1456,7 @@ void MainFrame::on_filter_key(wxKeyEvent &e)
 
 // ---- Selection helpers ---------------------------------------------
 
-void MainFrame::move_selection(int delta)
+void MainFrame::move_selection(long delta)
 {
     long n = (long)app_->entries.size();
     if (n == 0) return;
@@ -1383,8 +1470,10 @@ void MainFrame::move_selection(int delta)
         // after a filter change that cleared the selection.
         target = 0;
     } else {
-        target = p + delta;
-        if (target < 0 || target >= n) return;
+        // Clamp rather than refuse so `100j` near the bottom still
+        // lands on the last row, like vi.
+        target = std::clamp(p + delta, 0L, n - 1);
+        if (target == p) return;
     }
     if (visual_anchor_ >= 0) {
         long lo = std::min(visual_anchor_, target);
@@ -1424,13 +1513,13 @@ void MainFrame::advance_from(long row)
         detail_->show_entry(&app_->entries[(size_t)next]);
 }
 
-void MainFrame::step_entry(int delta)
+void MainFrame::step_entry(long delta)
 {
     long p = list_->primary();
     long n = (long)app_->entries.size();
     if (p < 0) return;
-    long target = p + delta;
-    if (target < 0 || target >= n) return;
+    long target = std::clamp(p + delta, 0L, n - 1);
+    if (target == p) return;
     // Use select_only (not select_range) — stepping in the detail
     // pane shouldn't silently extend a visual range; if the user
     // wants that workflow they can do it from the list.

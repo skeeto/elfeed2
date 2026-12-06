@@ -232,6 +232,12 @@ Visual selection (`v`) anchors at the focused row; subsequent `j`, `k`,
 row-acting key (`u`, `r`, `b`, `y`, `d`) runs against the whole range and
 then exits visual mode; `Escape` or `v` again also exits.
 
+A number typed before `j` or `k` moves that many rows (`5j`), and
+before `g` or `G` jumps to that row (`20G`). The pending count shows in
+the status bar; `Escape` cancels it. In the entry detail pane, counts
+apply to `j`, `k`, `n`, and `p`. A `preset` bound to a digit takes
+that digit away from counting.
+
 ### Filter editing keys
 
 | Key         | Action                                   |

@@ -85,14 +85,23 @@ private:
     void commit_filter(bool capped = false);
 
     // ---- Selection helpers ----
-    void move_selection(int delta);
+    void move_selection(long delta);
     void go_to(long row);
     void advance_from(long row);
     // Detail-pane n/p equivalent: move the list's primary row by
     // `delta` and explicitly repaint the detail pane. Used from
     // on_detail_key where focus is on the preview (so the normal
     // selection-changed chain that j/k relies on isn't guaranteed).
-    void step_entry(int delta);
+    void step_entry(long delta);
+
+    // ---- Count prefix ----
+    // Vim-style `5j`: plain digits typed into the list or reader
+    // accumulate in pending_count_. feed_count returns true if `e`
+    // was consumed as a digit; take_count returns the pending count
+    // (0 if none) and clears it, so every non-digit key consumes it
+    // whether or not it uses it.
+    bool feed_count(wxKeyEvent &e);
+    long take_count();
 
     // ---- Pane helpers ----
     void toggle_pane(const char *name);
@@ -173,6 +182,10 @@ private:
     // action (mark read/unread/open/copy/download), and by requery
     // (which invalidates row indices).
     long visual_anchor_ = -1;
+
+    // Count prefix typed so far, 0 when none. Shared by the list
+    // and reader handlers since only one has focus at a time.
+    long pending_count_ = 0;
 
     // Snapshot of the AUI perspective right after build_widgets has
     // applied the construction-time defaults but before any saved
