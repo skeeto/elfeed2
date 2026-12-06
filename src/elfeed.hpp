@@ -437,6 +437,9 @@ FeedParseResult parse_feed(const std::string &url, const std::string &xml_body);
 // HTML
 std::string html_strip(const std::string &html);
 std::string elfeed_cleanup(const std::string &s);
+// Replace invalid UTF-8 with U+FFFD, joining CESU-8 surrogate pairs.
+std::string utf8_sanitize(const std::string &s);
+std::string windows1252_to_utf8(const std::string &s);
 
 // Filter
 Filter filter_parse(const std::string &expr);
