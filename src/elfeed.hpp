@@ -380,6 +380,11 @@ void log_drain_to_db(Elfeed *app);
 // Config
 void config_load(Elfeed *app);
 
+// Write the embedded sample config to `path`, replacing anything
+// there. Used for first-launch seeding, and by Edit Config when the
+// file is missing so the editor opens a real file with examples.
+bool config_write_sample(const std::string &path);
+
 // Clear config-derived state (feeds subscription list, presets,
 // ytdlp args, globals) and re-run config_load. Re-hydrates feed
 // metadata from the DB and refreshes feed_titles. The caller is

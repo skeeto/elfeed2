@@ -62,6 +62,21 @@ void app_wake_ui(Elfeed *app)
 
 // ---- Lifecycle ---------------------------------------------------
 
+bool config_write_sample(const std::string &path)
+{
+    wxFile f(wxString::FromUTF8(path), wxFile::write);
+    if (!f.IsOpened()) return false;
+    // Write the raw bytes (size + pointer) rather than letting
+    // wxFile::Write(const wxString&) do an implicit char* →
+    // wxString → UTF-8 round-trip. That path uses wxConvLibc to
+    // decode the input and truncates at the first byte it can't
+    // make sense of — on a Linux host with a non-UTF-8 locale the
+    // seeded config came out blank because the very first em-dash
+    // in the file aborted the conversion.
+    size_t len = std::strlen(embedded_sample_config);
+    return f.Write(embedded_sample_config, len) == len;
+}
+
 void elfeed_init(Elfeed *app)
 {
     // First-launch: write the embedded sample config if the
@@ -75,22 +90,8 @@ void elfeed_init(Elfeed *app)
         make_directory(dir);
         app->config_path = dir + "/config";
         if (!wxFileName::FileExists(
-                wxString::FromUTF8(app->config_path))) {
-            wxFile f(wxString::FromUTF8(app->config_path),
-                     wxFile::write);
-            if (f.IsOpened()) {
-                // Write the raw bytes (size + pointer) rather than
-                // letting wxFile::Write(const wxString&) do an
-                // implicit char* → wxString → UTF-8 round-trip.
-                // That path uses wxConvLibc to decode the input and
-                // truncates at the first byte it can't make sense
-                // of — on a Linux host with a non-UTF-8 locale the
-                // seeded config came out blank because the very
-                // first em-dash in the file aborted the conversion.
-                f.Write(embedded_sample_config,
-                        std::strlen(embedded_sample_config));
-            }
-        }
+                wxString::FromUTF8(app->config_path)))
+            config_write_sample(app->config_path);
     }
 
     {

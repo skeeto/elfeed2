@@ -5,7 +5,7 @@
 # preceded by whitespace AND followed by whitespace (so #-prefixed
 # values like hex colors aren't eaten as comments).
 #
-# Edit anything below, then File → Reload Config (Ctrl+Shift+R).
+# Edit anything below, then Elfeed → Reload Config (Ctrl+Shift+R).
 
 # ---- Global settings ----------------------------------------------
 

@@ -37,6 +37,8 @@ enum {
     ID_Fetch = wxID_HIGHEST + 1,
     ID_ImportClassic,
     ID_ReloadConfig,
+    ID_EditConfig,
+    ID_ShowConfig,
     ID_ReclaimSpace,
     ID_DownloadURL,
     ID_ToggleFeeds,
@@ -181,6 +183,8 @@ void MainFrame::build_menus()
     m_elfeed->Append(ID_Fetch, "&Fetch All\tF5");
 #endif
     m_elfeed->Append(ID_ReloadConfig, "&Reload Config\tCtrl+Shift+R");
+    m_elfeed->Append(ID_EditConfig, wxT("&Edit Config…"));
+    m_elfeed->Append(ID_ShowConfig, "&Show Config File");
     // Download &URL... — `U` mnemonic so we don't collide with the
     // `D` that's already in "Reclaim &Disk Space…" below. The
     // menu accelerator is Ctrl+Shift+D; the bare `p` key also
@@ -368,6 +372,8 @@ void MainFrame::bind_events()
     Bind(wxEVT_ELFEED_WAKE, &MainFrame::on_wake, this);
     Bind(wxEVT_MENU, &MainFrame::on_fetch_all,        this, ID_Fetch);
     Bind(wxEVT_MENU, &MainFrame::on_reload_config,    this, ID_ReloadConfig);
+    Bind(wxEVT_MENU, &MainFrame::on_edit_config,      this, ID_EditConfig);
+    Bind(wxEVT_MENU, &MainFrame::on_show_config,      this, ID_ShowConfig);
     Bind(wxEVT_MENU, &MainFrame::on_import_classic,   this, ID_ImportClassic);
     Bind(wxEVT_MENU, &MainFrame::on_reclaim_space,    this, ID_ReclaimSpace);
     Bind(wxEVT_MENU,
@@ -690,6 +696,65 @@ void MainFrame::on_reload_config(wxCommandEvent &)
     if (feeds_) feeds_->refresh();
     requery();
     update_status();
+}
+
+void MainFrame::on_edit_config(wxCommandEvent &)
+{
+    wxString p = wxString::FromUTF8(app_->config_path);
+
+    // Missing when --config names a path not yet created, or the
+    // user deleted the seeded one. Re-seed rather than hand the
+    // editor a nonexistent path, which some editors refuse outright.
+    if (!wxFileName::FileExists(p)) {
+        wxFileName::Mkdir(wxFileName(p).GetPath(), wxS_DIR_DEFAULT,
+                          wxPATH_MKDIR_FULL);
+        if (!config_write_sample(app_->config_path)) {
+            flash_status(wxString::Format("Could not create %s", p));
+            return;
+        }
+    }
+
+    // The file is plain "config" with no extension, so the usual
+    // open-with-default-app route has nothing to dispatch on: macOS
+    // and Windows both pick something odd or prompt. Ask for a text
+    // editor explicitly where the platform can. argv forms sidestep
+    // shell quoting of the path entirely.
+    bool ok;
+#if defined(__WXMAC__)
+    // `open -t` is the user's default text editor (TextEdit unless
+    // they've changed the public.plain-text handler).
+    wxScopedCharBuffer path8 = p.utf8_str();
+    const char *argv[] = {"/usr/bin/open", "-t", path8.data(), nullptr};
+    ok = wxExecute(argv, wxEXEC_ASYNC) != 0;
+#elif defined(__WXMSW__)
+    // An extensionless file has no "edit" verb association, so
+    // ShellExecute would only fail its way to Notepad anyway.
+    const wchar_t *argv[] = {L"notepad.exe", p.wc_str(), nullptr};
+    ok = wxExecute(argv, wxEXEC_ASYNC) != 0;
+#else
+    // xdg-open sniffs content, so text/plain lands in an editor.
+    ok = wxLaunchDefaultApplication(p);
+#endif
+    if (!ok) {
+        flash_status(wxString::Format("Could not open %s", p));
+        return;
+    }
+    // Not flash_status: its 2 s timer runs out while focus is in the
+    // editor, and this hint is the only pointer to Reload Config.
+#ifdef __WXOSX__
+    SetStatusText("Editing config; Reload Config (Cmd+Shift+R) to apply");
+#else
+    SetStatusText("Editing config; Reload Config (Ctrl+Shift+R) to apply");
+#endif
+}
+
+void MainFrame::on_show_config(wxCommandEvent &)
+{
+    if (!wxFileName::FileExists(wxString::FromUTF8(app_->config_path))) {
+        flash_status("Config file does not exist yet; use Edit Config");
+        return;
+    }
+    reveal_in_file_manager(app_->config_path);
 }
 
 void MainFrame::on_import_classic(wxCommandEvent &)

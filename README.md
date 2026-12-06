@@ -11,7 +11,9 @@ Elfeed2 database so you can continue seamlessly. Like the original Elfeed,
 the set of feeds to fetch is not stored in the database but sourced from a
 hand-written configuration file. On the first run without a configuration,
 Elfeed2 installs a sample configuration to get you started. Update it with
-your favorite text editor.
+your favorite text editor: Elfeed > Edit Config opens it in your text
+editor, Show Config File reveals it in the file manager, and Reload Config
+applies your changes without restarting.
 
 [Input and ideas are welcome][discussion] as the UI takes shape.
 
