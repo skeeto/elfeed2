@@ -1195,8 +1195,9 @@ void MainFrame::on_subscribe(wxCommandEvent &)
         url[i] = (char)std::tolower((unsigned char)url[i]);
     wurl = wxString::FromUTF8(url);
 
-    // canonical_url too: subscribing to the old address of a feed
-    // that has since redirected would fetch the same entries twice.
+    // canonical_url too: subscribing to the address an existing feed
+    // now redirects to would fetch the same entries twice, under a
+    // second namespace when the hosts differ.
     for (auto &f : app_->feeds) {
         if (f.url == url || f.canonical_url == url) {
             flash_status(wxString::Format(
