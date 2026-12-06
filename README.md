@@ -45,6 +45,12 @@ Mingw-w64:
     $ cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-Mingw64.cmake
     $ cmake --build build
 
+On Windows, HTTP goes through WinHTTP, which needs Windows 8.1 or later
+to work fully. On older versions a feed gzipped without being asked
+fails with an error saying so, the user's proxy settings are ignored
+in favor of the machine-wide WinHTTP proxy, and Windows 7 and 8.0 don't
+offer TLS 1.2 by default, which most servers now require.
+
 ## Configuration and command line
 
     $ elfeed2 [-h] [-d|--db PATH] [-c|--config PATH]
@@ -87,9 +93,14 @@ state.
     yt-dlp-arg            --embed-metadata
     default-filter        @6-months-ago +unread
     max-connections       16
-    fetch-timeout         30               # per-feed, seconds
+    fetch-timeout         30               # seconds, per network wait
     max-download-failures 5                # then mark "failed" until Retry
     log-retention-days    90               # DB log history kept across runs
+
+`fetch-timeout` bounds each wait on a feed's server: connecting, and
+each read or write. A fetch still going after ten times that, across
+any redirects, is abandoned, so a server trickling bytes can't hold a
+connection slot forever.
 
 ### Feeds
 

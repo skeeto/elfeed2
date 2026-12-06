@@ -43,7 +43,8 @@ default-filter       @6-months-ago +unread
 # Number of feeds to fetch in parallel.
 max-connections      16
 
-# Per-feed network timeout in seconds.
+# Network timeout in seconds, bounding each wait on a feed's
+# server. A fetch still going after 10 times this is abandoned.
 fetch-timeout        30
 
 # Give up on a download after N consecutive failures. The row
