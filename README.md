@@ -107,6 +107,21 @@ each read or write. A fetch still going after ten times that, across
 any redirects, is abandoned, so a server trickling bytes can't hold a
 connection slot forever.
 
+`ca-file PATH` names a PEM bundle of the certificate authorities
+trusted for HTTPS (feeds, images, direct downloads), replacing the
+system bundle Elfeed2 otherwise finds on its own: `/etc/ssl/cert.pem`
+on macOS (not the Keychain, so a root added there is not trusted until
+it is in such a file) or the distribution's bundle on Linux. Use it for
+a private CA or a TLS-inspecting proxy; include the public roots too if
+other feeds still need them. `~` expands, a reload re-reads the file
+(so a newly added root or a file created later takes effect), and if
+the file is missing the system bundle is used and the log says so.
+Windows ignores it, since WinHTTP uses the Windows certificate store,
+where such roots belong. Subprocesses such as yt-dlp and curl don't
+read it; see `setenv` below.
+
+    ca-file ~/certs/corp-and-public.pem
+
 ### Feeds
 
 A line whose first token contains `://` opens a new feed stanza. Lines

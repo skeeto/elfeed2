@@ -47,88 +47,137 @@ static const char *kCaPaths[] = {
 struct CaState {
     std::string path;    // empty: let httplib find the system store
     std::string error;   // reported once through http_init
+    mutable std::atomic<bool> reported{false};
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
     mbedtls_x509_crt chain;
     bool have_chain = false;
+    CaState() { mbedtls_x509_crt_init(&chain); }
+    ~CaState() { mbedtls_x509_crt_free(&chain); }
 #endif
 };
 
-// Built on first use by whichever thread gets there first (fetch
-// worker setup, the download thread, or a detached preview-image
-// thread, which never calls http_init), and immutable afterwards, so
-// workers read it without a lock. Deliberately leaked: detached image
-// threads may still be verifying certificates during static
-// destruction.
-static const CaState &ca_state()
+static bool is_regular_file(const char *path)
 {
-    static const CaState *state = [] {
-        auto *s = new CaState;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static std::shared_ptr<const CaState>
+build_ca_state(const std::string &ca_file)
+{
+    auto s = std::make_shared<CaState>();
+    if (!ca_file.empty()) {
+        // A missing ca-file falls back to the system bundle rather
+        // than failing every request: that is the trust the user had
+        // before adding the line, and the log says why.
+        if (is_regular_file(ca_file.c_str()))
+            s->path = ca_file;
+        else
+            s->error = "ca-file " + ca_file +
+                       ": not a readable file; using the system bundle";
+    }
+    for (const char **p = kCaPaths; s->path.empty() && *p; p++)
+        if (is_regular_file(*p)) s->path = *p;
+    if (s->path.empty()) {
+        if (s->error.empty()) s->error = "no system CA bundle found";
+        return s;
+    }
+#ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
+    // httplib's own loader rejects the whole bundle when any one
+    // certificate fails to parse (an Ed25519 or RSA-PSS private
+    // root added with update-ca-certificates is enough), failing
+    // every HTTPS request. mbedTLS reports that case as a positive
+    // count of skipped certificates; trust the rest.
+    int ret = mbedtls_x509_crt_parse_file(&s->chain, s->path.c_str());
+    if (ret < 0) {
+        char buf[128];
+        mbedtls_strerror(ret, buf, sizeof(buf));
+        s->error = s->path + ": " + buf;
+        s->path.clear();
+    } else {
+        s->have_chain = true;
+        if (ret > 0)
+            s->error = s->path + ": " + std::to_string(ret) +
+                       " certificate(s) could not be parsed and are"
+                       " not trusted";
+    }
+#endif
+    return s;
+}
+
+// The current CA state is built on first use by whichever thread gets
+// there first (fetch worker setup, the download thread, or a detached
+// preview-image thread, which never calls http_init), and dropped on
+// every config load so the next request re-reads the bundle: a reload
+// must pick up a ca-file that has since appeared or gained a root, not
+// only a changed path. A state is immutable once built; each client
+// holds a reference to the one it was configured with, so a reload
+// mid-fetch neither frees a chain a handshake is reading nor mixes
+// stores within one connection. The holder is deliberately leaked:
+// detached image threads may still reach for it during static
+// destruction.
+struct CaHolder {
+    std::mutex mutex;
+    std::string ca_file;  // from config, applied on next use
+    std::shared_ptr<const CaState> state;  // null: build on next use
+};
+
+static CaHolder &ca_holder()
+{
+    static CaHolder *holder = [] {
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
         // PSA initializes lazily on the first TLS 1.3 handshake
         // otherwise, which is exactly when 16 workers arrive at once.
         psa_crypto_init();
-        mbedtls_x509_crt_init(&s->chain);
 #endif
-        for (const char **p = kCaPaths; *p; p++) {
-            struct stat st;
-            if (stat(*p, &st) == 0 && S_ISREG(st.st_mode)) {
-                s->path = *p;
-                break;
-            }
-        }
-        if (s->path.empty()) {
-            s->error = "no system CA bundle found";
-            return s;
-        }
-#ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
-        // httplib's own loader rejects the whole bundle when any one
-        // certificate fails to parse (an Ed25519 or RSA-PSS private
-        // root added with update-ca-certificates is enough), failing
-        // every HTTPS request. mbedTLS reports that case as a positive
-        // count of skipped certificates; trust the rest.
-        int ret = mbedtls_x509_crt_parse_file(&s->chain, s->path.c_str());
-        if (ret < 0) {
-            char buf[128];
-            mbedtls_strerror(ret, buf, sizeof(buf));
-            s->error = s->path + ": " + buf;
-            s->path.clear();
-        } else {
-            s->have_chain = true;
-            if (ret > 0)
-                s->error = s->path + ": " + std::to_string(ret) +
-                           " certificate(s) could not be parsed and are"
-                           " not trusted";
-        }
-#endif
-        return s;
+        return new CaHolder;
     }();
-    return *state;
+    return *holder;
+}
+
+static std::shared_ptr<const CaState> ca_state()
+{
+    CaHolder &h = ca_holder();
+    std::lock_guard lock(h.mutex);
+    // Parsing the bundle under the lock makes concurrent first users
+    // wait for one parse instead of each doing its own.
+    if (!h.state)
+        h.state = build_ca_state(h.ca_file);
+    return h.state;
+}
+
+void http_set_ca_file(const std::string &path)
+{
+    CaHolder &h = ca_holder();
+    std::lock_guard lock(h.mutex);
+    h.ca_file = path;
+    h.state.reset();
 }
 
 std::string http_init()
 {
-    const CaState &ca = ca_state();
-    static std::atomic<bool> reported{false};
-    if (reported.exchange(true)) return {};
-    return ca.error;
+    auto ca = ca_state();
+    if (ca->reported.exchange(true)) return {};
+    return ca->error;
 }
 
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
 // Chain and hostname verification against the bundle parsed once in
-// ca_state. httplib's built-in verification on this backend reparses
-// the bundle for every connection, and for IP-literal hosts it
-// switches mbedTLS to VERIFY_NONE and then only matches the name in a
+// build_ca_state. httplib's built-in verification on this backend
+// reparses the bundle for every connection, and for IP-literal hosts
+// it switches mbedTLS to VERIFY_NONE and then only matches the name in a
 // certificate nobody validated, so any self-signed certificate naming
 // the IP was accepted. mbedtls_x509_crt_verify matches IP literals
 // against iPAddress SANs itself.
 static httplib::SSLVerifierResponse
-verify_peer(httplib::tls::session_t session, const std::string &host)
+verify_peer(httplib::tls::session_t session, const std::string &host,
+            const CaState &ca)
 {
     using R = httplib::SSLVerifierResponse;
     auto *crt =
         static_cast<mbedtls_x509_crt *>(httplib::tls::get_peer_cert(session));
     if (!crt) return R::CertificateRejected;
-    auto &chain = const_cast<mbedtls_x509_crt &>(ca_state().chain);
+    auto &chain = const_cast<mbedtls_x509_crt &>(ca.chain);
     uint32_t flags = 0;
     if (mbedtls_x509_crt_verify(crt, &chain, nullptr, host.c_str(), &flags,
                                 nullptr, nullptr) != 0 || flags)
@@ -409,15 +458,15 @@ static void configure_client(httplib::Client &cli, const UrlParts &u)
     cli.set_keep_alive(false);
     cli.set_socket_options(no_sigpipe);
 
-    const CaState &ca = ca_state();
+    std::shared_ptr<const CaState> ca = ca_state();
 #ifdef CPPHTTPLIB_MBEDTLS_SUPPORT
-    if (ca.have_chain) {
+    if (ca->have_chain) {
         // Verification is done by verify_peer, so httplib's own pass
         // (bundle reparse per connection, VERIFY_NONE for IPs) is off.
         cli.enable_server_certificate_verification(false);
         std::string host = u.host;
-        cli.set_session_verifier([host](httplib::tls::session_t s) {
-            return verify_peer(s, host);
+        cli.set_session_verifier([host, ca](httplib::tls::session_t s) {
+            return verify_peer(s, host, *ca);
         });
         return;
     }
@@ -426,8 +475,8 @@ static void configure_client(httplib::Client &cli, const UrlParts &u)
 #endif
     // TLS: verify server cert against the system CA bundle, or with no
     // bundle found, httplib's own idea of the system store.
-    if (!ca.path.empty())
-        cli.set_ca_cert_path(ca.path.c_str());
+    if (!ca->path.empty())
+        cli.set_ca_cert_path(ca->path.c_str());
     cli.enable_server_certificate_verification(true);
 }
 

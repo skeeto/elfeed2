@@ -49,10 +49,19 @@ void http_abort(const std::atomic<bool> *active);
 
 // Initialize the HTTP subsystem (loads CA bundle on POSIX, etc.).
 // Returns empty string on success, or an error message on failure.
-// Safe to call multiple times; only the first call reports. The
-// request functions initialize on demand, so this exists to surface
-// the error, not as a precondition.
+// Safe to call multiple times; each CA configuration's error is
+// reported by one call only. The request functions initialize on
+// demand, so this exists to surface the error, not as a precondition.
 std::string http_init();
+
+#ifndef _WIN32
+// CA bundle for HTTPS from the `ca-file` directive, or empty for the
+// auto-detected system bundle. Takes effect on the next request;
+// requests already connected keep the bundle they started with.
+// WinHTTP always uses the Windows certificate store, so Windows has
+// no such setting.
+void http_set_ca_file(const std::string &path);
+#endif
 
 // Streaming HTTP GET. Bytes are delivered via `write`; callers stream
 // them to disk. Both `write` and `progress` return false to cancel.

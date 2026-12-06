@@ -26,7 +26,7 @@ syn keyword elfeed2Todo TODO FIXME XXX NOTE contained
 " no-ops under cpoptions+=C, which is enabled in some scripted
 " contexts (e.g. plain `vim -es`). tag-title / tag-link come before
 " tag: without the ftplugin's iskeyword, `tag>` matches inside them.
-syn match elfeed2Directive "\v^\s*\zs(download-dir|yt-dlp-program|yt-dlp-arg|default-filter|max-connections|fetch-timeout|max-download-failures|log-retention-days|inline-images|setenv|title|tag-title|tag-link|tag)>"
+syn match elfeed2Directive "\v^\s*\zs(download-dir|yt-dlp-program|yt-dlp-arg|default-filter|max-connections|fetch-timeout|max-download-failures|log-retention-days|inline-images|ca-file|setenv|title|tag-title|tag-link|tag)>"
 
 " Stanza-introducing directives (definitions rather than values).
 syn match elfeed2Stanza "\v^\s*\zs(alias|preset|color|handler)>"

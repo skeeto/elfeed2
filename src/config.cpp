@@ -1,10 +1,12 @@
 #include "elfeed.hpp"
+#include "http.hpp"
 #include "util.hpp"
 
 #include <wx/log.h>
 #include <wx/regex.h>
 #include <wx/convauto.h>
 #include <wx/ffile.h>
+#include <wx/filename.h>
 #include <wx/utils.h>
 
 #include <cstdint>
@@ -499,6 +501,10 @@ void config_load(Elfeed *app)
     // body goes quietly.
     size_t skip_warn_line = SIZE_MAX;
 
+    // Handed to the HTTP layer only once the whole file is read, so
+    // a reload without the line returns to the system bundle.
+    [[maybe_unused]] std::string ca_file;
+
     auto warn = [&](const std::string &msg, size_t line_no) {
         elfeed_log(app, LOG_INFO, "config:%zu: %s",
                    line_no + 1, msg.c_str());
@@ -594,6 +600,26 @@ void config_load(Elfeed *app)
                 continue;
             }
             app->ytdlp_program = prog;
+            continue;
+        }
+        if (dir0 == "ca-file") {
+#ifdef _WIN32
+            warn("ca-file is ignored on Windows: WinHTTP uses the "
+                 "Windows certificate store", ln);
+#else
+            std::string path = expand_tilde(value_after_directive(line));
+            if (path.empty()) {
+                warn("ca-file needs a path", ln);
+                continue;
+            }
+            // Accepted anyway: the HTTP layer falls back to the system
+            // bundle for a missing file and logs it again on fetch,
+            // and the file may yet appear (a mounted volume); every
+            // reload re-reads it.
+            if (!wxFileName::FileExists(wxString::FromUTF8(path)))
+                warn("ca-file: no such file: " + path, ln);
+            ca_file = path;
+#endif
             continue;
         }
         if (dir0 == "yt-dlp-arg") {
@@ -824,4 +850,8 @@ void config_load(Elfeed *app)
         app->feeds.push_back(std::move(feed));
         current = (int)app->feeds.size() - 1;
     }
+
+#ifndef _WIN32
+    http_set_ca_file(ca_file);
+#endif
 }

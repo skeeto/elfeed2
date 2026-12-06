@@ -56,6 +56,14 @@ max-download-failures 5
 # are purged on each launch.
 log-retention-days   90
 
+# PEM bundle of certificate authorities for HTTPS, replacing the
+# system bundle found automatically (/etc/ssl/cert.pem on macOS,
+# not the Keychain; the distro bundle on Linux). For a private CA
+# or a TLS-inspecting proxy; include public roots too if other
+# feeds need them. Ignored on Windows, which uses its own
+# certificate store. Doesn't reach yt-dlp or curl (see setenv).
+# ca-file              ~/certs/corp-and-public.pem
+
 # Inline images referenced from entry content into the preview
 # pane. Disable (`inline-images no`) on slow hardware where wx's
 # image decoding stalls the UI — entries still render, images

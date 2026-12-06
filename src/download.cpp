@@ -392,10 +392,6 @@ static void http_worker(Elfeed *app, HttpJob *job, std::string url)
     // reason reaches the Log panel through job->error instead.
     wxLogNull quiet;
 
-    // Make sure http_init() has run — it initializes the CA bundle on
-    // POSIX. Cheap if already done.
-    http_init();
-
     // Stream into a .part file and rename only on success, so a
     // cancel, a dead link's error page or a transfer cut short never
     // sits under the final name looking like a finished episode.
