@@ -1,4 +1,5 @@
 #include "entry_list.hpp"
+#include "log_panel.hpp"
 #include "main_frame.hpp"
 #include "util.hpp"
 
@@ -183,11 +184,11 @@ public:
             value = wxString::FromUTF8(format_date(e.date));
             return;
         case 1:
-            value = wxString::FromUTF8(e.title);
+            value = lossy_utf8(e.title);
             return;
         case 2: {
             auto it = app_->feed_titles.find(e.feed_url);
-            value = wxString::FromUTF8(
+            value = lossy_utf8(
                 it != app_->feed_titles.end() ? it->second : e.feed_url);
             return;
         }
@@ -197,7 +198,7 @@ public:
                 if (!tags.empty()) tags += ',';
                 tags += t;
             }
-            value = wxString::FromUTF8(tags);
+            value = lossy_utf8(tags);
             return;
         }
         }

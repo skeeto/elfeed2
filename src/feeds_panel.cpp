@@ -1,4 +1,5 @@
 #include "feeds_panel.hpp"
+#include "log_panel.hpp"
 #include "main_frame.hpp"
 #include "util.hpp"
 
@@ -35,7 +36,7 @@ public:
             else if (r.all)
                 value = wxString("(all feeds)");
             else
-                value = wxString::FromUTF8(r.title);
+                value = lossy_utf8(r.title);
         } else if (col == 0) {
             // Title, with a small trailing arrow if the feed's fetch
             // URL resolved through a redirect. Users who want to see
@@ -43,11 +44,11 @@ public:
             // column from the header right-click menu.
             std::string label = r.title;
             if (!r.canonical_url.empty()) label += "  ↳";
-            value = wxString::FromUTF8(label);
+            value = lossy_utf8(label);
         } else if (col == 1) {
             value = wxString::FromUTF8(format_date(r.updated));
         } else if (col == 2) {
-            value = wxString::FromUTF8(r.canonical_url);
+            value = lossy_utf8(r.canonical_url);
         } else if (col == 3) {
             // Blank rather than "0": most feeds are read through most
             // of the time, and a column of zeros buries the few rows
@@ -406,7 +407,7 @@ void FeedsPanel::mark_all_read(Row r)
     wxString msg = wxString::Format(
         r.header ? "Mark %lld %s tagged " : "Mark %lld %s in ",
         (long long)r.unread, r.unread == 1 ? "entry" : "entries");
-    msg += wxString::FromUTF8(r.title);
+    msg += lossy_utf8(r.title);
     msg += " as read?";
     if (wxMessageBox(msg, "Mark All as Read",
                      wxYES_NO | wxICON_QUESTION, this) != wxYES)

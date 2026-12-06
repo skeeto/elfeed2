@@ -31,7 +31,7 @@ static const char *kind_name(LogKind k)
 // output, vsnprintf truncation mid-character), and one bad byte
 // would blank the whole cell or Copy. Substitute U+FFFD per invalid
 // byte instead.
-static wxString lossy_utf8(std::string_view s)
+wxString lossy_utf8(std::string_view s)
 {
     wxString w = wxString::FromUTF8(s.data(), s.size());
     if (!w.empty() || s.empty()) return w;

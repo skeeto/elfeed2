@@ -5,8 +5,17 @@
 #include <wx/panel.h>
 #include "elfeed.hpp"
 
+#include <string_view>
+
 class wxCheckBox;
 class LogListModel;
+
+// UTF-8 to wxString that substitutes U+FFFD for invalid bytes, where
+// wxString::FromUTF8 would return an empty string. For text that
+// comes from feeds or subprocesses unvalidated; the entry list and
+// Feeds panel use it for titles too. Belongs in util once that file
+// is free to change.
+wxString lossy_utf8(std::string_view s);
 
 // Fetch/download log as a wxAUI-dockable panel. Four columns: Time,
 // Type, URL, Result. Filter checkboxes at top hide message kinds.
