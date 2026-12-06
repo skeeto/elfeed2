@@ -3,10 +3,11 @@
 
 #include <wx/log.h>
 #include <wx/regex.h>
-#include <wx/textfile.h>
+#include <wx/convauto.h>
+#include <wx/ffile.h>
 #include <wx/utils.h>
 
-#include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
@@ -40,17 +41,39 @@
 //     tag-link  /shorts/ -unread         # "-tag" removes instead
 //
 // Lines following a URL/alias line apply to that "current" stanza
-// until the next URL/alias line. Blank lines are cosmetic. Comments
-// are `#` at line start or preceded by whitespace; `#` embedded in a
-// token (e.g. inside a URL fragment) is kept.
+// until the next URL/alias line. Blank lines are cosmetic. A comment
+// is a `#` followed by whitespace or end of line, either at line start
+// or after whitespace; `#` embedded in a token (a URL fragment) or
+// starting one (a `#f9f` color) is kept.
 
 namespace {
 
+// ASCII-only character classes. wx sets LC_CTYPE to UTF-8 on macOS,
+// where isspace(0xA0) is true and isalnum accepts half the high
+// bytes, so the <cctype> functions would split UTF-8 sequences such
+// as "à" (C3 A0) and corrupt titles, tags and patterns.
+bool is_space(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\v' || c == '\f';
+}
+
+bool is_word(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z');
+}
+
+char lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c;
+}
+
 std::string trim(const std::string &s)
 {
-    size_t start = s.find_first_not_of(" \t\r\n");
+    size_t start = s.find_first_not_of(" \t\r\n\v\f");
     if (start == std::string::npos) return {};
-    size_t end = s.find_last_not_of(" \t\r\n");
+    size_t end = s.find_last_not_of(" \t\r\n\v\f");
     return s.substr(start, end - start + 1);
 }
 
@@ -65,9 +88,9 @@ std::string strip_comment(const std::string &line)
     // already excluded by the preceding-whitespace requirement.
     for (size_t i = 0; i < line.size(); i++) {
         if (line[i] != '#') continue;
-        if (i > 0 && !std::isspace((unsigned char)line[i - 1])) continue;
+        if (i > 0 && !is_space(line[i - 1])) continue;
         if (i + 1 < line.size() &&
-            !std::isspace((unsigned char)line[i + 1])) continue;
+            !is_space(line[i + 1])) continue;
         return line.substr(0, i);
     }
     return line;
@@ -78,10 +101,10 @@ std::vector<std::string> tokenize(const std::string &line)
     std::vector<std::string> out;
     size_t i = 0;
     while (i < line.size()) {
-        while (i < line.size() && std::isspace((unsigned char)line[i])) ++i;
+        while (i < line.size() && is_space(line[i])) ++i;
         if (i >= line.size()) break;
         size_t start = i;
-        while (i < line.size() && !std::isspace((unsigned char)line[i])) ++i;
+        while (i < line.size() && !is_space(line[i])) ++i;
         out.push_back(line.substr(start, i - start));
     }
     return out;
@@ -94,12 +117,12 @@ std::string value_after_tokens(const std::string &line, size_t n)
 {
     size_t i = 0;
     for (size_t t = 0; t < n; t++) {
-        while (i < line.size() && std::isspace((unsigned char)line[i])) ++i;
-        while (i < line.size() && !std::isspace((unsigned char)line[i])) ++i;
+        while (i < line.size() && is_space(line[i])) ++i;
+        while (i < line.size() && !is_space(line[i])) ++i;
     }
-    while (i < line.size() && std::isspace((unsigned char)line[i])) ++i;
+    while (i < line.size() && is_space(line[i])) ++i;
     std::string v = line.substr(i);
-    while (!v.empty() && std::isspace((unsigned char)v.back())) v.pop_back();
+    while (!v.empty() && is_space(v.back())) v.pop_back();
     return v;
 }
 
@@ -113,12 +136,12 @@ bool split_command(const std::string &s, std::vector<std::string> &argv)
 {
     size_t i = 0;
     while (i < s.size()) {
-        while (i < s.size() && std::isspace((unsigned char)s[i])) ++i;
+        while (i < s.size() && is_space(s[i])) ++i;
         if (i >= s.size()) break;
         std::string arg;
         bool quoted = false;
         while (i < s.size() &&
-               (quoted || !std::isspace((unsigned char)s[i]))) {
+               (quoted || !is_space(s[i]))) {
             if (s[i] == '"')
                 quoted = !quoted;
             else
@@ -151,10 +174,32 @@ std::string expand_tilde(const std::string &val)
 // write `setenv PATH /opt/local/bin:$PATH` and get prepend
 // semantics without having to spell the inherited PATH out.
 //
-// Goes through wxGetEnv rather than std::getenv so the read is
-// Unicode-safe on Windows — native env vars there are UTF-16
-// and the narrow getenv would mangle non-ASCII values
-// (accented home dirs, Japanese filenames, etc.).
+// Native env vars on Windows are UTF-16 and the narrow getenv would
+// mangle non-ASCII values, so go through wxGetEnv there. Elsewhere
+// use the bytes directly: wx converts with wxConvLibc, and wxGTK
+// leaves LC_CTYPE at "C", where any non-ASCII value silently became
+// the empty string in both directions.
+std::string get_env(const std::string &name)
+{
+#ifdef _WIN32
+    wxString v;
+    return wxGetEnv(wxString::FromUTF8(name), &v) ? v.utf8_string()
+                                                  : std::string();
+#else
+    const char *v = ::getenv(name.c_str());
+    return v ? v : "";
+#endif
+}
+
+bool set_env(const std::string &name, const std::string &value)
+{
+#ifdef _WIN32
+    return wxSetEnv(wxString::FromUTF8(name), wxString::FromUTF8(value));
+#else
+    return ::setenv(name.c_str(), value.c_str(), 1) == 0;
+#endif
+}
+
 std::string expand_env(const std::string &val)
 {
     std::string out;
@@ -177,13 +222,13 @@ std::string expand_env(const std::string &val)
                 continue;
             }
             after = name_end + 1;
-        } else if (std::isalnum((unsigned char)val[i + 1]) ||
+        } else if (is_word(val[i + 1]) ||
                    val[i + 1] == '_') {
             // $NAME — read identifier.
             name_begin = i + 1;
             name_end = name_begin;
             while (name_end < val.size() &&
-                   (std::isalnum((unsigned char)val[name_end]) ||
+                   (is_word(val[name_end]) ||
                     val[name_end] == '_'))
                 name_end++;
             after = name_end;
@@ -194,9 +239,7 @@ std::string expand_env(const std::string &val)
             continue;
         }
         std::string name = val.substr(name_begin, name_end - name_begin);
-        wxString resolved;
-        if (wxGetEnv(wxString::FromUTF8(name), &resolved))
-            out += resolved.utf8_string();
+        out += get_env(name);
         i = after;
     }
     return out;
@@ -241,36 +284,99 @@ int64_t parse_hex_color(const std::string &s)
     return -1;
 }
 
-// Tag rules match case-insensitively, like the filter bar. wxRegEx is
-// PCRE2 underneath (UTF mode, so case folding covers non-ASCII), and
-// on a bad pattern it reports through wxLogError, which would pop up
-// a dialog per broken config line. Capture the message instead so it
-// lands in the log like every other config warning.
+// wxRegEx reports a bad pattern, and wxFFile a failed read, through
+// wxLogError, which would pop up a dialog per broken config line.
+// config_load installs one of these for its whole run so those
+// messages land in the log like every other config warning. One
+// target for the whole run, not one per regex: each swap back to the
+// GUI target can flush pending messages as a modal dialog mid-load.
+// DoLogRecord rather than DoLogTextAtLevel to get the bare message
+// without the timestamp and "Error:" prefix.
 class CaptureLog : public wxLog {
 public:
     std::string text;
 protected:
-    void DoLogTextAtLevel(wxLogLevel, const wxString &msg) override
+    void DoLogRecord(wxLogLevel, const wxString &msg,
+                     const wxLogRecordInfo &) override
     {
         if (text.empty()) text = msg.utf8_string();
     }
 };
 
+class ScopedCaptureLog {
+public:
+    CaptureLog capture;
+    ScopedCaptureLog() : prev_(wxLog::SetActiveTarget(&capture)) {}
+    ~ScopedCaptureLog() { wxLog::SetActiveTarget(prev_); }
+private:
+    wxLog *prev_;
+};
+
+// Tag rules match case-insensitively, like the filter bar. wxRegEx is
+// PCRE2 underneath (UTF mode, so case folding covers non-ASCII).
 std::shared_ptr<const wxRegEx> compile_tag_regex(const std::string &pattern,
+                                                 CaptureLog &capture,
                                                  std::string &error)
 {
+    // An empty pattern matches every entry, and FromUTF8 returns ""
+    // for invalid UTF-8, so a mangled pattern must not get that far.
+    wxString wpattern = wxString::FromUTF8(pattern);
+    if (wpattern.empty()) {
+        error = "invalid regex: " + pattern;
+        return nullptr;
+    }
     auto re = std::make_shared<wxRegEx>();
-    CaptureLog capture;
-    wxLog *prev = wxLog::SetActiveTarget(&capture);
-    bool ok = re->Compile(wxString::FromUTF8(pattern),
+    capture.text.clear();
+    bool ok = re->Compile(wpattern,
                           wxRE_EXTENDED | wxRE_ICASE | wxRE_NOSUB);
-    wxLog::SetActiveTarget(prev);
     if (!ok) {
         error = capture.text.empty() ? "invalid regex: " + pattern
                                      : capture.text;
         return nullptr;
     }
     return re;
+}
+
+// Read the config as UTF-8 lines. Not wxTextFile: its wxConvAuto
+// decodes the whole file as ISO-8859-1 if any one byte is invalid
+// UTF-8, mangling every non-ASCII title and tag over a single stray
+// byte. Here only an invalid line falls back to ISO-8859-1, so a
+// legacy single-byte config still reads as it did. A UTF-16 file
+// (Notepad's "Unicode") has a BOM and still goes through wxConvAuto.
+bool read_config_lines(const std::string &path,
+                       std::vector<std::string> &lines)
+{
+    wxFFile f(wxString::FromUTF8(path), "rb");
+    if (!f.IsOpened()) return false;
+    std::string buf;
+    char chunk[65536];
+    size_t n;
+    while ((n = f.Read(chunk, sizeof(chunk))) > 0) buf.append(chunk, n);
+    if (f.Error()) return false;
+
+    if (buf.size() >= 2 &&
+        ((buf[0] == '\xff' && buf[1] == '\xfe') ||
+         (buf[0] == '\xfe' && buf[1] == '\xff'))) {
+        buf = wxString(buf.data(), wxConvAuto(), buf.size()).utf8_string();
+    } else if (buf.compare(0, 3, "\xef\xbb\xbf") == 0) {
+        buf.erase(0, 3);
+    }
+
+    size_t i = 0;
+    while (i < buf.size()) {
+        size_t end = buf.find_first_of("\r\n", i);
+        if (end == std::string::npos) end = buf.size();
+        std::string line = buf.substr(i, end - i);
+        if (!line.empty() && wxString::FromUTF8(line).empty())
+            line = wxString(line.data(), wxConvISO8859_1, line.size())
+                       .utf8_string();
+        lines.push_back(std::move(line));
+        // CRLF, LF, or a lone CR each end one line.
+        i = end;
+        if (i < buf.size() && buf[i] == '\r') i++;
+        if (i < buf.size() && buf[i] == '\n') i++;
+    }
+    return true;
 }
 
 } // namespace
@@ -287,8 +393,13 @@ void config_load(Elfeed *app)
         app->config_path = dir + "/config";
     }
 
-    wxTextFile tf;
-    if (!tf.Open(wxString::FromUTF8(app->config_path))) return;
+    ScopedCaptureLog log_capture;
+    std::vector<std::string> lines;
+    if (!read_config_lines(app->config_path, lines)) {
+        elfeed_log(app, LOG_ERROR, "config: cannot read %s",
+                   app->config_path.c_str());
+        return;
+    }
 
     // Aliases defined so far. Value is the raw template string (may
     // include "{}" for arg substitution). Lookups at invocation time
@@ -299,13 +410,25 @@ void config_load(Elfeed *app)
     // reallocate as we push new stanzas.
     int current = -1;
 
+    // Set after a rejected stanza head, until the next good one, so
+    // that stanza's body is dropped rather than applied to whichever
+    // feed came before it (or, for tag rules, to every feed).
+    bool skipping = false;
+    // Line of the rejected head when it may have been a typo for a body
+    // directive ("titel Foo"), whose dropped follow-up lines then need
+    // a word of their own: autotags apply only on first sight, so a
+    // silently lost tag line loses tags for good. Cleared once warned.
+    // A "#https://..." head is plainly a commented-out feed, and its
+    // body goes quietly.
+    size_t skip_warn_line = SIZE_MAX;
+
     auto warn = [&](const std::string &msg, size_t line_no) {
         elfeed_log(app, LOG_INFO, "config:%zu: %s",
                    line_no + 1, msg.c_str());
     };
 
-    for (size_t ln = 0; ln < tf.GetLineCount(); ln++) {
-        std::string line = trim(strip_comment(tf[ln].utf8_string()));
+    for (size_t ln = 0; ln < lines.size(); ln++) {
+        std::string line = trim(strip_comment(lines[ln]));
         if (line.empty()) continue;
 
         std::vector<std::string> tokens = tokenize(line);
@@ -318,6 +441,9 @@ void config_load(Elfeed *app)
                 warn("alias needs a name and a template", ln);
                 continue;
             }
+            if (tokens.size() > 3)
+                warn("alias template must be one token; extra text ignored",
+                     ln);
             aliases[tokens[1]] = tokens[2];
             continue;
         }
@@ -381,7 +507,7 @@ void config_load(Elfeed *app)
                     prog.pop_back();
                 std::string ext =
                     prog.size() >= 4 ? prog.substr(prog.size() - 4) : "";
-                for (auto &c : ext) c = (char)std::tolower((unsigned char)c);
+                for (auto &c : ext) c = lower(c);
                 if (ext == ".bat" || ext == ".cmd") {
                     warn("handler: batch files run through cmd.exe, which "
                          "the link could inject commands into; refusing", ln);
@@ -415,7 +541,16 @@ void config_load(Elfeed *app)
             continue;
         }
         if (dir0 == "fetch-timeout") {
-            app->fetch_timeout = atoi(value_after_directive(line).c_str());
+            // 0 means "time out immediately" to httplib but "never" to
+            // WinHTTP, and atoi gives 0 for any typo, so refuse it
+            // rather than pick one. The cap keeps seconds*1000 inside
+            // the int and DWORD millisecond fields downstream.
+            int n = atoi(value_after_directive(line).c_str());
+            if (n < 1) {
+                warn("fetch-timeout must be a positive number of seconds", ln);
+                continue;
+            }
+            app->fetch_timeout = n > 86400 ? 86400 : n;
             continue;
         }
         if (dir0 == "max-download-failures") {
@@ -436,7 +571,7 @@ void config_load(Elfeed *app)
             // on/off, 1/0 all accepted; unknown values warn and
             // leave the current setting alone.
             std::string v = value_after_directive(line);
-            for (auto &c : v) c = (char)std::tolower((unsigned char)c);
+            for (auto &c : v) c = lower(c);
             if (v == "yes" || v == "true"  || v == "on"  || v == "1")
                 app->inline_images = true;
             else if (v == "no" || v == "false" || v == "off" || v == "0")
@@ -459,24 +594,31 @@ void config_load(Elfeed *app)
             // the variable — the previous value persists in the
             // process environment. Restart Elfeed2 if you need that.
             //
-            // wxSetEnv (rather than libc setenv / _putenv_s)
-            // because native Windows env vars are UTF-16; the
-            // narrow CRT setter would mangle non-ASCII values.
-            // wx routes through SetEnvironmentVariableW on
-            // Windows and setenv(3) on POSIX.
+            // set_env uses SetEnvironmentVariableW on Windows (via
+            // wxSetEnv) and setenv(3) with the raw bytes elsewhere;
+            // see get_env for why not wxSetEnv everywhere.
             if (tokens.size() < 3) {
                 warn("setenv needs a name and a value", ln);
                 continue;
             }
             std::string name  = tokens[1];
             std::string value = expand_env(value_after_tokens(line, 2));
-            if (!wxSetEnv(wxString::FromUTF8(name),
-                          wxString::FromUTF8(value)))
+            if (!set_env(name, value))
                 warn("setenv: could not set " + name, ln);
             continue;
         }
 
         // --- stanza body (applies to current feed) -----------------
+        if (skipping && (dir0 == "title" || dir0 == "tag" ||
+                         dir0 == "tag-title" || dir0 == "tag-link")) {
+            if (skip_warn_line != SIZE_MAX) {
+                warn("ignoring " + dir0 + " and the rest of this stanza "
+                     "after the rejected line " +
+                     std::to_string(skip_warn_line + 1), ln);
+                skip_warn_line = SIZE_MAX;
+            }
+            continue;
+        }
         if (dir0 == "title") {
             if (current < 0) {
                 warn("title line with no preceding feed URL", ln);
@@ -512,13 +654,16 @@ void config_load(Elfeed *app)
             }
             // The tag is the final token, and everything between the
             // directive and the tag is the pattern, spaces included.
+            // Split with the same predicate tokenize() used, so the
+            // three-token check above guarantees a separator exists.
             std::string pattern = value_after_directive(line);
-            pattern.resize(pattern.find_last_of(" \t"));
-            while (!pattern.empty() &&
-                   std::isspace((unsigned char)pattern.back()))
-                pattern.pop_back();
+            size_t sep = pattern.size();
+            while (sep > 0 && !is_space(pattern[sep - 1])) --sep;
+            while (sep > 0 && is_space(pattern[sep - 1])) --sep;
+            pattern.resize(sep);
             std::string error;
-            rule.pattern = compile_tag_regex(pattern, error);
+            rule.pattern = compile_tag_regex(pattern, log_capture.capture,
+                                             error);
             if (!rule.pattern) {
                 warn(dir0 + ": " + error, ln);
                 continue;
@@ -533,7 +678,19 @@ void config_load(Elfeed *app)
 
         // --- stanza head: URL, or alias invocation ------------------
         std::string url;
-        if (is_url(dir0)) {
+        if (dir0[0] == '#') {
+            // "#https://..." or "#title x" is not a comment (that needs
+            // whitespace after the '#', so "#f9f" colors survive), but
+            // it is surely meant as one: ignore the line, and the body
+            // of a feed commented out this way along with it.
+            warn("'#' must be followed by a space to start a comment; "
+                 "ignoring " + dir0, ln);
+            if (is_url(dir0)) {
+                skipping = true;
+                skip_warn_line = SIZE_MAX;
+            }
+            continue;
+        } else if (is_url(dir0)) {
             // Direct URL. The line shouldn't have trailing tokens but
             // we forgive that (they'd only appear if the user mixes
             // old-style syntax); we just use the URL.
@@ -542,15 +699,56 @@ void config_load(Elfeed *app)
             auto it = aliases.find(dir0);
             if (it == aliases.end()) {
                 warn("unknown directive or alias: " + dir0, ln);
+                skipping = true;
+                skip_warn_line = ln;
                 continue;
             }
             std::string arg = (tokens.size() >= 2)
                                   ? value_after_directive(line)
                                   : std::string();
             url = it->second;
-            size_t slot = url.find("{}");
-            if (slot != std::string::npos) url.replace(slot, 2, arg);
+            if (url.find("{}") == std::string::npos) {
+                if (!arg.empty())
+                    warn("alias " + dir0 + " has no {}; argument ignored",
+                         ln);
+            } else {
+                for (size_t slot = 0;
+                     (slot = url.find("{}", slot)) != std::string::npos;
+                     slot += arg.size())
+                    url.replace(slot, 2, arg);
+            }
+            if (!is_url(url)) {
+                warn("alias " + dir0 + " does not expand to a URL: " + url,
+                     ln);
+                skipping = true;
+                skip_warn_line = ln;
+                continue;
+            }
+            for (char c : url) {
+                if (is_space(c)) {
+                    warn("alias " + dir0 + " expands to a URL with "
+                         "whitespace: " + url, ln);
+                    break;
+                }
+            }
         }
+        skipping = false;
+        skip_warn_line = SIZE_MAX;
+
+        // A repeated URL continues the earlier stanza. Two Feed objects
+        // for one URL would be fetched twice and split their state,
+        // since every by-URL lookup stops at the first.
+        bool dup = false;
+        for (size_t i = 0; i < app->feeds.size(); i++) {
+            if (app->feeds[i].url == url) {
+                warn("feed listed twice; merging with line above: " + url,
+                     ln);
+                current = (int)i;
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
 
         Feed feed;
         feed.url = std::move(url);

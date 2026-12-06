@@ -108,13 +108,10 @@ void elfeed_init(Elfeed *app)
             config_write_sample(app->config_path);
     }
 
-    {
-        // Suppress wx's logger around config_load: a still-missing
-        // file (e.g. user passed --config to a path they haven't
-        // created yet) shouldn't trigger a popup.
-        wxLogNull no_log;
-        config_load(app);
-    }
+    // config_load routes wx's own error reports (unreadable file, bad
+    // regex) into app->log itself, so no wxLogNull here: that would
+    // also blank the regex error text.
+    config_load(app);
     db_open(app);
     db_load_feeds(app);
 
@@ -224,6 +221,20 @@ void log_drain_to_db(Elfeed *app)
 
 void config_reload(Elfeed *app)
 {
+    // Keep the running configuration if the file can't be read at
+    // all; clearing first would leave no subscriptions until the next
+    // successful reload.
+    if (!wxFileName::IsFileReadable(wxString::FromUTF8(app->config_path))) {
+        elfeed_log(app, LOG_ERROR, "config: cannot read %s; keeping the "
+                   "current configuration", app->config_path.c_str());
+        return;
+    }
+
+    // config_load swaps in its own log target. Swapping can flush
+    // pending GUI log messages as a modal dialog, which must not
+    // happen with the config half-cleared, so flush here first.
+    wxLog::FlushActive();
+
     // Reset every field config_load writes to. The literal defaults
     // here must match the member initializers in struct Elfeed — they
     // represent "no config at all". Without this reset, values like
@@ -330,7 +341,9 @@ bool ElfeedApp::OnInit()
     // Note: this does NOT affect wxString(const char*) constructors —
     // those bind to wxConvLibc at compile time. It only helps the wx
     // APIs that explicitly consult wxConvCurrent (some legacy printf
-    // paths, env-var helpers). For UI strings containing non-ASCII
+    // paths). wxGetEnv / wxSetEnv use wxConvLibc regardless, which
+    // is why the config's setenv and the XDG lookups bypass them
+    // outside Windows. For UI strings containing non-ASCII
     // literals, use wxT(...) / L"..." so wx never sees narrow bytes.
     wxConvCurrent = &wxConvUTF8;
 
