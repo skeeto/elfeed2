@@ -12,8 +12,19 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+
+// Upper bound for any epoch we store or format: 9999-12-31T23:59:59Z
+// plus one second. wxDateTime and strftime are unreliable past it, and
+// no feed date is legitimately later.
+static constexpr double max_epoch = 253402300800.0;
+
+bool epoch_in_range(double epoch)
+{
+    return epoch > 0 && epoch < max_epoch;
+}
 
 // Thin wrapper around wxStandardPaths::Get() for macOS / Windows
 // callers. Not used on Linux/BSD — see user_data_dir() and
@@ -148,28 +159,28 @@ bool make_directory(const std::string &path)
 
 std::string format_date(double epoch)
 {
-    if (epoch <= 0) return {};
+    if (!epoch_in_range(epoch)) return {};
     wxDateTime dt((time_t)epoch);
     return dt.Format("%Y-%m-%d").utf8_string();
 }
 
 std::string format_datetime(double epoch)
 {
-    if (epoch <= 0) return {};
+    if (!epoch_in_range(epoch)) return {};
     wxDateTime dt((time_t)epoch);
     return dt.Format("%Y-%m-%d %H:%M:%S").utf8_string();
 }
 
 std::string format_date_compact(double epoch)
 {
-    if (epoch <= 0) return {};
+    if (!epoch_in_range(epoch)) return {};
     wxDateTime dt((time_t)epoch);
     return dt.Format("%Y%m%d").utf8_string();
 }
 
 std::string format_relative_time(double epoch)
 {
-    if (epoch <= 0) return "never";
+    if (!(epoch > 0)) return "never";
     double now = (double)::time(nullptr);
     double diff = now - epoch;
     if (diff < 0) diff = 0;          // clock skew: treat as "just now"
@@ -397,46 +408,257 @@ bool open_in_browser(const std::string &link)
 
 // Compute UTC epoch seconds from Gregorian (Y, M, D, h, m, s) without
 // any platform's timegm(). Uses std::chrono's civil-calendar routines,
-// which are guaranteed UTC and need no timezone data.
+// which are guaranteed UTC and need no timezone data. Every field is
+// range-checked here because feeds do send "24:00:00" and "31 Apr",
+// and a bogus date is permanent (first sight wins), so it is better
+// to fail and let the caller pick a fallback. Second 60 is a leap
+// second and allowed.
 static double utc_epoch(int y, int mo, int d, int h, int mi, int se)
 {
-    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
     using namespace std::chrono;
-    sys_days days = year{y} / month{(unsigned)mo} / day{(unsigned)d};
+    if (y < 1970 || y > 9999 || mo < 1 || mo > 12) return 0;
+    if (d < 1 || d > 31) return 0;
+    year_month_day ymd{year{y}, month{(unsigned)mo}, day{(unsigned)d}};
+    if (!ymd.ok()) return 0;
+    if (h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 60) return 0;
+    sys_days days{ymd};
     return (double)(days.time_since_epoch().count() * 86400LL
                     + h * 3600 + mi * 60 + se);
 }
 
+// Apply a zone offset (minutes east of UTC) to a parsed local time,
+// keeping the result inside the range utc_epoch accepts.
+static double apply_offset(double t, int offset_min)
+{
+    if (t <= 0) return 0;
+    t -= offset_min * 60.0;
+    if (!epoch_in_range(t)) return 0;
+    return t;
+}
+
+namespace {
+// Cursor over a NUL-terminated date string. The parsers are by hand
+// rather than sscanf: %d accepts signs and leading spaces, so "2024-03"
+// matched the basic-format pattern with month -0, and there is no way
+// to learn where the time ends to look for a zone.
+struct DateScan {
+    const char *p;
+
+    static bool digit(char c) { return c >= '0' && c <= '9'; }
+    static bool alpha(char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+    void skip_space()
+    {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    }
+    // Read between min and max digits; false (consuming nothing) if
+    // fewer than min are present.
+    bool num(int min, int max, int &out)
+    {
+        int n = 0, v = 0;
+        while (n < max && digit(p[n])) v = v * 10 + (p[n++] - '0');
+        if (n < min) return false;
+        p += n;
+        out = v;
+        return true;
+    }
+    int ndigits() const
+    {
+        int n = 0;
+        while (digit(p[n])) n++;
+        return n;
+    }
+    // Numeric zone after the sign has been seen: hh, hhmm or hh:mm.
+    // Returns false on malformed input.
+    bool numeric_zone(int &offset_min)
+    {
+        bool neg = *p == '-';
+        p++;
+        int zh = 0, zm = 0;
+        if (!num(2, 2, zh)) return false;
+        if (*p == ':') {
+            p++;
+            if (!num(2, 2, zm)) return false;
+        } else {
+            num(2, 2, zm);
+        }
+        if (zh > 23 || zm > 59) return false;
+        offset_min = (neg ? -1 : 1) * (zh * 60 + zm);
+        return true;
+    }
+};
+} // namespace
+
 double parse_iso8601(const std::string &s)
 {
-    if (s.empty()) return 0;
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
-    if (sscanf(s.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d",
-               &y, &mo, &d, &h, &mi, &se) >= 3) {
-        // ok
-    } else if (sscanf(s.c_str(), "%4d%2d%2dT%2d%2d%2d",
-                      &y, &mo, &d, &h, &mi, &se) >= 3) {
-        // ok
-    } else if (sscanf(s.c_str(), "%4d-%2d-%2d %2d:%2d:%2d",
-                      &y, &mo, &d, &h, &mi, &se) >= 3) {
-        // ok
-    } else if (sscanf(s.c_str(), "%4d-%2d", &y, &mo) >= 2) {
-        d = 1;
+    DateScan sc{s.c_str()};
+    sc.skip_space();
+    int y = 0, mo = 0, d = 1, h = 0, mi = 0, se = 0;
+
+    // Exactly four year digits, so an RFC 822 date without a weekday
+    // ("15 Jan 2024 ...") can't be mistaken for ISO 8601 here.
+    if (sc.ndigits() < 4 || !sc.num(4, 4, y)) return 0;
+    bool basic;
+    if (*sc.p == '-') {
+        basic = false;
+        sc.p++;
+        if (!sc.num(1, 2, mo)) return 0;
+        if (*sc.p == '-') {
+            sc.p++;
+            if (!sc.num(1, 2, d)) return 0;
+        }
+    } else if (sc.ndigits() >= 4) {
+        basic = true;
+        sc.num(2, 2, mo);
+        sc.num(2, 2, d);
     } else {
         return 0;
     }
-    if (d == 0) d = 1;
-    return utc_epoch(y, mo, d, h, mi, se);
+
+    // Time: 'T', 't' or a space before the hour. A date with nothing
+    // after it is midnight UTC with no offset to apply.
+    char sep = *sc.p;
+    if (!((sep == 'T' || sep == 't' || sep == ' ') && DateScan::digit(sc.p[1])))
+        return utc_epoch(y, mo, d, 0, 0, 0);
+    sc.p++;
+    if (!sc.num(1, 2, h)) return 0;
+    if (*sc.p == ':') {
+        sc.p++;
+        if (!sc.num(2, 2, mi)) return 0;
+        if (*sc.p == ':') {
+            sc.p++;
+            if (!sc.num(2, 2, se)) return 0;
+        }
+    } else if (basic && sc.num(2, 2, mi)) {
+        sc.num(2, 2, se);
+    }
+    if ((*sc.p == '.' || *sc.p == ',') && DateScan::digit(sc.p[1])) {
+        sc.p++;
+        while (DateScan::digit(*sc.p)) sc.p++;
+    }
+
+    // Zone: Z, +hh, +hhmm or +hh:mm, optionally after a space. No
+    // zone, or anything unrecognized, means UTC.
+    int offset = 0;
+    sc.skip_space();
+    if (*sc.p == '+' || *sc.p == '-') {
+        if (!sc.numeric_zone(offset)) offset = 0;
+    }
+    return apply_offset(utc_epoch(y, mo, d, h, mi, se), offset);
 }
 
 double parse_rfc822(const std::string &s)
 {
-    if (s.empty()) return 0;
-    wxDateTime dt;
-    if (!dt.ParseRfc822Date(wxString::FromUTF8(s))) return 0;
-    // wxDateTime::ParseRfc822Date honors the timezone suffix in the
-    // input string; GetTicks() returns UTC epoch seconds.
-    return (double)dt.GetTicks();
+    // Hand-parsed rather than wxDateTime::ParseRfc822Date, which (a)
+    // dated common variants as "now" by failing on a leading newline,
+    // a full weekday or month name, "CET", or "+01:00"; (b) let
+    // out-of-range fields wrap to year 292278994; (c) round-tripped
+    // through local time with mktime, an hour off around the user's
+    // DST changes; and (d) dominated RSS parse time.
+    DateScan sc{s.c_str()};
+    sc.skip_space();
+
+    // Optional weekday, any length, optional comma.
+    if (DateScan::alpha(*sc.p)) {
+        while (DateScan::alpha(*sc.p)) sc.p++;
+        if (*sc.p == ',') sc.p++;
+        sc.skip_space();
+    }
+
+    int d = 0, y = 0, h = 0, mi = 0, se = 0;
+    if (!sc.num(1, 2, d)) return 0;
+    sc.skip_space();
+    if (*sc.p == '-') sc.p++;
+
+    // Month by its first three letters, so "January" and "Sept" work.
+    static const char months[] = "janfebmaraprmayjunjulaugsepoctnovdec";
+    char m3[3];
+    for (int i = 0; i < 3; i++) {
+        char c = sc.p[i];
+        if (!DateScan::alpha(c)) return 0;
+        m3[i] = (char)(c | 0x20);
+    }
+    int mo = 0;
+    for (int i = 0; i < 12; i++) {
+        if (!std::memcmp(months + 3 * i, m3, 3)) {
+            mo = i + 1;
+            break;
+        }
+    }
+    if (!mo) return 0;
+    while (DateScan::alpha(*sc.p)) sc.p++;
+    if (*sc.p == '.') sc.p++;
+    sc.skip_space();
+    if (*sc.p == '-') sc.p++;
+
+    // Two-digit years as wx read them: 00-29 are 20xx, 30-99 19xx.
+    // Three digits are RFC 2822's obsolete year-minus-1900.
+    int nyear = sc.ndigits();
+    if (nyear < 2 || nyear > 4 || !sc.num(2, 4, y)) return 0;
+    if (nyear == 2) y += y >= 30 ? 1900 : 2000;
+    else if (nyear == 3) y += 1900;
+    sc.skip_space();
+
+    // Time is optional; a date alone is midnight in the given zone.
+    if (DateScan::digit(*sc.p)) {
+        if (!sc.num(1, 2, h)) return 0;
+        if (*sc.p != ':') return 0;
+        sc.p++;
+        if (!sc.num(2, 2, mi)) return 0;
+        if (*sc.p == ':') {
+            sc.p++;
+            if (!sc.num(2, 2, se)) return 0;
+        }
+        sc.skip_space();
+    }
+
+    // Zone, numeric or named. Missing or unknown names count as UTC:
+    // being hours off beats dating the entry at fetch time.
+    int offset = 0;
+    if (*sc.p == '+' || *sc.p == '-') {
+        if (!sc.numeric_zone(offset)) offset = 0;
+    } else if (DateScan::alpha(*sc.p)) {
+        char name[8] = {0};
+        int n = 0;
+        while (DateScan::alpha(sc.p[n])) {
+            if (n < 7) name[n] = (char)(sc.p[n] & ~0x20);
+            n++;
+        }
+        sc.p += n;
+        if (n == 1) {
+            // Military letters, with wx's table so dates parse as before.
+            static const signed char military[26] = {
+                -1, -2, -3, -4, -5, -6, -7, -8, -9,  0, -10, -11, -12,
+                +1, +2, +3, +4, +5, +6, +7, +8, +9, +10, +11, +12, 0,
+            };
+            offset = military[name[0] - 'A'] * 60;
+        } else if (n < 8) {
+            static const struct { const char *name; int hours; } zones[] = {
+                {"UT", 0},    {"UTC", 0},   {"GMT", 0},
+                {"AST", -4},  {"ADT", -3},  {"EST", -5},  {"EDT", -4},
+                {"CST", -6},  {"CDT", -5},  {"MST", -7},  {"MDT", -6},
+                {"PST", -8},  {"PDT", -7},  {"AKST", -9}, {"AKDT", -8},
+                {"HST", -10}, {"WET", 0},   {"WEST", 1},  {"BST", 1},
+                {"CET", 1},   {"CEST", 2},  {"MET", 1},   {"MEST", 2},
+                {"EET", 2},   {"EEST", 3},  {"MSK", 3},   {"JST", 9},
+                {"KST", 9},   {"AEST", 10}, {"AEDT", 11}, {"NZST", 12},
+                {"NZDT", 13},
+            };
+            for (auto &z : zones) {
+                if (!std::strcmp(z.name, name)) {
+                    offset = z.hours * 60;
+                    break;
+                }
+            }
+            // "GMT+0100" and the like.
+            if ((*sc.p == '+' || *sc.p == '-') && offset == 0) {
+                if (!sc.numeric_zone(offset)) offset = 0;
+            }
+        }
+    }
+    return apply_offset(utc_epoch(y, mo, d, h, mi, se), offset);
 }
 
 // ---- wxDataViewCtrl column persistence ---------------------------

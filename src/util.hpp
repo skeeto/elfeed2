@@ -112,8 +112,13 @@ void         dataview_apply_sort(wxDataViewCtrl *ctrl,
 
 // ---- Time formatting (local time) ----
 
+// True for a positive epoch before year 10000, the range every stored
+// or formatted date must lie in. False for NaN and infinities, which a
+// corrupt REAL column or an imported float like 1e999 can hold.
+bool epoch_in_range(double epoch);
+
 // Format `epoch` (Unix seconds, UTC) as local-time strings. Returns an
-// empty string for non-positive input.
+// empty string for input outside epoch_in_range().
 std::string format_date(double epoch);          // "YYYY-MM-DD"
 std::string format_datetime(double epoch);      // "YYYY-MM-DD HH:MM:SS"
 std::string format_date_compact(double epoch);  // "YYYYMMDD"
@@ -182,12 +187,17 @@ bool open_in_browser(const std::string &link);
 
 // ---- Feed date parsing ----
 
-// Parse an ISO 8601 date/datetime. Fields without a timezone are
-// treated as UTC. Returns UTC epoch seconds, or 0 on parse failure.
+// Parse an ISO 8601 / RFC 3339 date or datetime, honoring a Z or
+// +hh[:mm] offset. Fields without a timezone are treated as UTC.
+// Returns UTC epoch seconds, or 0 on parse failure or out-of-range
+// fields.
 double parse_iso8601(const std::string &s);
 
 // Parse an RFC 822 / RFC 2822 date (used by RSS), honoring the
-// timezone suffix. Returns UTC epoch seconds, or 0 on parse failure.
+// timezone suffix, tolerant of the usual variants (full day and month
+// names, +hh:mm, common zone names; a missing or unknown zone is
+// UTC). Returns UTC epoch seconds, or 0 on parse failure or
+// out-of-range fields. Thread-safe: no locale or local time involved.
 double parse_rfc822(const std::string &s);
 
 #endif
