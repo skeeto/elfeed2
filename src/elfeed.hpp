@@ -103,6 +103,8 @@ struct DownloadItem {
     // Unused by subprocess downloads (they write wherever yt-dlp picks).
     std::string output_path;
     int failures = 0;
+    // Steady-clock seconds before which a failed item isn't retried.
+    double retry_at = 0;
     int priority = 0;
     std::string progress;
     std::string total;

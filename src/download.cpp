@@ -32,22 +32,65 @@
 #include <memory>
 #include <thread>
 
+static double now_seconds()
+{
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Count a failed attempt and hold the item back before its next one.
+// Without a delay every failure wakes the UI, which starts the retry
+// at once, so a ten-second outage or a 503 used up the whole failure
+// cap in under a second. 5 s doubling, so the default cap of 5 gives
+// up after about 75 s instead.
+static void note_failure(DownloadItem &d)
+{
+    d.failures++;
+    d.retry_at = now_seconds() + 5.0 * (1 << std::min(d.failures - 1, 6));
+}
+
+// download_tick runs only on wakes and user actions, so something has
+// to wake the UI when a held-back item becomes eligible, or the queue
+// would sit idle until the next unrelated event.
+class RetryTimer : public wxTimer {
+public:
+    explicit RetryTimer(Elfeed *app) : app_(app) {}
+    void Notify() override { app_wake_ui(app_); }
+private:
+    Elfeed *app_;
+};
+
+static std::unique_ptr<RetryTimer> g_retry_timer;
+
 // Find the next item to run: highest (priority - failures), not
-// paused, and not at the configured failure cap. Items at the cap
-// stay in the queue (the Downloads pane shows them as "failed");
-// the user revives them via right-click → Retry.
+// paused, not waiting out a retry delay, and not at the configured
+// failure cap. Items at the cap stay in the queue (the Downloads pane
+// shows them as "failed"); the user revives them via right-click →
+// Retry. If only delayed items remain, arm the retry timer.
 static DownloadItem *pick_next(Elfeed *app)
 {
     DownloadItem *best = nullptr;
     int best_score = -999;
+    double now = now_seconds();
+    double earliest = 0;
     for (auto &item : app->downloads) {
         if (item.paused) continue;
         if (item.failures >= app->max_download_failures) continue;
+        if (item.failures > 0 && item.retry_at > now) {
+            if (earliest == 0 || item.retry_at < earliest)
+                earliest = item.retry_at;
+            continue;
+        }
         int score = item.priority - item.failures;
         if (!best || score > best_score) {
             best = &item;
             best_score = score;
         }
+    }
+    if (!best && earliest > 0) {
+        if (!g_retry_timer) g_retry_timer = std::make_unique<RetryTimer>(app);
+        int ms = (int)((earliest - now) * 1000) + 50;
+        g_retry_timer->StartOnce(ms);
     }
     return best;
 }
@@ -249,7 +292,7 @@ private:
                 app_->downloads.end());
         } else if (DownloadItem *d = item()) {
             if (!paused_) {
-                d->failures++;
+                note_failure(*d);
                 elfeed_log(app_, LOG_ERROR,
                            "%s: subprocess exited with status %d",
                            label(*d).c_str(), status);
@@ -464,7 +507,7 @@ static void http_pump(Elfeed *app)
             app->downloads.end());
     } else if (item) {
         if (!g_http->aborted) {
-            item->failures++;
+            note_failure(*item);
             const std::string msg = g_http->error.empty()
                                         ? "HTTP download failed"
                                         : g_http->error;
@@ -588,7 +631,7 @@ void download_tick(Elfeed *app)
         delete proc;
         for (auto &d : app->downloads) {
             if (d.id != id) continue;
-            d.failures++;
+            note_failure(d);
             const std::string &label =
                 d.title.empty() ? d.url : d.title;
             elfeed_log(app, LOG_ERROR,
@@ -648,6 +691,7 @@ void download_retry(Elfeed *app, int id)
     for (auto &d : app->downloads) {
         if (d.id != id) continue;
         d.failures = 0;
+        d.retry_at = 0;
         d.paused   = false;
         break;
     }
@@ -655,6 +699,7 @@ void download_retry(Elfeed *app, int id)
 
 void download_stop(Elfeed *app)
 {
+    g_retry_timer.reset();  // a wxTimer must not outlive wxApp
     if (app->download_process) {
         auto *proc = static_cast<DownloadProcess *>(app->download_process);
         proc->kill(false);
