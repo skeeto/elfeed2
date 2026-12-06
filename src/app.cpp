@@ -56,8 +56,21 @@ void elfeed_log(Elfeed *app, LogKind kind, const char *fmt, ...)
 
 void app_wake_ui(Elfeed *app)
 {
-    if (!app->event_sink) return;
-    wxQueueEvent(app->event_sink, new wxThreadEvent(wxEVT_ELFEED_WAKE));
+    // Post to the app object rather than the frame: workers are joined
+    // only in OnExit, after the frame is destroyed, so a worker could
+    // otherwise queue onto a frame mid-destruction. The app outlives
+    // every joined worker, and event_sink is then touched only on the
+    // UI thread. Clearing wake_pending before on_wake drains the
+    // inboxes means a wake racing the drain posts a fresh one.
+    if (app->wake_pending.exchange(true)) return;
+    wxAppConsole *a = wxTheApp;
+    if (!a) return;
+    a->CallAfter([app] {
+        app->wake_pending = false;
+        if (!app->event_sink) return;
+        wxThreadEvent event(wxEVT_ELFEED_WAKE);
+        app->event_sink->ProcessEvent(event);
+    });
 }
 
 // ---- Lifecycle ---------------------------------------------------

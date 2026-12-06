@@ -292,9 +292,13 @@ struct Elfeed {
     bool log_show_errors = true;
     bool log_auto_scroll = true;
 
-    // Worker-thread event sink (usually the MainFrame). Workers post events
-    // here via wxQueueEvent to wake the UI thread without polling.
+    // Handler for wake events (the MainFrame). Read and written only on
+    // the UI thread: app_wake_ui posts to wxTheApp, and the UI thread
+    // forwards to this if it is still set.
     wxEvtHandler *event_sink = nullptr;
+    // True while a wake is queued and not yet delivered, so a burst of
+    // log lines or download chunks runs on_wake once, not once each.
+    std::atomic<bool> wake_pending{false};
 };
 
 // Lifecycle
