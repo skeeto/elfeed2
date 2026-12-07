@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(elfeed2 VERSION 0.4.0 LANGUAGES C CXX)
+project(elfeed2 VERSION 0.5.0 LANGUAGES C CXX)
 
 # Single-config generators otherwise compile everything, wxWidgets and
 # SQLite included, with no -O and no NDEBUG: several times slower, and
