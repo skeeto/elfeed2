@@ -234,7 +234,7 @@ jobs:
           path: dist-windows
 
       - name: Sign elfeed2.exe
-        uses: skeeto/aas-sign@v1.0.0
+        uses: skeeto/aas-sign@v1.2.1
         with:
           endpoint:  ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
           account:   ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
